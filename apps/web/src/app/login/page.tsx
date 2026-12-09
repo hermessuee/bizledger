@@ -44,7 +44,7 @@ export default function LoginPage() {
     fetch(
       `${process.env.NEXT_PUBLIC_API_URL || 'https://br-purple-night-bep8owab-api.compute.c-9.us-east-2.aws.neon.tech'}/api/health`,
       { cache: 'no-store', mode: 'cors' }
-    ).catch(() => {});
+    ).catch(() => { });
   }, []);
 
   // Play pure full-screen video with sound on mount
@@ -57,7 +57,7 @@ export default function LoginPage() {
           // If browser policy restricts unmuted autoplay, play muted
           if (videoRef.current) {
             videoRef.current.muted = true;
-            videoRef.current.play().catch(() => {});
+            videoRef.current.play().catch(() => { });
           }
         });
       }
@@ -279,14 +279,16 @@ export default function LoginPage() {
             © {new Date().getFullYear()} • Powered by <span className="text-amber-400 font-semibold">@anoopsue</span>
           </div>
 
-          {/* Right Bottom: Contact Email */}
+          {/* Right Bottom: Contact Website */}
           <div className="flex items-center space-x-1.5">
             <span className="text-slate-400">Contact:</span>
             <a
-              href="mailto:hermes.suee@gmail.com"
+              href="https://anoopsue.site"
+              target="_blank"
+              rel="noopener noreferrer"
               className="text-amber-400 hover:text-amber-300 hover:underline font-mono"
             >
-              hermes.suee@gmail.com
+              anoopsue.site
             </a>
           </div>
         </div>

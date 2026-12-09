@@ -295,10 +295,12 @@ export default function RegisterPage() {
         <div className="flex items-center space-x-1.5">
           <span className="text-slate-400">Contact:</span>
           <a
-            href="mailto:hermes.suee@gmail.com"
+            href="https://anoopsue.site"
+            target="_blank"
+            rel="noopener noreferrer"
             className="text-amber-400 hover:text-amber-300 hover:underline font-mono"
           >
-            hermes.suee@gmail.com
+            anoopsue.site
           </a>
         </div>
       </div>
