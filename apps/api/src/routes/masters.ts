@@ -202,6 +202,49 @@ partiesRoute.post('/batch/discounts', async (c) => {
   return c.json({ success: true, count });
 });
 
+// POST /parties/batch-delete - Bulk delete parties (Customers / Vendors)
+partiesRoute.post('/batch-delete', async (c) => {
+  const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const body = await c.req.json<{ ids: string[] }>();
+
+  const ids = Array.isArray(body?.ids) ? Array.from(new Set(body.ids.filter(Boolean))) : [];
+  if (ids.length === 0) {
+    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'ids array is required' } }, 400);
+  }
+
+  const idSet = new Set(ids);
+  const deletedNames: string[] = [];
+  const deletedBusinessIds = new Set<string>();
+
+  memoryStore.parties = memoryStore.parties.filter((p) => {
+    if (idSet.has(p.id) && (isSuperAdmin || p.businessId === businessId)) {
+      deletedNames.push(p.name);
+      deletedBusinessIds.add(p.businessId);
+      return false;
+    }
+    return true;
+  });
+
+  if (deletedNames.length > 0) {
+    recordAuditLog({
+      businessId: businessId === 'all' ? (Array.from(deletedBusinessIds)[0] || 'all') : businessId,
+      userId: user.id,
+      action: isSuperAdmin ? 'SUPER_ADMIN_BATCH_DELETE_PARTIES' : 'BATCH_DELETE_PARTIES',
+      entity: 'parties',
+      entityId: ids.slice(0, 5).join(','),
+      details: { count: deletedNames.length, sampleNames: deletedNames.slice(0, 10) },
+    });
+  }
+
+  return c.json({
+    success: true,
+    deletedCount: deletedNames.length,
+    message: `${deletedNames.length} party record(s) removed successfully`,
+  });
+});
+
 // DELETE /parties/:id - Delete party (Super Admin master authority)
 partiesRoute.delete('/:id', async (c) => {
   const businessId = c.get('businessId');
@@ -402,6 +445,49 @@ itemsRoute.post('/batch/discounts', async (c) => {
     }
   }
   return c.json({ success: true, count });
+});
+
+// POST /items/batch-delete - Bulk delete catalog items & services
+itemsRoute.post('/batch-delete', async (c) => {
+  const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const body = await c.req.json<{ ids: string[] }>();
+
+  const ids = Array.isArray(body?.ids) ? Array.from(new Set(body.ids.filter(Boolean))) : [];
+  if (ids.length === 0) {
+    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'ids array is required' } }, 400);
+  }
+
+  const idSet = new Set(ids);
+  const deletedNames: string[] = [];
+  const deletedBusinessIds = new Set<string>();
+
+  memoryStore.items = memoryStore.items.filter((i) => {
+    if (idSet.has(i.id) && (isSuperAdmin || i.businessId === businessId)) {
+      deletedNames.push(i.name);
+      deletedBusinessIds.add(i.businessId);
+      return false;
+    }
+    return true;
+  });
+
+  if (deletedNames.length > 0) {
+    recordAuditLog({
+      businessId: businessId === 'all' ? (Array.from(deletedBusinessIds)[0] || 'all') : businessId,
+      userId: user.id,
+      action: isSuperAdmin ? 'SUPER_ADMIN_BATCH_DELETE_ITEMS' : 'BATCH_DELETE_ITEMS',
+      entity: 'items',
+      entityId: ids.slice(0, 5).join(','),
+      details: { count: deletedNames.length, sampleNames: deletedNames.slice(0, 10) },
+    });
+  }
+
+  return c.json({
+    success: true,
+    deletedCount: deletedNames.length,
+    message: `${deletedNames.length} item record(s) removed successfully`,
+  });
 });
 
 // DELETE /items/:id - Delete item (Super Admin master authority)

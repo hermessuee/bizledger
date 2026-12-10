@@ -248,6 +248,73 @@ documents.put('/:id', async (c) => {
   return c.json({ success: true, document: doc });
 });
 
+// POST /documents/batch-delete - Bulk delete documents (Super Admin can delete locked posted entries too)
+documents.post('/batch-delete', async (c) => {
+  const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const body = await c.req.json<{ ids: string[] }>();
+
+  const ids = Array.isArray(body?.ids) ? Array.from(new Set(body.ids.filter(Boolean))) : [];
+  if (ids.length === 0) {
+    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'ids array is required' } }, 400);
+  }
+
+  const idSet = new Set(ids);
+  const deletedDocIds = new Set<string>();
+  const deletedEntryIds = new Set<string>();
+  const deletedDocNos: string[] = [];
+  const skippedLockedDocNos: string[] = [];
+  const deletedBusinessIds = new Set<string>();
+
+  memoryStore.documents = memoryStore.documents.filter((doc) => {
+    if (!idSet.has(doc.id) || (!isSuperAdmin && doc.businessId !== businessId)) {
+      return true;
+    }
+    if (!isSuperAdmin && doc.status === 'posted') {
+      skippedLockedDocNos.push(doc.docNo);
+      return true;
+    }
+    deletedDocIds.add(doc.id);
+    if (doc.entryId) deletedEntryIds.add(doc.entryId);
+    deletedDocNos.push(doc.docNo);
+    deletedBusinessIds.add(doc.businessId);
+    return false;
+  });
+
+  if (deletedDocIds.size > 0) {
+    memoryStore.journalEntries = memoryStore.journalEntries.filter(
+      (j) => !deletedEntryIds.has(j.id) && !(j.sourceId && deletedDocIds.has(j.sourceId))
+    );
+    for (const p of memoryStore.payments) {
+      if (p.allocations) {
+        p.allocations = p.allocations.filter((a) => !deletedDocIds.has(a.documentId));
+      }
+    }
+
+    recordAuditLog({
+      businessId: businessId === 'all' ? (Array.from(deletedBusinessIds)[0] || 'all') : businessId,
+      userId: user.id,
+      action: isSuperAdmin ? 'SUPER_ADMIN_BATCH_DELETE_DOCUMENTS' : 'BATCH_DELETE_DOCUMENTS',
+      entity: 'documents',
+      entityId: Array.from(deletedDocIds).slice(0, 5).join(','),
+      details: {
+        count: deletedDocIds.size,
+        sampleDocNos: deletedDocNos.slice(0, 10),
+        skippedLockedCount: skippedLockedDocNos.length,
+      },
+    });
+  }
+
+  return c.json({
+    success: true,
+    deletedCount: deletedDocIds.size,
+    skippedLockedCount: skippedLockedDocNos.length,
+    skippedLockedDocNos,
+    message: `${deletedDocIds.size} document(s) deleted${skippedLockedDocNos.length > 0 ? ` (${skippedLockedDocNos.length} locked entry skipped)` : ''}`,
+  });
+});
+
 // DELETE /documents/:id - Delete document (Super Admin has unrestricted authority)
 documents.delete('/:id', async (c) => {
   const businessId = c.get('businessId');

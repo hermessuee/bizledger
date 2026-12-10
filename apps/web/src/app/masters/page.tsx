@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { AppShell } from '@/components/layout/AppShell';
 import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
@@ -79,6 +79,11 @@ export default function MasterGovernancePage() {
 
   const [modalSubmitting, setModalSubmitting] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
+
+  // Multi-select & Batch Delete state across all sections
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchDeleting, setBatchDeleting] = useState(false);
+  const [batchStatus, setBatchStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   const fetchAllData = async () => {
     try {
@@ -357,6 +362,181 @@ export default function MasterGovernancePage() {
     }
   };
 
+  // Filtered lists per tab
+  const filteredCustomers = useMemo(() => {
+    const q = search.toLowerCase();
+    return customers.filter(
+      (c) =>
+        !q ||
+        c.name?.toLowerCase().includes(q) ||
+        c.retailerCode?.toLowerCase().includes(q) ||
+        c.gstin?.toLowerCase().includes(q) ||
+        c.phone?.toLowerCase().includes(q)
+    );
+  }, [customers, search]);
+
+  const filteredVendors = useMemo(() => {
+    const q = search.toLowerCase();
+    return vendors.filter(
+      (v) =>
+        !q ||
+        v.name?.toLowerCase().includes(q) ||
+        v.gstin?.toLowerCase().includes(q) ||
+        v.phone?.toLowerCase().includes(q)
+    );
+  }, [vendors, search]);
+
+  const filteredItems = useMemo(() => {
+    const q = search.toLowerCase();
+    return items.filter(
+      (i) =>
+        !q ||
+        i.name?.toLowerCase().includes(q) ||
+        i.skuCode?.toLowerCase().includes(q) ||
+        i.hsnSac?.toLowerCase().includes(q) ||
+        i.unit?.toLowerCase().includes(q)
+    );
+  }, [items, search]);
+
+  const filteredInvoices = useMemo(() => {
+    const q = search.toLowerCase();
+    return invoices.filter(
+      (inv) =>
+        !q ||
+        inv.docNo?.toLowerCase().includes(q) ||
+        inv.partyName?.toLowerCase().includes(q)
+    );
+  }, [invoices, search]);
+
+  const filteredBills = useMemo(() => {
+    const q = search.toLowerCase();
+    return bills.filter(
+      (b) =>
+        !q ||
+        b.docNo?.toLowerCase().includes(q) ||
+        b.partyName?.toLowerCase().includes(q)
+    );
+  }, [bills, search]);
+
+  // Deletable visible row IDs for the currently active section
+  const deletableVisibleIds = useMemo(() => {
+    const isSuperAdmin = user?.role === 'super_admin';
+    if (activeTab === 'customers') return filteredCustomers.map((c) => c.id);
+    if (activeTab === 'vendors') return filteredVendors.map((v) => v.id);
+    if (activeTab === 'items') return filteredItems.map((i) => i.id);
+    if (activeTab === 'invoices') {
+      return filteredInvoices
+        .filter((inv) => isSuperAdmin || inv.status !== 'posted')
+        .map((inv) => inv.id);
+    }
+    return filteredBills
+      .filter((b) => isSuperAdmin || b.status !== 'posted')
+      .map((b) => b.id);
+  }, [activeTab, filteredCustomers, filteredVendors, filteredItems, filteredInvoices, filteredBills, user?.role]);
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const allVisibleSelected =
+    deletableVisibleIds.length > 0 && deletableVisibleIds.every((id) => selectedSet.has(id));
+
+  const handleToggleSelectRow = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleToggleSelectAllVisible = () => {
+    if (deletableVisibleIds.length === 0) return;
+    if (allVisibleSelected) {
+      const visibleSet = new Set(deletableVisibleIds);
+      setSelectedIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...deletableVisibleIds])));
+    }
+  };
+
+  const handleBatchDelete = async () => {
+    const idsToDelete = selectedIds.filter((id) => deletableVisibleIds.includes(id) || selectedSet.has(id));
+    if (idsToDelete.length === 0) return;
+
+    const tabLabelMap: Record<MasterTab, string> = {
+      customers: 'Customers',
+      vendors: 'Vendors',
+      items: 'Items & Services',
+      invoices: 'Sales Invoices',
+      bills: 'Purchase Bills',
+    };
+
+    const hasLockedDocs =
+      (activeTab === 'invoices' || activeTab === 'bills') &&
+      (activeTab === 'invoices' ? invoices : bills).some(
+        (d) => selectedSet.has(d.id) && d.status === 'posted'
+      );
+
+    const extraWarning = hasLockedDocs
+      ? '\n\n⚠️ Super-Admin Override: Selection includes LOCKED (POSTED) entries. Their accounting ledger journal entries will also be permanently deleted!'
+      : '';
+
+    if (
+      !confirm(
+        `Are you sure you want to permanently delete ${idsToDelete.length} selected ${tabLabelMap[activeTab]}? This action cannot be undone.${extraWarning}`
+      )
+    ) {
+      return;
+    }
+
+    const batchEndpoint =
+      activeTab === 'customers' || activeTab === 'vendors'
+        ? '/api/v1/parties/batch-delete'
+        : activeTab === 'items'
+        ? '/api/v1/items/batch-delete'
+        : '/api/v1/documents/batch-delete';
+
+    const singleEndpointBase =
+      activeTab === 'customers' || activeTab === 'vendors'
+        ? '/api/v1/parties'
+        : activeTab === 'items'
+        ? '/api/v1/items'
+        : '/api/v1/documents';
+
+    try {
+      setBatchDeleting(true);
+      setBatchStatus(null);
+
+      try {
+        const res = await api.post(batchEndpoint, { ids: idsToDelete });
+        setBatchStatus({
+          type: 'success',
+          message: res?.message || `${idsToDelete.length} ${tabLabelMap[activeTab]} deleted successfully.`,
+        });
+      } catch (batchErr: any) {
+        if (batchErr?.status === 404) {
+          // Fallback to single DELETE requests if backend hasn't been redeployed yet
+          let deleted = 0;
+          for (const id of idsToDelete) {
+            await api.delete(`${singleEndpointBase}/${id}`);
+            deleted++;
+          }
+          setBatchStatus({
+            type: 'success',
+            message: `${deleted} ${tabLabelMap[activeTab]} deleted successfully.`,
+          });
+        } else {
+          throw batchErr;
+        }
+      }
+
+      setSelectedIds([]);
+      await fetchAllData();
+    } catch (err: any) {
+      setBatchStatus({
+        type: 'error',
+        message: err?.message || `Failed to batch delete selected ${tabLabelMap[activeTab]}.`,
+      });
+    } finally {
+      setBatchDeleting(false);
+    }
+  };
+
   return (
     <AppShell currentMenu="master_governance">
       <div className="space-y-6">
@@ -400,6 +580,8 @@ export default function MasterGovernancePage() {
                 onClick={() => {
                   setActiveTab(tab.id as MasterTab);
                   setSearch('');
+                  setSelectedIds([]);
+                  setBatchStatus(null);
                 }}
                 className={`flex items-center space-x-2 px-4 py-3 text-xs font-bold border-b-2 transition whitespace-nowrap ${
                   isActive
@@ -436,7 +618,38 @@ export default function MasterGovernancePage() {
             />
           </div>
 
-          <div>
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Multi-Select & Batch Delete Controls (Available on ALL 5 sections) */}
+            <button
+              type="button"
+              onClick={handleToggleSelectAllVisible}
+              disabled={deletableVisibleIds.length === 0 || batchDeleting}
+              className="inline-flex items-center space-x-1.5 px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 font-bold rounded-xl text-xs transition disabled:opacity-40"
+              title="Select or deselect all visible rows in this section"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>{allVisibleSelected ? 'Deselect All' : `Select All (${deletableVisibleIds.length})`}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleBatchDelete}
+              disabled={selectedIds.length === 0 || batchDeleting}
+              className={`inline-flex items-center space-x-1.5 px-3.5 py-2 font-bold rounded-xl text-xs shadow-xs transition ${
+                selectedIds.length > 0
+                  ? 'bg-red-600 hover:bg-red-700 text-white'
+                  : 'bg-red-50 dark:bg-red-950/30 text-red-400 border border-red-200 dark:border-red-900/50 cursor-not-allowed'
+              }`}
+              title="Delete all selected records in this section"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>
+                {batchDeleting
+                  ? `Deleting ${selectedIds.length}...`
+                  : `Batch Delete (${selectedIds.length})`}
+              </span>
+            </button>
+
             {activeTab === 'customers' && (
               <button
                 onClick={() => handleOpenAddParty('customer')}
@@ -464,13 +677,68 @@ export default function MasterGovernancePage() {
                 <span>Add Item / Service</span>
               </button>
             )}
-            {(activeTab === 'invoices' || activeTab === 'bills') && (
-              <div className="text-[11px] text-slate-500 italic">
-                Entries marked <span className="text-emerald-600 font-bold">LOCKED</span> cannot be edited to preserve accounting ledgers.
-              </div>
-            )}
           </div>
         </div>
+
+        {/* Locked Entry Note & Batch Feedback / Selection Banner */}
+        {(activeTab === 'invoices' || activeTab === 'bills') && (
+          <div className="text-[11px] text-slate-500 italic px-1">
+            Entries marked <span className="text-emerald-600 font-bold">LOCKED</span> cannot be edited to preserve accounting ledgers{user?.role === 'super_admin' ? ' (Super-Admin can still batch delete locked entries).' : ' (Locked entries cannot be deleted; use Void).'}
+          </div>
+        )}
+
+        {batchStatus && (
+          <div
+            className={`p-3 rounded-xl border text-xs flex items-center justify-between ${
+              batchStatus.type === 'success'
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+                : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-800 text-red-700 dark:text-red-300'
+            }`}
+          >
+            <div className="flex items-center gap-2 font-semibold">
+              {batchStatus.type === 'success' ? (
+                <CheckCircle className="w-4 h-4 flex-shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 flex-shrink-0" />
+              )}
+              <span>{batchStatus.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setBatchStatus(null)}
+              className="p-1 hover:opacity-70"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {selectedIds.length > 0 && (
+          <div className="bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/60 px-4 py-2.5 rounded-xl flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs font-bold text-red-800 dark:text-red-300">
+              <AlertTriangle className="w-4 h-4 text-red-600" />
+              <span>{selectedIds.length} record(s) selected for batch action</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedIds([])}
+                className="px-3 py-1 text-xs font-semibold text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 transition"
+              >
+                Clear Selection
+              </button>
+              <button
+                type="button"
+                onClick={handleBatchDelete}
+                disabled={batchDeleting}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-lg shadow-xs transition disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{batchDeleting ? 'Deleting...' : `Delete Selected (${selectedIds.length})`}</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* =========================================================================
             TAB 1: CUSTOMERS
@@ -478,9 +746,19 @@ export default function MasterGovernancePage() {
         {activeTab === 'customers' && (
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs min-w-[850px]">
+              <table className="w-full text-left text-xs min-w-[880px]">
                 <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 uppercase font-semibold border-b border-slate-200 dark:border-slate-800">
                   <tr>
+                    <th className="py-3 px-3 w-10 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        disabled={deletableVisibleIds.length === 0}
+                        onChange={handleToggleSelectAllVisible}
+                        title="Select all visible customers"
+                        className="w-3.5 h-3.5 rounded accent-red-600 cursor-pointer"
+                      />
+                    </th>
                     <th className="py-3 px-4">Customer Name</th>
                     {user?.role === 'super_admin' && (
                       <th className="py-3 px-4 text-indigo-600 dark:text-indigo-400">Distributor Firm</th>
@@ -493,18 +771,35 @@ export default function MasterGovernancePage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {customers
-                    .filter(
-                      (c) =>
-                        c.name?.toLowerCase().includes(search.toLowerCase()) ||
-                        c.gstin?.toLowerCase().includes(search.toLowerCase()) ||
-                        c.phone?.toLowerCase().includes(search.toLowerCase())
-                    )
-                    .map((c) => (
-                      <tr key={c.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition">
-                        <td className="py-3 px-4 font-semibold text-slate-900 dark:text-slate-100">
-                          {c.name}
-                        </td>
+                  {filteredCustomers.length === 0 ? (
+                    <tr>
+                      <td colSpan={user?.role === 'super_admin' ? 8 : 7} className="py-8 text-center text-slate-400">
+                        {loading ? 'Loading customers...' : 'No customers found.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredCustomers.map((c) => {
+                      const isSelected = selectedSet.has(c.id);
+                      return (
+                        <tr
+                          key={c.id}
+                          className={`transition ${
+                            isSelected
+                              ? 'bg-red-50/60 dark:bg-red-950/25'
+                              : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
+                          }`}
+                        >
+                          <td className="py-3 px-3 text-center">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => handleToggleSelectRow(c.id)}
+                              className="w-3.5 h-3.5 rounded accent-red-600 cursor-pointer"
+                            />
+                          </td>
+                          <td className="py-3 px-4 font-semibold text-slate-900 dark:text-slate-100">
+                            {c.name}
+                          </td>
                         {user?.role === 'super_admin' && (
                           <td className="py-3 px-4">
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
@@ -561,7 +856,9 @@ export default function MasterGovernancePage() {
                           </button>
                         </td>
                       </tr>
-                    ))}
+                    );
+                  })
+                  )}
                 </tbody>
               </table>
             </div>
@@ -574,9 +871,19 @@ export default function MasterGovernancePage() {
         {activeTab === 'vendors' && (
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs min-w-[850px]">
+              <table className="w-full text-left text-xs min-w-[880px]">
                 <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 uppercase font-semibold border-b border-slate-200 dark:border-slate-800">
                   <tr>
+                    <th className="py-3 px-3 w-10 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        disabled={deletableVisibleIds.length === 0}
+                        onChange={handleToggleSelectAllVisible}
+                        title="Select all visible vendors"
+                        className="w-3.5 h-3.5 rounded accent-red-600 cursor-pointer"
+                      />
+                    </th>
                     <th className="py-3 px-4">Vendor / Supplier Name</th>
                     {user?.role === 'super_admin' && (
                       <th className="py-3 px-4 text-indigo-600 dark:text-indigo-400">Distributor Firm</th>
@@ -589,18 +896,35 @@ export default function MasterGovernancePage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {vendors
-                    .filter(
-                      (v) =>
-                        v.name?.toLowerCase().includes(search.toLowerCase()) ||
-                        v.gstin?.toLowerCase().includes(search.toLowerCase()) ||
-                        v.phone?.toLowerCase().includes(search.toLowerCase())
-                    )
-                    .map((v) => (
-                      <tr key={v.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition">
-                        <td className="py-3 px-4 font-semibold text-slate-900 dark:text-slate-100">
-                          {v.name}
-                        </td>
+                  {filteredVendors.length === 0 ? (
+                    <tr>
+                      <td colSpan={user?.role === 'super_admin' ? 8 : 7} className="py-8 text-center text-slate-400">
+                        {loading ? 'Loading vendors...' : 'No vendors found.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredVendors.map((v) => {
+                      const isSelected = selectedSet.has(v.id);
+                      return (
+                        <tr
+                          key={v.id}
+                          className={`transition ${
+                            isSelected
+                              ? 'bg-red-50/60 dark:bg-red-950/25'
+                              : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
+                          }`}
+                        >
+                          <td className="py-3 px-3 text-center">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => handleToggleSelectRow(v.id)}
+                              className="w-3.5 h-3.5 rounded accent-red-600 cursor-pointer"
+                            />
+                          </td>
+                          <td className="py-3 px-4 font-semibold text-slate-900 dark:text-slate-100">
+                            {v.name}
+                          </td>
                         {user?.role === 'super_admin' && (
                           <td className="py-3 px-4">
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
@@ -657,7 +981,9 @@ export default function MasterGovernancePage() {
                           </button>
                         </td>
                       </tr>
-                    ))}
+                    );
+                  })
+                  )}
                 </tbody>
               </table>
             </div>
@@ -670,9 +996,19 @@ export default function MasterGovernancePage() {
         {activeTab === 'items' && (
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs min-w-[850px]">
+              <table className="w-full text-left text-xs min-w-[880px]">
                 <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 uppercase font-semibold border-b border-slate-200 dark:border-slate-800">
                   <tr>
+                    <th className="py-3 px-3 w-10 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        disabled={deletableVisibleIds.length === 0}
+                        onChange={handleToggleSelectAllVisible}
+                        title="Select all visible items"
+                        className="w-3.5 h-3.5 rounded accent-red-600 cursor-pointer"
+                      />
+                    </th>
                     <th className="py-3 px-4">Item Name</th>
                     {user?.role === 'super_admin' && (
                       <th className="py-3 px-4 text-indigo-600 dark:text-indigo-400">Distributor Firm</th>
@@ -687,18 +1023,35 @@ export default function MasterGovernancePage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {items
-                    .filter(
-                      (i) =>
-                        i.name?.toLowerCase().includes(search.toLowerCase()) ||
-                        i.hsnSac?.toLowerCase().includes(search.toLowerCase()) ||
-                        i.unit?.toLowerCase().includes(search.toLowerCase())
-                    )
-                    .map((i) => (
-                      <tr key={i.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition">
-                        <td className="py-3 px-4 font-semibold text-slate-900 dark:text-slate-100">
-                          {i.name}
-                        </td>
+                  {filteredItems.length === 0 ? (
+                    <tr>
+                      <td colSpan={user?.role === 'super_admin' ? 10 : 9} className="py-8 text-center text-slate-400">
+                        {loading ? 'Loading items...' : 'No items found.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredItems.map((i) => {
+                      const isSelected = selectedSet.has(i.id);
+                      return (
+                        <tr
+                          key={i.id}
+                          className={`transition ${
+                            isSelected
+                              ? 'bg-red-50/60 dark:bg-red-950/25'
+                              : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
+                          }`}
+                        >
+                          <td className="py-3 px-3 text-center">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => handleToggleSelectRow(i.id)}
+                              className="w-3.5 h-3.5 rounded accent-red-600 cursor-pointer"
+                            />
+                          </td>
+                          <td className="py-3 px-4 font-semibold text-slate-900 dark:text-slate-100">
+                            {i.name}
+                          </td>
                         {user?.role === 'super_admin' && (
                           <td className="py-3 px-4">
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
@@ -763,7 +1116,9 @@ export default function MasterGovernancePage() {
                           </button>
                         </td>
                       </tr>
-                    ))}
+                    );
+                  })
+                  )}
                 </tbody>
               </table>
             </div>
@@ -776,9 +1131,19 @@ export default function MasterGovernancePage() {
         {activeTab === 'invoices' && (
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs min-w-[850px]">
+              <table className="w-full text-left text-xs min-w-[880px]">
                 <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 uppercase font-semibold border-b border-slate-200 dark:border-slate-800">
                   <tr>
+                    <th className="py-3 px-3 w-10 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        disabled={deletableVisibleIds.length === 0}
+                        onChange={handleToggleSelectAllVisible}
+                        title="Select all deletable visible invoices"
+                        className="w-3.5 h-3.5 rounded accent-red-600 cursor-pointer"
+                      />
+                    </th>
                     <th className="py-3 px-4">Invoice #</th>
                     {user?.role === 'super_admin' && (
                       <th className="py-3 px-4 text-indigo-600 dark:text-indigo-400">Distributor Firm</th>
@@ -791,17 +1156,42 @@ export default function MasterGovernancePage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {invoices
-                    .filter(
-                      (inv) =>
-                        inv.docNo?.toLowerCase().includes(search.toLowerCase()) ||
-                        inv.partyName?.toLowerCase().includes(search.toLowerCase())
-                    )
-                    .map((inv) => (
-                      <tr key={inv.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition">
-                        <td className="py-3 px-4 font-mono font-bold text-blue-600 dark:text-blue-400">
-                          {inv.docNo}
-                        </td>
+                  {filteredInvoices.length === 0 ? (
+                    <tr>
+                      <td colSpan={user?.role === 'super_admin' ? 8 : 7} className="py-8 text-center text-slate-400">
+                        {loading ? 'Loading invoices...' : 'No sales invoices found.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredInvoices.map((inv) => {
+                      const canDeleteRow = user?.role === 'super_admin' || inv.status !== 'posted';
+                      const isSelected = selectedSet.has(inv.id);
+                      return (
+                        <tr
+                          key={inv.id}
+                          className={`transition ${
+                            isSelected
+                              ? 'bg-red-50/60 dark:bg-red-950/25'
+                              : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
+                          }`}
+                        >
+                          <td className="py-3 px-3 text-center">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              disabled={!canDeleteRow}
+                              onChange={() => handleToggleSelectRow(inv.id)}
+                              title={
+                                canDeleteRow
+                                  ? 'Select invoice for batch delete'
+                                  : 'Locked posted entries can only be deleted by Super-Admin'
+                              }
+                              className="w-3.5 h-3.5 rounded accent-red-600 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                            />
+                          </td>
+                          <td className="py-3 px-4 font-mono font-bold text-blue-600 dark:text-blue-400">
+                            {inv.docNo}
+                          </td>
                         {user?.role === 'super_admin' && (
                           <td className="py-3 px-4">
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
@@ -887,7 +1277,9 @@ export default function MasterGovernancePage() {
                           )}
                         </td>
                       </tr>
-                    ))}
+                    );
+                  })
+                  )}
                 </tbody>
               </table>
             </div>
@@ -900,9 +1292,19 @@ export default function MasterGovernancePage() {
         {activeTab === 'bills' && (
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs min-w-[850px]">
+              <table className="w-full text-left text-xs min-w-[880px]">
                 <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 uppercase font-semibold border-b border-slate-200 dark:border-slate-800">
                   <tr>
+                    <th className="py-3 px-3 w-10 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        disabled={deletableVisibleIds.length === 0}
+                        onChange={handleToggleSelectAllVisible}
+                        title="Select all deletable visible purchase bills"
+                        className="w-3.5 h-3.5 rounded accent-red-600 cursor-pointer"
+                      />
+                    </th>
                     <th className="py-3 px-4">Bill #</th>
                     {user?.role === 'super_admin' && (
                       <th className="py-3 px-4 text-indigo-600 dark:text-indigo-400">Distributor Firm</th>
@@ -915,17 +1317,42 @@ export default function MasterGovernancePage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {bills
-                    .filter(
-                      (b) =>
-                        b.docNo?.toLowerCase().includes(search.toLowerCase()) ||
-                        b.partyName?.toLowerCase().includes(search.toLowerCase())
-                    )
-                    .map((b) => (
-                      <tr key={b.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition">
-                        <td className="py-3 px-4 font-mono font-bold text-amber-600 dark:text-amber-400">
-                          {b.docNo}
-                        </td>
+                  {filteredBills.length === 0 ? (
+                    <tr>
+                      <td colSpan={user?.role === 'super_admin' ? 8 : 7} className="py-8 text-center text-slate-400">
+                        {loading ? 'Loading purchase bills...' : 'No purchase bills found.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredBills.map((b) => {
+                      const canDeleteRow = user?.role === 'super_admin' || b.status !== 'posted';
+                      const isSelected = selectedSet.has(b.id);
+                      return (
+                        <tr
+                          key={b.id}
+                          className={`transition ${
+                            isSelected
+                              ? 'bg-red-50/60 dark:bg-red-950/25'
+                              : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
+                          }`}
+                        >
+                          <td className="py-3 px-3 text-center">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              disabled={!canDeleteRow}
+                              onChange={() => handleToggleSelectRow(b.id)}
+                              title={
+                                canDeleteRow
+                                  ? 'Select bill for batch delete'
+                                  : 'Locked posted entries can only be deleted by Super-Admin'
+                              }
+                              className="w-3.5 h-3.5 rounded accent-red-600 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                            />
+                          </td>
+                          <td className="py-3 px-4 font-mono font-bold text-amber-600 dark:text-amber-400">
+                            {b.docNo}
+                          </td>
                         {user?.role === 'super_admin' && (
                           <td className="py-3 px-4">
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
@@ -1011,7 +1438,9 @@ export default function MasterGovernancePage() {
                           )}
                         </td>
                       </tr>
-                    ))}
+                    );
+                  })
+                  )}
                 </tbody>
               </table>
             </div>
