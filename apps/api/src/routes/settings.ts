@@ -1,9 +1,22 @@
 import { Hono } from 'hono';
 import { AppContext } from '../types';
 import { authMiddleware } from '../middleware/auth';
-import { requirePermission } from '../middleware/permissions';
+import { requirePermission, requireRoles } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
+import {
+  upsertBusinessRel,
+  upsertAccountRel,
+  upsertPartyRel,
+  upsertItemRel,
+  upsertDocumentRel,
+  insertJournalEntryRel,
+  insertPaymentRel,
+  upsertChequeRel,
+  insertStockMovementRel,
+  insertBankStatementLinesRel,
+  upsertDocCounterRel,
+} from '../db-relational';
 
 // Settings
 export const settingsRoute = new Hono<AppContext>();
@@ -21,55 +34,335 @@ settingsRoute.put('/', requirePermission('settings', 'edit'), async (c) => {
   const body = await c.req.json();
   const currentBiz = memoryStore.businesses.find((b) => b.id === businessId) || memoryStore.business;
 
-  if (body.name) currentBiz.name = body.name;
-  if (body.gstin) currentBiz.gstin = body.gstin;
-  if (body.address) currentBiz.address = body.address;
-  if (body.settings) {
-    currentBiz.settings = {
-      ...currentBiz.settings,
-      ...body.settings,
-    };
+  const expectedVersion = body.version !== undefined ? Number(body.version) : undefined;
+  if (expectedVersion !== undefined && Number(currentBiz.version ?? 1) !== expectedVersion) {
+    return c.json({ error: { code: 'CONFLICT', message: 'Settings were modified concurrently. Refresh and retry.' } }, 409);
   }
 
-  recordAuditLog({
-    businessId: currentBiz.id,
-    userId: user.id,
-    action: 'UPDATE_SETTINGS',
-    entity: 'settings',
-    details: body,
+  await memoryStore.runAtomic(async (client) => {
+    if (body.name !== undefined && String(body.name).trim()) currentBiz.name = String(body.name).trim();
+    if (body.gstin !== undefined) currentBiz.gstin = body.gstin ? String(body.gstin).trim().toUpperCase() : undefined;
+    if (body.address !== undefined) currentBiz.address = String(body.address || '').trim();
+    if (body.stateCode !== undefined && String(body.stateCode).trim()) currentBiz.stateCode = String(body.stateCode).trim();
+    if (body.settings) {
+      currentBiz.settings = {
+        ...currentBiz.settings,
+        ...body.settings,
+      };
+    }
+    currentBiz.version = Number(currentBiz.version ?? 1) + 1;
+
+    if (client) await upsertBusinessRel(client, currentBiz, expectedVersion);
+
+    recordAuditLog({
+      businessId: currentBiz.id,
+      userId: user.id,
+      action: 'UPDATE_SETTINGS',
+      entity: 'settings',
+      entityId: currentBiz.id,
+      details: body,
+      client,
+    });
   });
 
   return c.json({ success: true, business: currentBiz });
 });
 
-// Audit Log Viewer
+// GET /settings/period-lock - Return financial period lock date
+settingsRoute.get('/period-lock', requirePermission('settings', 'view'), (c) => {
+  const businessId = c.get('businessId');
+  const currentBiz = memoryStore.businesses.find((b) => b.id === businessId) || memoryStore.business;
+  return c.json({ lockedUntilDate: currentBiz.lockedUntilDate || null });
+});
+
+// PUT /settings/period-lock - Owner or Super Admin locks transactions on or before date
+settingsRoute.put(
+  '/period-lock',
+  requirePermission('settings', 'edit'),
+  requireRoles(['super_admin', 'owner']),
+  async (c) => {
+    const businessId = c.get('businessId');
+    const user = c.get('user');
+    const body = await c.req.json<{ lockedUntilDate: string | null }>();
+    const currentBiz = memoryStore.businesses.find((b) => b.id === businessId) || memoryStore.business;
+
+    const raw = body.lockedUntilDate;
+    if (raw !== null && raw !== '' && !/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+      return c.json({ error: { code: 'VALIDATION_ERROR', message: 'lockedUntilDate must be YYYY-MM-DD or null' } }, 400);
+    }
+
+    const nextDate = raw ? raw : null;
+
+    await memoryStore.runAtomic(async (client) => {
+      currentBiz.lockedUntilDate = nextDate;
+      currentBiz.version = Number(currentBiz.version ?? 1) + 1;
+      if (client) await upsertBusinessRel(client, currentBiz);
+
+      recordAuditLog({
+        businessId: currentBiz.id,
+        userId: user.id,
+        action: 'UPDATE_PERIOD_LOCK',
+        entity: 'settings',
+        entityId: currentBiz.id,
+        details: { lockedUntilDate: nextDate },
+        client,
+      });
+    });
+
+    return c.json({ success: true, lockedUntilDate: currentBiz.lockedUntilDate, business: currentBiz });
+  }
+);
+
+// Audit Log Viewer (Full DB-backed history with pagination, no 500 cap)
 export const auditRoute = new Hono<AppContext>();
 auditRoute.use('/*', authMiddleware);
 
-auditRoute.get('/', requirePermission('audit_log', 'view'), (c) => {
+auditRoute.get('/', requirePermission('audit_log', 'view'), async (c) => {
   const businessId = c.get('businessId');
-  const logs = memoryStore.auditLogs
-    .filter((l) => l.businessId === businessId)
-    .slice(0, 100);
-  return c.json({ logs });
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
+  const limit = Math.max(1, Math.min(500, Number(c.req.query('limit')) || 100));
+  const offset = Math.max(0, Number(c.req.query('offset')) || 0);
+  const actionFilter = (c.req.query('action') || '').trim();
+  const entityFilter = (c.req.query('entity') || '').trim();
+
+  const pool = memoryStore.getPool();
+  if (pool) {
+    try {
+      const conditions: string[] = [];
+      const params: any[] = [];
+      if (!isAll) {
+        params.push(businessId);
+        conditions.push(`business_id = $${params.length}`);
+      }
+      if (actionFilter) {
+        params.push(`%${actionFilter}%`);
+        conditions.push(`action ILIKE $${params.length}`);
+      }
+      if (entityFilter) {
+        params.push(entityFilter);
+        conditions.push(`entity = $${params.length}`);
+      }
+      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      const countRes = await pool.query(`SELECT COUNT(*)::int AS total FROM audit_log ${whereClause}`, params);
+      const total = countRes.rows[0]?.total || 0;
+
+      const listParams = [...params, limit, offset];
+      const rowsRes = await pool.query(
+        `SELECT id, business_id, user_id, action, entity, entity_id, details, ip, created_at
+         FROM audit_log ${whereClause}
+         ORDER BY created_at DESC
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      const logs = rowsRes.rows.map((r: any) => ({
+        id: Number(r.id),
+        businessId: r.business_id || 'all',
+        userId: r.user_id,
+        action: r.action,
+        entity: r.entity,
+        entityId: r.entity_id,
+        details: r.details,
+        ip: r.ip,
+        createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+      }));
+      return c.json({ logs, total, limit, offset });
+    } catch (err: any) {
+      console.warn('[audit] DB query fallback to memory:', err?.message);
+    }
+  }
+
+  let list = isAll ? memoryStore.auditLogs : memoryStore.auditLogs.filter((l) => l.businessId === businessId);
+  if (actionFilter) list = list.filter((l) => l.action.toLowerCase().includes(actionFilter.toLowerCase()));
+  if (entityFilter) list = list.filter((l) => l.entity === entityFilter);
+  const total = list.length;
+  const logs = list.slice(offset, offset + limit);
+  return c.json({ logs, total, limit, offset });
 });
 
-// Backup
+// Backup & Restore
 export const backupRoute = new Hono<AppContext>();
 backupRoute.use('/*', authMiddleware);
 
-backupRoute.get('/export', requirePermission('settings', 'export'), (c) => {
+backupRoute.get('/export', requirePermission('settings', 'export'), async (c) => {
   const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
+
+  await memoryStore.syncIfNeeded();
+
+  const targetBiz = isAll ? null : (memoryStore.businesses.find((b) => b.id === businessId) || memoryStore.business);
+  const filterByBiz = <T extends { businessId: string }>(arr: T[]) =>
+    isAll ? arr : arr.filter((x) => x.businessId === targetBiz!.id);
+
   const dump = {
+    backupVersion: '2.0-relational',
     exportedAt: new Date().toISOString(),
-    business: memoryStore.business,
-    accounts: memoryStore.accounts.filter((a) => a.businessId === businessId),
-    parties: memoryStore.parties.filter((p) => p.businessId === businessId),
-    items: memoryStore.items.filter((i) => i.businessId === businessId),
-    documents: memoryStore.documents.filter((d) => d.businessId === businessId),
-    journalEntries: memoryStore.journalEntries.filter((j) => j.businessId === businessId),
-    cheques: memoryStore.cheques.filter((c) => c.businessId === businessId),
-    payments: memoryStore.payments.filter((p) => p.businessId === businessId),
+    exportedBy: user.username,
+    scope: isAll ? 'all' : targetBiz!.id,
+    business: targetBiz,
+    businesses: isAll ? memoryStore.businesses : [targetBiz],
+    accounts: filterByBiz(memoryStore.accounts),
+    parties: filterByBiz(memoryStore.parties),
+    items: filterByBiz(memoryStore.items),
+    documents: filterByBiz(memoryStore.documents),
+    journalEntries: filterByBiz(memoryStore.journalEntries),
+    cheques: filterByBiz(memoryStore.cheques),
+    payments: filterByBiz(memoryStore.payments),
+    stockMovements: filterByBiz(memoryStore.stockMovements),
+    bankStatementLines: filterByBiz(memoryStore.bankStatementLines),
+    docCounters: memoryStore.docCounters,
+    auditLogs: filterByBiz(memoryStore.auditLogs),
   };
+
+  recordAuditLog({
+    businessId: targetBiz?.id || 'all',
+    userId: user.id,
+    action: 'EXPORT_BACKUP',
+    entity: 'backup',
+    details: { scope: dump.scope, counts: { parties: dump.parties.length, items: dump.items.length, documents: dump.documents.length } },
+  });
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  c.header('Content-Disposition', `attachment; filename="hermes_backup_${stamp}.json"`);
   return c.json(dump);
 });
+
+backupRoute.post(
+  '/restore',
+  requirePermission('settings', 'edit'),
+  requireRoles(['super_admin', 'owner']),
+  async (c) => {
+    const businessId = c.get('businessId');
+    const user = c.get('user');
+    const isSuperAdmin = user.role === 'super_admin';
+    const body = await c.req.json<any>();
+
+    if (!body || (!body.business && !Array.isArray(body.businesses))) {
+      return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid backup payload: business metadata missing' } }, 400);
+    }
+
+    const backupBusinesses: any[] = Array.isArray(body.businesses)
+      ? body.businesses
+      : body.business
+      ? [body.business]
+      : [];
+
+    if (backupBusinesses.length === 0) {
+      return c.json({ error: { code: 'VALIDATION_ERROR', message: 'No business records in backup file' } }, 400);
+    }
+
+    const targetBizIds = new Set(backupBusinesses.map((b) => b.id));
+    if (!isSuperAdmin) {
+      if (targetBizIds.size !== 1 || !targetBizIds.has(businessId)) {
+        return c.json(
+          { error: { code: 'FORBIDDEN', message: 'Backup business does not match your active firm' } },
+          403
+        );
+      }
+    }
+
+    const belongsToTargets = (x: { businessId: string }) => targetBizIds.has(x.businessId);
+    const filterPayload = <T extends { businessId: string }>(arr: any): T[] =>
+      Array.isArray(arr) ? arr.filter((x) => x && belongsToTargets(x)) : [];
+
+    const nextAccounts = filterPayload<any>(body.accounts);
+    const nextParties = filterPayload<any>(body.parties);
+    const nextItems = filterPayload<any>(body.items);
+    const nextDocuments = filterPayload<any>(body.documents);
+    const nextJournals = filterPayload<any>(body.journalEntries);
+    const nextCheques = filterPayload<any>(body.cheques);
+    const nextPayments = filterPayload<any>(body.payments);
+    const nextStockMovements = filterPayload<any>(body.stockMovements);
+    const nextBankLines = filterPayload<any>(body.bankStatementLines);
+
+    await memoryStore.runAtomic(async (client) => {
+      if (client) {
+        const bizArr = Array.from(targetBizIds);
+        await client.query(`DELETE FROM payment_allocations WHERE payment_id IN (SELECT id FROM payments WHERE business_id = ANY($1::uuid[]))`, [bizArr]);
+        await client.query(`DELETE FROM payments WHERE business_id = ANY($1::uuid[])`, [bizArr]);
+        await client.query(`DELETE FROM stock_movements WHERE business_id = ANY($1::uuid[])`, [bizArr]);
+        await client.query(`DELETE FROM bank_statement_lines WHERE business_id = ANY($1::uuid[])`, [bizArr]);
+        await client.query(`DELETE FROM cheques WHERE business_id = ANY($1::uuid[])`, [bizArr]);
+        await client.query(`DELETE FROM journal_lines WHERE entry_id IN (SELECT id FROM journal_entries WHERE business_id = ANY($1::uuid[]))`, [bizArr]);
+        await client.query(`DELETE FROM journal_entries WHERE business_id = ANY($1::uuid[])`, [bizArr]);
+        await client.query(`DELETE FROM document_lines WHERE document_id IN (SELECT id FROM documents WHERE business_id = ANY($1::uuid[]))`, [bizArr]);
+        await client.query(`DELETE FROM documents WHERE business_id = ANY($1::uuid[])`, [bizArr]);
+        await client.query(`DELETE FROM items WHERE business_id = ANY($1::uuid[])`, [bizArr]);
+        await client.query(`DELETE FROM parties WHERE business_id = ANY($1::uuid[])`, [bizArr]);
+        await client.query(`DELETE FROM accounts WHERE business_id = ANY($1::uuid[])`, [bizArr]);
+        await client.query(`DELETE FROM doc_counters WHERE business_id = ANY($1::uuid[])`, [bizArr]);
+
+        for (const b of backupBusinesses) await upsertBusinessRel(client, b);
+        for (const a of nextAccounts) await upsertAccountRel(client, a);
+        for (const p of nextParties) await upsertPartyRel(client, p);
+        for (const it of nextItems) await upsertItemRel(client, it);
+        for (const j of nextJournals) await insertJournalEntryRel(client, j);
+        for (const d of nextDocuments) await upsertDocumentRel(client, d);
+        for (const ch of nextCheques) await upsertChequeRel(client, ch);
+        for (const pay of nextPayments) await insertPaymentRel(client, pay);
+        for (const mv of nextStockMovements) await insertStockMovementRel(client, mv);
+        if (nextBankLines.length > 0) await insertBankStatementLinesRel(client, nextBankLines);
+        if (body.docCounters && typeof body.docCounters === 'object' && !Array.isArray(body.docCounters)) {
+          for (const [key, val] of Object.entries(body.docCounters)) {
+            const parts = key.split('_');
+            if (parts.length >= 3 && targetBizIds.has(parts[0])) {
+              const bId = parts[0];
+              const fy = parts[parts.length - 1];
+              const docType = parts.slice(1, parts.length - 1).join('_');
+              await upsertDocCounterRel(client, bId, docType, fy, Number(val) || 0);
+            }
+          }
+        }
+      }
+
+      for (const b of backupBusinesses) {
+        const idx = memoryStore.businesses.findIndex((existing) => existing.id === b.id);
+        if (idx >= 0) memoryStore.businesses[idx] = b;
+        else memoryStore.businesses.push(b);
+      }
+      memoryStore.accounts = memoryStore.accounts.filter((x) => !targetBizIds.has(x.businessId)).concat(nextAccounts);
+      memoryStore.parties = memoryStore.parties.filter((x) => !targetBizIds.has(x.businessId)).concat(nextParties);
+      memoryStore.items = memoryStore.items.filter((x) => !targetBizIds.has(x.businessId)).concat(nextItems);
+      memoryStore.documents = memoryStore.documents.filter((x) => !targetBizIds.has(x.businessId)).concat(nextDocuments);
+      memoryStore.journalEntries = memoryStore.journalEntries.filter((x) => !targetBizIds.has(x.businessId)).concat(nextJournals);
+      memoryStore.cheques = memoryStore.cheques.filter((x) => !targetBizIds.has(x.businessId)).concat(nextCheques);
+      memoryStore.payments = memoryStore.payments.filter((x) => !targetBizIds.has(x.businessId)).concat(nextPayments);
+      memoryStore.stockMovements = memoryStore.stockMovements.filter((x) => !targetBizIds.has(x.businessId)).concat(nextStockMovements);
+      memoryStore.bankStatementLines = memoryStore.bankStatementLines.filter((x) => !targetBizIds.has(x.businessId)).concat(nextBankLines);
+      if (body.docCounters && typeof body.docCounters === 'object' && !Array.isArray(body.docCounters)) {
+        Object.assign(memoryStore.docCounters, body.docCounters);
+      }
+
+      recordAuditLog({
+        businessId: businessId === 'all' ? (backupBusinesses[0]?.id || 'all') : businessId,
+        userId: user.id,
+        action: 'RESTORE_BACKUP',
+        entity: 'backup',
+        details: {
+          businessesRestored: backupBusinesses.length,
+          documentsRestored: nextDocuments.length,
+          partiesRestored: nextParties.length,
+          itemsRestored: nextItems.length,
+        },
+        client,
+      });
+    });
+
+    return c.json({
+      success: true,
+      restored: {
+        businesses: backupBusinesses.length,
+        accounts: nextAccounts.length,
+        parties: nextParties.length,
+        items: nextItems.length,
+        documents: nextDocuments.length,
+        payments: nextPayments.length,
+        cheques: nextCheques.length,
+        journalEntries: nextJournals.length,
+      },
+    });
+  }
+);

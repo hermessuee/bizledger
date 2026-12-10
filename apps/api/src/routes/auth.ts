@@ -2,13 +2,13 @@ import { Hono } from 'hono';
 import { loginSchema, refreshTokenSchema, changePasswordSchema, MENU_KEYS } from '@bizledger/shared';
 import { AppContext } from '../types';
 import { hashPassword, verifyPassword, generateRandomHex } from '../crypto';
-import { signJwt } from '../jwt';
+import { signJwt, getJwtSecret } from '../jwt';
 import { memoryStore } from '../store';
 import { authMiddleware } from '../middleware/auth';
 import { recordAuditLog } from '../audit';
+import { upsertBusinessRel, upsertAccountRel, upsertUserRel } from '../db-relational';
 
 const auth = new Hono<AppContext>();
-const DEFAULT_DEV_JWT_SECRET = 'bizledger-dev-super-secure-jwt-secret-key-32chars!';
 const ACCESS_TOKEN_EXPIRY = 15 * 60; // 15 minutes
 const REFRESH_TOKEN_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
@@ -53,11 +53,15 @@ auth.post('/login', async (c) => {
     user.failedAttempts += 1;
     if (user.failedAttempts >= 5) {
       user.lockedUntil = new Date(Date.now() + 15 * 60 * 1000); // 15 mins lock
-      recordAuditLog({
-        businessId: user.businessId,
-        userId: user.id,
-        action: 'ACCOUNT_LOCKED',
-        details: { reason: '5 consecutive failed password attempts' },
+      await memoryStore.runAtomic(async (client) => {
+        if (client) await upsertUserRel(client, user);
+        recordAuditLog({
+          businessId: user.businessId,
+          userId: user.id,
+          action: 'ACCOUNT_LOCKED',
+          details: { reason: '5 consecutive failed password attempts' },
+          client,
+        });
       });
       return c.json({
         error: {
@@ -66,6 +70,9 @@ auth.post('/login', async (c) => {
         },
       }, 403);
     }
+    await memoryStore.runAtomic(async (client) => {
+      if (client) await upsertUserRel(client, user);
+    });
     return c.json({ error: { code: 'INVALID_CREDENTIALS', message: 'Invalid username/email or password' } }, 401);
   }
 
@@ -75,7 +82,7 @@ auth.post('/login', async (c) => {
   user.lastLoginAt = new Date().toISOString();
 
   // Create JWT access token
-  const secret = c.env?.JWT_SECRET || DEFAULT_DEV_JWT_SECRET;
+  const secret = getJwtSecret(c.env);
   const accessToken = await signJwt(
     {
       sub: user.id,
@@ -89,19 +96,30 @@ auth.post('/login', async (c) => {
   // Create Refresh Token
   const refreshToken = generateRandomHex(32);
   const tokenHash = await hashPassword(refreshToken, 2000);
-  memoryStore.refreshTokens.push({
+  const rtRecord = {
     id: crypto.randomUUID(),
     userId: user.id,
     tokenHash,
     expiresAt: new Date(Date.now() + REFRESH_TOKEN_EXPIRY_MS),
     revoked: false,
-  });
+  };
+  memoryStore.refreshTokens.push(rtRecord);
 
-  recordAuditLog({
-    businessId: user.businessId,
-    userId: user.id,
-    action: 'USER_LOGIN',
-    details: { username: user.username },
+  await memoryStore.runAtomic(async (client) => {
+    if (client) {
+      await upsertUserRel(client, user);
+      await client.query(
+        `INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, revoked) VALUES ($1,$2,$3,$4,$5)`,
+        [rtRecord.id, rtRecord.userId, rtRecord.tokenHash, rtRecord.expiresAt.toISOString(), false]
+      );
+    }
+    recordAuditLog({
+      businessId: user.businessId,
+      userId: user.id,
+      action: 'USER_LOGIN',
+      details: { username: user.username },
+      client,
+    });
   });
 
   const business =
@@ -169,7 +187,7 @@ auth.post('/register', async (c) => {
     ownerPasswordHash: passwordHash,
   });
 
-  const secret = c.env?.JWT_SECRET || DEFAULT_DEV_JWT_SECRET;
+  const secret = getJwtSecret(c.env);
   const accessToken = await signJwt(
     {
       sub: user.id,
@@ -182,12 +200,36 @@ auth.post('/register', async (c) => {
 
   const refreshToken = generateRandomHex(32);
   const tokenHash = await hashPassword(refreshToken, 10000);
-  memoryStore.refreshTokens.push({
+  const rtRecord = {
     id: crypto.randomUUID(),
     userId: user.id,
     tokenHash,
     expiresAt: new Date(Date.now() + REFRESH_TOKEN_EXPIRY_MS),
     revoked: false,
+  };
+  memoryStore.refreshTokens.push(rtRecord);
+
+  await memoryStore.runAtomic(async (client) => {
+    if (client) {
+      await upsertBusinessRel(client, business);
+      for (const acc of memoryStore.accounts.filter((a) => a.businessId === business.id)) {
+        await upsertAccountRel(client, acc);
+      }
+      await upsertUserRel(client, user);
+      await client.query(
+        `INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, revoked) VALUES ($1,$2,$3,$4,$5)`,
+        [rtRecord.id, rtRecord.userId, rtRecord.tokenHash, rtRecord.expiresAt.toISOString(), false]
+      );
+    }
+    recordAuditLog({
+      businessId: business.id,
+      userId: user.id,
+      action: 'REGISTER_BUSINESS',
+      entity: 'businesses',
+      entityId: business.id,
+      details: { businessName: business.name, ownerUsername: user.username },
+      client,
+    });
   });
 
   return c.json(
@@ -242,7 +284,7 @@ auth.post('/refresh', async (c) => {
     return c.json({ error: { code: 'UNAUTHORIZED', message: 'Invalid or expired refresh token' } }, 401);
   }
 
-  const secret = c.env?.JWT_SECRET || DEFAULT_DEV_JWT_SECRET;
+  const secret = getJwtSecret(c.env);
   const accessToken = await signJwt(
     {
       sub: user.id,
@@ -320,11 +362,15 @@ auth.post('/change-password', async (c) => {
   user.passwordHash = await hashPassword(parsed.data.newPassword);
   user.mustChangePassword = false;
 
-  recordAuditLog({
-    businessId: user.businessId,
-    userId: user.id,
-    action: 'CHANGE_PASSWORD',
-    details: { username: user.username },
+  await memoryStore.runAtomic(async (client) => {
+    if (client) await upsertUserRel(client, user);
+    recordAuditLog({
+      businessId: user.businessId,
+      userId: user.id,
+      action: 'CHANGE_PASSWORD',
+      details: { username: user.username },
+      client,
+    });
   });
 
   return c.json({ success: true, message: 'Password changed successfully' });

@@ -13,18 +13,20 @@ import { dashboardRoutes } from './routes/dashboard';
 import { settingsRoute, auditRoute, backupRoute } from './routes/settings';
 import { adminRoutes } from './routes/admin';
 import { importRoutes } from './routes/imports';
+import { bankingRoutes } from './routes/banking';
+import { idempotencyMiddleware } from './middleware/idempotency';
 import { memoryStore } from './store';
 import { formatPaise } from '@bizledger/shared';
 
 const app = new Hono<AppContext>();
 
-// Hydrate c.env from process.env if running on Node.js / Neon Functions
+// Hydrate c.env from process.env if running on Node.js / Neon Functions (no insecure JWT fallback)
 app.use('*', async (c, next) => {
   if (!c.env) {
     (c as any).env = {};
   }
   c.env.DATABASE_URL = c.env.DATABASE_URL || process.env.DATABASE_URL;
-  c.env.JWT_SECRET = c.env.JWT_SECRET || process.env.JWT_SECRET || 'bizledger-super-secure-production-jwt-key-2026';
+  c.env.JWT_SECRET = c.env.JWT_SECRET || process.env.JWT_SECRET;
   c.env.ALLOWED_ORIGIN = c.env.ALLOWED_ORIGIN || process.env.ALLOWED_ORIGIN || '*';
   c.env.RESEND_API_KEY = c.env.RESEND_API_KEY || process.env.RESEND_API_KEY;
   c.env.EMAIL_FROM = c.env.EMAIL_FROM || process.env.EMAIL_FROM;
@@ -39,10 +41,10 @@ app.use('*', async (c, next) => {
     await memoryStore.syncIfNeeded(dbUrl);
   }
   await next();
-  if (dbUrl && ['POST', 'PUT', 'DELETE', 'PATCH'].includes(c.req.method) && c.res.status < 400) {
-    await memoryStore.persistToDatabase().catch((e) => console.error('[Persistence] Auto-save error:', e));
-  }
 });
+
+// Idempotency control for mutating API v1 requests with Idempotency-Key header
+app.use('/api/v1/*', idempotencyMiddleware);
 
 // CORS middleware allowing GitHub Pages, custom domains, and localhost
 app.use('*', async (c, next) => {
@@ -56,6 +58,8 @@ app.use('*', async (c, next) => {
       'X-Business-Id',
       'x-requested-with',
       'X-Requested-With',
+      'Idempotency-Key',
+      'x-idempotency-key',
       'Accept',
       'Origin',
       'Cache-Control',
@@ -82,16 +86,17 @@ app.use('*', async (c, next) => {
 });
 
 // Standard Error Handler
-app.onError((err, c) => {
+app.onError((err: any, c) => {
   console.error('API Error:', err);
+  const status = err?.status || (err?.code === 'CONCURRENT_MODIFICATION' ? 409 : err?.code === 'PERIOD_LOCKED' ? 403 : 500);
   return c.json(
     {
       error: {
-        code: 'INTERNAL_SERVER_ERROR',
-        message: err.message || 'An unexpected error occurred',
+        code: err?.code || 'INTERNAL_SERVER_ERROR',
+        message: err?.message || 'An unexpected error occurred',
       },
     },
-    500
+    status
   );
 });
 
@@ -123,6 +128,7 @@ app.route('/api/v1/audit-log', auditRoute);
 app.route('/api/v1/backup', backupRoute);
 app.route('/api/v1/admin', adminRoutes);
 app.route('/api/v1/imports', importRoutes);
+app.route('/api/v1/banking', bankingRoutes);
 
 export { app };
 

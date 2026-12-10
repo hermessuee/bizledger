@@ -48,3 +48,67 @@ export function requirePermission(
     await next();
   };
 }
+
+export function requireAnyPermission(
+  checks: Array<[MenuKey, PermissionAction]>
+): MiddlewareHandler<AppContext> {
+  return async (c, next) => {
+    const user = c.get('user');
+    if (!user) {
+      return c.json(
+        { error: { code: 'UNAUTHORIZED', message: 'Authentication required' } },
+        401
+      );
+    }
+
+    if (user.role === 'super_admin' || user.role === 'owner') {
+      return next();
+    }
+
+    const allowed = checks.some(([menuKey, action]) => {
+      const permField = ACTION_MAP[action];
+      const userMenuPerm = user.permissions?.[menuKey];
+      return Boolean(userMenuPerm && userMenuPerm[permField]);
+    });
+
+    if (!allowed) {
+      return c.json(
+        {
+          error: {
+            code: 'FORBIDDEN',
+            message: 'Permission denied for this operation',
+          },
+        },
+        403
+      );
+    }
+
+    await next();
+  };
+}
+
+export function requireRoles(
+  allowedRoles: Array<'super_admin' | 'owner' | 'accountant' | 'staff' | 'viewer'>
+): MiddlewareHandler<AppContext> {
+  return async (c, next) => {
+    const user = c.get('user');
+    if (!user) {
+      return c.json(
+        { error: { code: 'UNAUTHORIZED', message: 'Authentication required' } },
+        401
+      );
+    }
+    if (!allowedRoles.includes(user.role)) {
+      return c.json(
+        {
+          error: {
+            code: 'FORBIDDEN',
+            message: `Role restriction: requires one of [${allowedRoles.join(', ')}]`,
+          },
+        },
+        403
+      );
+    }
+    await next();
+  };
+}

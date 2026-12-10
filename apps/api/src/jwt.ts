@@ -1,5 +1,5 @@
 /**
- * JWT implementation using Web Crypto (HMAC-SHA256) for Cloudflare Workers
+ * JWT implementation using Web Crypto (HMAC-SHA256)
  */
 
 export interface JwtPayload {
@@ -8,6 +8,30 @@ export interface JwtPayload {
   role: string;
   exp: number; // unix timestamp in seconds
   iat: number;
+}
+
+const TEST_ONLY_JWT_SECRET = 'vitest-ephemeral-test-secret-key-minimum-32-bytes!';
+
+export function getJwtSecret(env?: { JWT_SECRET?: string }): string {
+  const configured =
+    env?.JWT_SECRET ||
+    (typeof process !== 'undefined' ? process.env?.JWT_SECRET : undefined);
+
+  if (configured && configured.trim().length >= 32) {
+    return configured.trim();
+  }
+
+  const isTestEnv =
+    typeof process !== 'undefined' &&
+    (process.env?.VITEST === 'true' || process.env?.NODE_ENV === 'test');
+
+  if (isTestEnv) {
+    return TEST_ONLY_JWT_SECRET;
+  }
+
+  throw new Error(
+    'SECURITY_CONFIG_ERROR: JWT_SECRET environment variable must be configured with at least 32 characters.'
+  );
 }
 
 function base64UrlEncode(data: string | Uint8Array): string {

@@ -1,9 +1,7 @@
 import { MiddlewareHandler } from 'hono';
 import { AppContext } from '../types';
-import { verifyJwt } from '../jwt';
+import { verifyJwt, getJwtSecret } from '../jwt';
 import { memoryStore } from '../store';
-
-const DEFAULT_DEV_JWT_SECRET = 'bizledger-dev-super-secure-jwt-secret-key-32chars!';
 
 export const authMiddleware: MiddlewareHandler<AppContext> = async (c, next) => {
   const authHeader = c.req.header('Authorization');
@@ -15,7 +13,7 @@ export const authMiddleware: MiddlewareHandler<AppContext> = async (c, next) => 
   }
 
   const token = authHeader.substring(7).trim();
-  const secret = c.env?.JWT_SECRET || DEFAULT_DEV_JWT_SECRET;
+  const secret = getJwtSecret(c.env);
 
   const payload = await verifyJwt(token, secret);
   if (!payload) {

@@ -418,21 +418,16 @@ export default function MasterGovernancePage() {
     );
   }, [bills, search]);
 
-  // Deletable visible row IDs for the currently active section
+  // Draft & void documents are deletable; all visible docs can be selected for Batch Void or Batch Delete
   const deletableVisibleIds = useMemo(() => {
-    const isSuperAdmin = user?.role === 'super_admin';
     if (activeTab === 'customers') return filteredCustomers.map((c) => c.id);
     if (activeTab === 'vendors') return filteredVendors.map((v) => v.id);
     if (activeTab === 'items') return filteredItems.map((i) => i.id);
     if (activeTab === 'invoices') {
-      return filteredInvoices
-        .filter((inv) => isSuperAdmin || inv.status !== 'posted')
-        .map((inv) => inv.id);
+      return filteredInvoices.map((inv) => inv.id);
     }
-    return filteredBills
-      .filter((b) => isSuperAdmin || b.status !== 'posted')
-      .map((b) => b.id);
-  }, [activeTab, filteredCustomers, filteredVendors, filteredItems, filteredInvoices, filteredBills, user?.role]);
+    return filteredBills.map((b) => b.id);
+  }, [activeTab, filteredCustomers, filteredVendors, filteredItems, filteredInvoices, filteredBills]);
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const allVisibleSelected =
@@ -454,31 +449,65 @@ export default function MasterGovernancePage() {
     }
   };
 
+  const handleBatchVoid = async () => {
+    if (activeTab !== 'invoices' && activeTab !== 'bills') return;
+    const list = activeTab === 'invoices' ? invoices : bills;
+    const postedIds = list.filter((d) => selectedSet.has(d.id) && d.status === 'posted').map((d) => d.id);
+    if (postedIds.length === 0) {
+      setBatchStatus({ type: 'error', message: 'No posted documents selected to void.' });
+      return;
+    }
+    if (!confirm(`Void ${postedIds.length} posted ${activeTab === 'invoices' ? 'sales invoice(s)' : 'purchase bill(s)'}? Contra reversal journal entries and stock reversals will be posted.`)) {
+      return;
+    }
+    try {
+      setBatchDeleting(true);
+      setBatchStatus(null);
+      let voided = 0;
+      for (const id of postedIds) {
+        await api.post(`/api/v1/documents/${id}/void`, { reason: 'Batch void reversal' });
+        voided++;
+      }
+      setBatchStatus({ type: 'success', message: `${voided} posted document(s) voided & reversed cleanly.` });
+      setSelectedIds([]);
+      await fetchAllData();
+    } catch (err: any) {
+      setBatchStatus({ type: 'error', message: err?.message || 'Failed to void selected documents.' });
+    } finally {
+      setBatchDeleting(false);
+    }
+  };
+
   const handleBatchDelete = async () => {
-    const idsToDelete = selectedIds.filter((id) => deletableVisibleIds.includes(id) || selectedSet.has(id));
+    let idsToDelete = selectedIds.filter((id) => deletableVisibleIds.includes(id) || selectedSet.has(id));
     if (idsToDelete.length === 0) return;
+
+    if (activeTab === 'invoices' || activeTab === 'bills') {
+      const docs = activeTab === 'invoices' ? invoices : bills;
+      const postedCount = docs.filter((d) => selectedSet.has(d.id) && d.status === 'posted').length;
+      if (postedCount > 0) {
+        idsToDelete = docs.filter((d) => selectedSet.has(d.id) && d.status !== 'posted').map((d) => d.id);
+        if (idsToDelete.length === 0) {
+          setBatchStatus({
+            type: 'error',
+            message: 'Posted documents are immutable and cannot be permanently deleted. Use Batch Void instead.',
+          });
+          return;
+        }
+      }
+    }
 
     const tabLabelMap: Record<MasterTab, string> = {
       customers: 'Customers',
       vendors: 'Vendors',
       items: 'Items & Services',
-      invoices: 'Sales Invoices',
-      bills: 'Purchase Bills',
+      invoices: 'Sales Invoices (Draft/Void)',
+      bills: 'Purchase Bills (Draft/Void)',
     };
-
-    const hasLockedDocs =
-      (activeTab === 'invoices' || activeTab === 'bills') &&
-      (activeTab === 'invoices' ? invoices : bills).some(
-        (d) => selectedSet.has(d.id) && d.status === 'posted'
-      );
-
-    const extraWarning = hasLockedDocs
-      ? '\n\n⚠️ Super-Admin Override: Selection includes LOCKED (POSTED) entries. Their accounting ledger journal entries will also be permanently deleted!'
-      : '';
 
     if (
       !confirm(
-        `Are you sure you want to permanently delete ${idsToDelete.length} selected ${tabLabelMap[activeTab]}? This action cannot be undone.${extraWarning}`
+        `Are you sure you want to permanently delete ${idsToDelete.length} selected ${tabLabelMap[activeTab]}? This action cannot be undone.`
       )
     ) {
       return;
@@ -631,6 +660,23 @@ export default function MasterGovernancePage() {
               <span>{allVisibleSelected ? 'Deselect All' : `Select All (${deletableVisibleIds.length})`}</span>
             </button>
 
+            {(activeTab === 'invoices' || activeTab === 'bills') && (
+              <button
+                type="button"
+                onClick={handleBatchVoid}
+                disabled={selectedIds.length === 0 || batchDeleting}
+                className={`inline-flex items-center space-x-1.5 px-3.5 py-2 font-bold rounded-xl text-xs shadow-xs transition ${
+                  selectedIds.length > 0
+                    ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                    : 'bg-amber-50 dark:bg-amber-950/30 text-amber-500 border border-amber-200 dark:border-amber-900/50 cursor-not-allowed'
+                }`}
+                title="Void selected posted documents with contra ledger & stock reversal"
+              >
+                <Ban className="w-3.5 h-3.5" />
+                <span>Batch Void</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleBatchDelete}
@@ -640,12 +686,12 @@ export default function MasterGovernancePage() {
                   ? 'bg-red-600 hover:bg-red-700 text-white'
                   : 'bg-red-50 dark:bg-red-950/30 text-red-400 border border-red-200 dark:border-red-900/50 cursor-not-allowed'
               }`}
-              title="Delete all selected records in this section"
+              title="Delete all selected draft/void/master records in this section"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>
                 {batchDeleting
-                  ? `Deleting ${selectedIds.length}...`
+                  ? `Processing ${selectedIds.length}...`
                   : `Batch Delete (${selectedIds.length})`}
               </span>
             </button>
@@ -683,7 +729,7 @@ export default function MasterGovernancePage() {
         {/* Locked Entry Note & Batch Feedback / Selection Banner */}
         {(activeTab === 'invoices' || activeTab === 'bills') && (
           <div className="text-[11px] text-slate-500 italic px-1">
-            Entries marked <span className="text-emerald-600 font-bold">LOCKED</span> cannot be edited to preserve accounting ledgers{user?.role === 'super_admin' ? ' (Super-Admin can still batch delete locked entries).' : ' (Locked entries cannot be deleted; use Void).'}
+            Entries marked <span className="text-emerald-600 font-bold">LOCKED</span> are immutable to preserve accounting integrity — use <span className="font-semibold text-amber-700">Void / Reversal</span> instead of permanent deletion. Drafts and voided rows can be deleted.
           </div>
         )}
 
@@ -1164,7 +1210,7 @@ export default function MasterGovernancePage() {
                     </tr>
                   ) : (
                     filteredInvoices.map((inv) => {
-                      const canDeleteRow = user?.role === 'super_admin' || inv.status !== 'posted';
+                      const canSelectRow = true;
                       const isSelected = selectedSet.has(inv.id);
                       return (
                         <tr
@@ -1179,13 +1225,9 @@ export default function MasterGovernancePage() {
                             <input
                               type="checkbox"
                               checked={isSelected}
-                              disabled={!canDeleteRow}
+                              disabled={!canSelectRow}
                               onChange={() => handleToggleSelectRow(inv.id)}
-                              title={
-                                canDeleteRow
-                                  ? 'Select invoice for batch delete'
-                                  : 'Locked posted entries can only be deleted by Super-Admin'
-                              }
+                              title="Select invoice for batch void or delete"
                               className="w-3.5 h-3.5 rounded accent-red-600 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
                             />
                           </td>
@@ -1243,24 +1285,13 @@ export default function MasterGovernancePage() {
                               </button>
                             </>
                           ) : inv.status === 'posted' ? (
-                            <>
-                              <button
-                                onClick={() => handleVoidDocument(inv)}
-                                className="px-2 py-0.5 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg text-[10px] font-semibold transition inline-flex items-center"
-                              >
-                                <Ban className="w-2.5 h-2.5 mr-0.5" />
-                                <span>Void</span>
-                              </button>
-                              {user?.role === 'super_admin' && (
-                                <button
-                                  onClick={() => handleSuperAdminDeleteDoc(inv)}
-                                  className="p-1 text-red-500 hover:text-red-700 rounded transition inline-flex items-center ml-1"
-                                  title="Super-Admin Master Delete"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                            </>
+                            <button
+                              onClick={() => handleVoidDocument(inv)}
+                              className="px-2 py-0.5 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg text-[10px] font-semibold transition inline-flex items-center"
+                            >
+                              <Ban className="w-2.5 h-2.5 mr-0.5" />
+                              <span>Void</span>
+                            </button>
                           ) : (
                             <>
                               <span className="text-slate-400 italic text-[11px]">No actions</span>
@@ -1325,7 +1356,7 @@ export default function MasterGovernancePage() {
                     </tr>
                   ) : (
                     filteredBills.map((b) => {
-                      const canDeleteRow = user?.role === 'super_admin' || b.status !== 'posted';
+                      const canSelectRow = true;
                       const isSelected = selectedSet.has(b.id);
                       return (
                         <tr
@@ -1340,13 +1371,9 @@ export default function MasterGovernancePage() {
                             <input
                               type="checkbox"
                               checked={isSelected}
-                              disabled={!canDeleteRow}
+                              disabled={!canSelectRow}
                               onChange={() => handleToggleSelectRow(b.id)}
-                              title={
-                                canDeleteRow
-                                  ? 'Select bill for batch delete'
-                                  : 'Locked posted entries can only be deleted by Super-Admin'
-                              }
+                              title="Select bill for batch void or delete"
                               className="w-3.5 h-3.5 rounded accent-red-600 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
                             />
                           </td>
@@ -1404,24 +1431,13 @@ export default function MasterGovernancePage() {
                               </button>
                             </>
                           ) : b.status === 'posted' ? (
-                            <>
-                              <button
-                                onClick={() => handleVoidDocument(b)}
-                                className="px-2 py-0.5 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg text-[10px] font-semibold transition inline-flex items-center"
-                              >
-                                <Ban className="w-2.5 h-2.5 mr-0.5" />
-                                <span>Void</span>
-                              </button>
-                              {user?.role === 'super_admin' && (
-                                <button
-                                  onClick={() => handleSuperAdminDeleteDoc(b)}
-                                  className="p-1 text-red-500 hover:text-red-700 rounded transition inline-flex items-center ml-1"
-                                  title="Super-Admin Master Delete"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                            </>
+                            <button
+                              onClick={() => handleVoidDocument(b)}
+                              className="px-2 py-0.5 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg text-[10px] font-semibold transition inline-flex items-center"
+                            >
+                              <Ban className="w-2.5 h-2.5 mr-0.5" />
+                              <span>Void</span>
+                            </button>
                           ) : (
                             <>
                               <span className="text-slate-400 italic text-[11px]">No actions</span>

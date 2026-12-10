@@ -213,8 +213,11 @@ reports.get('/balance-sheet', requirePermission('reports', 'view'), (c) => {
 // GET /reports/ledger/:accountId
 reports.get('/ledger/:accountId', requirePermission('reports', 'view'), (c) => {
   const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
   const accountId = c.req.param('accountId');
-  const acct = memoryStore.accounts.find((a) => a.id === accountId && a.businessId === businessId);
+  const acct = memoryStore.accounts.find((a) => a.id === accountId && (isAll || a.businessId === businessId));
   if (!acct) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Account not found' } }, 404);
   }
@@ -223,7 +226,7 @@ reports.get('/ledger/:accountId', requirePermission('reports', 'view'), (c) => {
   let runningBalance = 0;
 
   for (const entry of memoryStore.journalEntries) {
-    if (entry.businessId === businessId && !entry.isVoid) {
+    if (entry.businessId === acct.businessId && !entry.isVoid) {
       for (const line of entry.lines) {
         if (line.accountId === accountId) {
           if (acct.type === 'asset' || acct.type === 'expense') {
@@ -250,6 +253,9 @@ reports.get('/ledger/:accountId', requirePermission('reports', 'view'), (c) => {
 // GET /reports/gst-summary
 reports.get('/gst-summary', requirePermission('gst', 'view'), (c) => {
   const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
 
   let outputCgst = 0;
   let outputSgst = 0;
@@ -259,7 +265,7 @@ reports.get('/gst-summary', requirePermission('gst', 'view'), (c) => {
   let inputIgst = 0;
 
   for (const doc of memoryStore.documents) {
-    if (doc.businessId === businessId && doc.status === 'posted') {
+    if ((isAll || doc.businessId === businessId) && doc.status === 'posted') {
       for (const l of doc.lines) {
         if (doc.docType === 'sales_invoice') {
           outputCgst += l.cgst;
@@ -280,7 +286,7 @@ reports.get('/gst-summary', requirePermission('gst', 'view'), (c) => {
 
   // Sales register (GSTR-1 style)
   const salesRegister = memoryStore.documents
-    .filter((d) => d.businessId === businessId && d.docType === 'sales_invoice' && d.status === 'posted')
+    .filter((d) => (isAll || d.businessId === businessId) && d.docType === 'sales_invoice' && d.status === 'posted')
     .map((doc) => {
       const party = memoryStore.parties.find((p) => p.id === doc.partyId);
       let cgst = 0, sgst = 0, igst = 0;
@@ -496,8 +502,8 @@ reports.get('/psr', requirePermission('reports', 'view'), async (c) => {
   const toDate = c.req.query('toDate');
   const search = (c.req.query('search') || '').trim().toLowerCase();
 
-  const isAll = isSuperAdmin && (queryBiz === 'all' || (!queryBiz && businessId === 'all'));
-  const targetBizId = isAll ? 'all' : (queryBiz && queryBiz !== 'all' ? queryBiz : businessId);
+  const isAll = isSuperAdmin && (queryBiz === 'all' || (!queryBiz && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000')));
+  const targetBizId = isAll ? 'all' : ((isSuperAdmin && queryBiz && queryBiz !== 'all') ? queryBiz : businessId);
 
   let docs = memoryStore.documents.filter((d) => d.docType === 'sales_invoice' && d.status === 'posted');
   if (!isAll) {

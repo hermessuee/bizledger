@@ -5,7 +5,7 @@ import { AppShell } from '@/components/layout/AppShell';
 import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
 import { formatPaise, GST_RATES, ITEM_UNITS } from '@bizledger/shared';
-import { Plus, Package, Search, X, Trash2, Edit3, Download, Tag, Layers, CheckCircle2, ArrowUpDown, ChevronUp, ChevronDown } from 'lucide-react';
+import { Plus, Package, Search, X, Trash2, Edit3, Download, Tag, Layers, CheckCircle2, ArrowUpDown, ChevronUp, ChevronDown, History, SlidersHorizontal } from 'lucide-react';
 
 export default function ItemsPage() {
   const { user, hasPermission } = useAuth();
@@ -40,6 +40,59 @@ export default function ItemsPage() {
   const [gstRatePercent, setGstRatePercent] = useState(0);
   const [openingStockQty, setOpeningStockQty] = useState('0');
   const [discountPercentage, setDiscountPercentage] = useState('0');
+
+  // Stock Ledger & Adjustment Modal State
+  const [isStockLedgerOpen, setIsStockLedgerOpen] = useState(false);
+  const [stockLedgerTitle, setStockLedgerTitle] = useState('All Stock Movements');
+  const [stockMovements, setStockMovements] = useState<any[]>([]);
+  const [loadingLedger, setLoadingLedger] = useState(false);
+
+  const [adjustItem, setAdjustItem] = useState<any | null>(null);
+  const [adjustDelta, setAdjustDelta] = useState('');
+  const [adjustDate, setAdjustDate] = useState(new Date().toISOString().split('T')[0]);
+  const [adjustNotes, setAdjustNotes] = useState('');
+  const [adjustSubmitting, setAdjustSubmitting] = useState(false);
+
+  const openStockLedger = async (item?: any) => {
+    setStockLedgerTitle(item ? `Stock Ledger: ${item.name || item.skuName}` : 'Inventory Stock Movement Ledger');
+    setIsStockLedgerOpen(true);
+    setLoadingLedger(true);
+    try {
+      const q = item ? `?itemId=${encodeURIComponent(item.id)}` : '';
+      const res = await api.get(`/api/v1/items/stock-ledger${q}`);
+      setStockMovements(res.movements || []);
+    } catch {
+      setStockMovements([]);
+    } finally {
+      setLoadingLedger(false);
+    }
+  };
+
+  const handleAdjustStockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adjustItem) return;
+    const delta = parseFloat(adjustDelta);
+    if (!Number.isFinite(delta) || delta === 0) {
+      alert('Enter a non-zero quantity delta (positive to add, negative to deduct).');
+      return;
+    }
+    try {
+      setAdjustSubmitting(true);
+      await api.post(`/api/v1/items/${adjustItem.id}/adjust-stock`, {
+        qtyDelta: delta,
+        movementDate: adjustDate,
+        notes: adjustNotes.trim() || 'Manual stock adjustment',
+      });
+      setAdjustItem(null);
+      setAdjustDelta('');
+      setAdjustNotes('');
+      await fetchItems();
+    } catch (err: any) {
+      alert(err.message || 'Failed to adjust stock');
+    } finally {
+      setAdjustSubmitting(false);
+    }
+  };
 
   const fetchItems = async () => {
     try {
@@ -307,6 +360,14 @@ export default function ItemsPage() {
 
           <div className="flex flex-wrap items-center gap-2">
             <button
+              onClick={() => openStockLedger()}
+              className="inline-flex items-center px-3.5 py-2 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded-xl text-xs font-semibold shadow-xs transition"
+            >
+              <History className="w-4 h-4 mr-1.5" />
+              <span>Stock Ledger</span>
+            </button>
+
+            <button
               onClick={handleDownloadSampleCsv}
               className="inline-flex items-center px-3.5 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-semibold shadow-xs transition"
               title="Download standardized CSV upload template with exact headers"
@@ -461,6 +522,27 @@ export default function ItemsPage() {
                           )}
                         </td>
                         <td className="py-2.5 px-3 text-right space-x-1 whitespace-nowrap">
+                          {hasPermission('items', 'edit') && (
+                            <button
+                              onClick={() => {
+                                setAdjustItem(item);
+                                setAdjustDelta('');
+                                setAdjustDate(new Date().toISOString().split('T')[0]);
+                                setAdjustNotes('');
+                              }}
+                              className="p-1 text-slate-500 hover:text-emerald-600 rounded transition inline-flex items-center"
+                              title="Adjust Stock Qty"
+                            >
+                              <SlidersHorizontal className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            onClick={() => openStockLedger(item)}
+                            className="p-1 text-slate-500 hover:text-indigo-600 rounded transition inline-flex items-center"
+                            title="View Item Stock Ledger"
+                          >
+                            <History className="w-3.5 h-3.5" />
+                          </button>
                           <button
                             onClick={() => handleOpenEdit(item)}
                             className="p-1 text-slate-500 hover:text-blue-600 rounded transition inline-flex items-center"
@@ -750,6 +832,116 @@ export default function ItemsPage() {
                   className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold shadow-md shadow-blue-500/20"
                 >
                   {editingItemId ? 'Update SKU Item' : 'Save SKU Item'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Stock Movement Ledger Modal */}
+      {isStockLedgerOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl max-w-4xl w-full max-h-[85vh] flex flex-col border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <div className="px-5 py-4 border-b flex justify-between items-center">
+              <div className="flex items-center gap-2">
+                <History className="w-4 h-4 text-emerald-600" />
+                <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100">{stockLedgerTitle}</h3>
+              </div>
+              <button onClick={() => setIsStockLedgerOpen(false)} className="p-1 text-slate-400 hover:text-slate-600">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="overflow-y-auto flex-1">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 uppercase font-semibold border-b text-[10px]">
+                  <tr>
+                    <th className="py-2.5 px-4">Date</th>
+                    <th className="py-2.5 px-4">Item</th>
+                    <th className="py-2.5 px-4">Type</th>
+                    <th className="py-2.5 px-4 text-right">Qty Delta</th>
+                    <th className="py-2.5 px-4 text-right">Balance After</th>
+                    <th className="py-2.5 px-4">Notes</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {loadingLedger ? (
+                    <tr><td colSpan={6} className="py-8 text-center text-slate-400">Loading stock movements...</td></tr>
+                  ) : stockMovements.length === 0 ? (
+                    <tr><td colSpan={6} className="py-8 text-center text-slate-400">No stock movements recorded yet.</td></tr>
+                  ) : (
+                    stockMovements.map((mv) => (
+                      <tr key={mv.id} className="hover:bg-slate-50/70">
+                        <td className="py-2 px-4 font-mono whitespace-nowrap">{mv.movementDate}</td>
+                        <td className="py-2 px-4 font-semibold">{mv.itemName}</td>
+                        <td className="py-2 px-4 uppercase text-[10px] font-bold text-slate-600">{mv.movementType}</td>
+                        <td className={`py-2 px-4 text-right font-mono font-bold ${mv.qtyDelta >= 0 ? 'text-emerald-600' : 'text-red-600'}`}>
+                          {mv.qtyDelta > 0 ? `+${mv.qtyDelta}` : mv.qtyDelta} {mv.unit}
+                        </td>
+                        <td className="py-2 px-4 text-right font-mono font-bold">{mv.balanceAfter} {mv.unit}</td>
+                        <td className="py-2 px-4 text-slate-500">{mv.notes || '—'}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Manual Stock Adjustment Modal */}
+      {adjustItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl max-w-md w-full border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <div className="px-5 py-4 border-b flex justify-between items-center">
+              <h3 className="font-bold text-sm">Adjust Stock: {adjustItem.name || adjustItem.skuName}</h3>
+              <button onClick={() => setAdjustItem(null)} className="p-1 text-slate-400 hover:text-slate-600">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleAdjustStockSubmit} className="p-5 space-y-3.5 text-xs">
+              <div className="p-2.5 bg-slate-50 rounded-lg text-slate-700 font-semibold">
+                Current Stock On Hand: <span className="font-mono text-blue-700">{adjustItem.stockQty || 0} {adjustItem.unit || 'PCS'}</span>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Quantity Adjustment (+ to add, - to deduct) *</label>
+                <input
+                  type="number"
+                  step="any"
+                  required
+                  value={adjustDelta}
+                  onChange={(e) => setAdjustDelta(e.target.value)}
+                  placeholder="e.g. 50 or -10"
+                  className="w-full px-3 py-2 border rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Adjustment Date *</label>
+                <input
+                  type="date"
+                  required
+                  value={adjustDate}
+                  onChange={(e) => setAdjustDate(e.target.value)}
+                  className="w-full px-3 py-2 border rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Reason / Notes</label>
+                <input
+                  type="text"
+                  value={adjustNotes}
+                  onChange={(e) => setAdjustNotes(e.target.value)}
+                  placeholder="e.g. Physical stock count reconciliation"
+                  className="w-full px-3 py-2 border rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setAdjustItem(null)} className="px-4 py-2 border rounded-lg font-semibold">
+                  Cancel
+                </button>
+                <button type="submit" disabled={adjustSubmitting} className="px-4 py-2 bg-emerald-600 text-white rounded-lg font-bold disabled:opacity-50">
+                  {adjustSubmitting ? 'Saving...' : 'Save Adjustment'}
                 </button>
               </div>
             </form>
