@@ -232,8 +232,8 @@ admin.delete('/businesses/:id', async (c) => {
   let removedName = '';
   await memoryStore.runAtomic(async (client) => {
     if (client) {
-      await client.query(`DELETE FROM payment_allocations WHERE payment_id IN (SELECT id FROM payments WHERE business_id = $1)`, [id]);
-      await client.query(`DELETE FROM payments WHERE business_id = $1`, [id]);
+      await client.query(`DELETE FROM payment_allocations WHERE payment_id IN (SELECT id FROM payments_received_paid WHERE business_id = $1)`, [id]);
+      await client.query(`DELETE FROM payments_received_paid WHERE business_id = $1`, [id]);
       await client.query(`DELETE FROM stock_movements WHERE business_id = $1`, [id]);
       await client.query(`DELETE FROM bank_statement_lines WHERE business_id = $1`, [id]);
       await client.query(`DELETE FROM cheques WHERE business_id = $1`, [id]);
@@ -955,7 +955,7 @@ admin.delete('/transactions/:type/:id', async (c) => {
       }
       if (client) {
         await client.query(`DELETE FROM payment_allocations WHERE payment_id = $1`, [pay.id]);
-        await client.query(`DELETE FROM payments WHERE id = $1`, [pay.id]);
+        await client.query(`DELETE FROM payments_received_paid WHERE id = $1`, [pay.id]);
       }
       const removed = memoryStore.payments.splice(idx, 1)[0];
       recordAuditLog({

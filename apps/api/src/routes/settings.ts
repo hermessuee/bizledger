@@ -281,8 +281,8 @@ backupRoute.post(
     await memoryStore.runAtomic(async (client) => {
       if (client) {
         const bizArr = Array.from(targetBizIds);
-        await client.query(`DELETE FROM payment_allocations WHERE payment_id IN (SELECT id FROM payments WHERE business_id = ANY($1::uuid[]))`, [bizArr]);
-        await client.query(`DELETE FROM payments WHERE business_id = ANY($1::uuid[])`, [bizArr]);
+        await client.query(`DELETE FROM payment_allocations WHERE payment_id IN (SELECT id FROM payments_received_paid WHERE business_id = ANY($1::uuid[]))`, [bizArr]);
+        await client.query(`DELETE FROM payments_received_paid WHERE business_id = ANY($1::uuid[])`, [bizArr]);
         await client.query(`DELETE FROM stock_movements WHERE business_id = ANY($1::uuid[])`, [bizArr]);
         await client.query(`DELETE FROM bank_statement_lines WHERE business_id = ANY($1::uuid[])`, [bizArr]);
         await client.query(`DELETE FROM cheques WHERE business_id = ANY($1::uuid[])`, [bizArr]);

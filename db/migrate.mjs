@@ -1,8 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import pg from 'pg';
-
-const { Client } = pg;
+import { Pool } from '@neondatabase/serverless';
 
 // Load .env.local if present and DATABASE_URL is not already passed via CLI/env
 const envPath = path.resolve(process.cwd(), '.env.local');
@@ -30,9 +28,11 @@ if (!dbUrl) {
   process.exit(1);
 }
 
-const client = new Client({
+const pool = new Pool({
   connectionString: dbUrl,
-  ssl: { rejectUnauthorized: false },
+});
+pool.on('error', (err) => {
+  console.error('Neon Pool background error:', err);
 });
 
 async function migrateSnapshotToRelational(txClient) {
@@ -452,68 +452,74 @@ async function migrateSnapshotToRelational(txClient) {
 }
 
 async function runMigrations() {
-  console.log('Connecting to Neon Lakebase Postgres via TCP/TLS...');
-  await client.connect();
-  console.log('✓ Connected successfully');
+  console.log('Connecting to Neon Lakebase Postgres via WebSocket/TLS (port 443)...');
+  const client = await pool.connect();
+  client.on('error', (err) => {
+    console.error('Migration client error:', err);
+  });
+  try {
+    console.log('✓ Connected successfully');
 
-  await client.query(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      filename TEXT PRIMARY KEY,
-      applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-    )
-  `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        filename TEXT PRIMARY KEY,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `);
 
-  const migrationsDir = path.resolve(process.cwd(), 'db/migrations');
-  const files = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
+    const migrationsDir = path.resolve(process.cwd(), 'db/migrations');
+    const files = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
 
-  for (const file of files) {
-    const check = await client.query('SELECT 1 FROM schema_migrations WHERE filename = $1', [file]);
-    if (check.rows.length > 0) {
-      console.log(`- Skipping already applied migration: ${file}`);
-      continue;
+    for (const file of files) {
+      const check = await client.query('SELECT 1 FROM schema_migrations WHERE filename = $1', [file]);
+      if (check.rows.length > 0) {
+        console.log(`- Skipping already applied migration: ${file}`);
+        continue;
+      }
+
+      const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
+      console.log(`Applying ${file}...`);
+      await client.query('BEGIN');
+      try {
+        await client.query(sql);
+        await client.query('INSERT INTO schema_migrations (filename) VALUES ($1)', [file]);
+        await client.query('COMMIT');
+        console.log(`✓ ${file} applied successfully`);
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      }
     }
 
-    const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
-    console.log(`Applying ${file}...`);
+    // Safely migrate any system_store_snapshot data into relational tables
     await client.query('BEGIN');
     try {
-      await client.query(sql);
-      await client.query('INSERT INTO schema_migrations (filename) VALUES ($1)', [file]);
+      await migrateSnapshotToRelational(client);
       await client.query('COMMIT');
-      console.log(`✓ ${file} applied successfully`);
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
     }
+
+    // Verify row counts
+    const counts = await client.query(`
+      SELECT 'businesses' AS tbl, count(*)::int AS cnt FROM businesses
+      UNION ALL SELECT 'users', count(*)::int FROM users
+      UNION ALL SELECT 'parties', count(*)::int FROM parties
+      UNION ALL SELECT 'items', count(*)::int FROM items
+      UNION ALL SELECT 'documents', count(*)::int FROM documents
+      UNION ALL SELECT 'journal_entries', count(*)::int FROM journal_entries
+      UNION ALL SELECT 'audit_log', count(*)::int FROM audit_log
+    `);
+    console.log('✓ Relational verification counts:', counts.rows);
+  } finally {
+    client.release();
+    await pool.end();
   }
-
-  // Safely migrate any system_store_snapshot data into relational tables
-  await client.query('BEGIN');
-  try {
-    await migrateSnapshotToRelational(client);
-    await client.query('COMMIT');
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  }
-
-  // Verify row counts
-  const counts = await client.query(`
-    SELECT 'businesses' AS tbl, count(*)::int AS cnt FROM businesses
-    UNION ALL SELECT 'users', count(*)::int FROM users
-    UNION ALL SELECT 'parties', count(*)::int FROM parties
-    UNION ALL SELECT 'items', count(*)::int FROM items
-    UNION ALL SELECT 'documents', count(*)::int FROM documents
-    UNION ALL SELECT 'journal_entries', count(*)::int FROM journal_entries
-    UNION ALL SELECT 'audit_log', count(*)::int FROM audit_log
-  `);
-  console.log('✓ Relational verification counts:', counts.rows);
-
-  await client.end();
 }
 
 runMigrations().catch(async (err) => {
   console.error('Migration failed:', err);
-  await client.end().catch(() => {});
+  await pool.end().catch(() => {});
   process.exit(1);
 });
