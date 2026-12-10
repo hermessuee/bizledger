@@ -5,16 +5,24 @@ import { memoryStore } from '../store';
 import { MenuKey, Business, MENU_KEYS, Role, ChequeItem } from '@bizledger/shared';
 import { recordAuditLog } from '../audit';
 import { hashPassword } from '../crypto';
+import {
+  upsertBusinessRel,
+  upsertUserRel,
+  upsertAccountRel,
+  upsertDocumentRel,
+  insertPaymentRel,
+  upsertChequeRel,
+} from '../db-relational';
 
 const admin = new Hono<AppContext>();
 
 // Require authentication for all admin routes
 admin.use('/*', authMiddleware);
 
-// Middleware to ensure user is super_admin or owner
+// Middleware to ensure user is strictly super_admin
 admin.use('/*', async (c, next) => {
   const user = c.get('user');
-  if (user.role !== 'super_admin' && user.role !== 'owner') {
+  if (user.role !== 'super_admin') {
     return c.json({ error: { code: 'FORBIDDEN', message: 'Super Administrator privileges required' } }, 403);
   }
   await next();
@@ -65,32 +73,51 @@ admin.post('/businesses', async (c) => {
   }
 
   const passwordHash = await hashPassword(password);
-  const { business, user } = memoryStore.createBusiness({
-    name: businessName.trim(),
-    gstin: gstin ? gstin.trim().toUpperCase() : undefined,
-    stateCode: stateCode || (gstin ? gstin.trim().slice(0, 2) : '32'),
-    address: address ? address.trim() : undefined,
-    ownerName: ownerName.trim(),
-    ownerEmail: email.trim().toLowerCase(),
-    ownerUsername: username.trim().toLowerCase(),
-    ownerPasswordHash: passwordHash,
-  });
+  let createdBiz!: Business;
+  let createdUser!: any;
 
-  if (enabledMenus && Array.isArray(enabledMenus) && enabledMenus.length > 0) {
-    business.enabledMenus = enabledMenus;
-  }
+  await memoryStore.runAtomic(async (client) => {
+    const res = memoryStore.createBusiness({
+      name: businessName.trim(),
+      gstin: gstin ? gstin.trim().toUpperCase() : undefined,
+      stateCode: stateCode || (gstin ? gstin.trim().slice(0, 2) : '32'),
+      address: address ? address.trim() : undefined,
+      ownerName: ownerName.trim(),
+      ownerEmail: email.trim().toLowerCase(),
+      ownerUsername: username.trim().toLowerCase(),
+      ownerPasswordHash: passwordHash,
+    });
+    createdBiz = res.business;
+    createdUser = res.user;
 
-  recordAuditLog({
-    businessId: business.id,
-    userId: c.get('user').id,
-    action: 'SUPER_ADMIN_REGISTER_DISTRIBUTOR',
-    details: { businessName: business.name, ownerUsername: user.username },
+    if (enabledMenus && Array.isArray(enabledMenus) && enabledMenus.length > 0) {
+      createdBiz.enabledMenus = enabledMenus;
+    }
+
+    if (client) {
+      await upsertBusinessRel(client, createdBiz);
+      await upsertUserRel(client, createdUser);
+      const accts = memoryStore.accounts.filter((a) => a.businessId === createdBiz.id);
+      for (const a of accts) {
+        await upsertAccountRel(client, a);
+      }
+    }
+
+    recordAuditLog({
+      businessId: createdBiz.id,
+      userId: c.get('user').id,
+      action: 'SUPER_ADMIN_REGISTER_DISTRIBUTOR',
+      entity: 'businesses',
+      entityId: createdBiz.id,
+      details: { businessName: createdBiz.name, ownerUsername: createdUser.username },
+      client,
+    });
   });
 
   return c.json({
     success: true,
-    business,
-    user: { id: user.id, username: user.username, name: user.name, email: user.email },
+    business: createdBiz,
+    user: { id: createdUser.id, username: createdUser.username, name: createdUser.name, email: createdUser.email },
   }, 201);
 });
 
@@ -104,12 +131,19 @@ admin.put('/businesses/:id/modules', async (c) => {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Distributor business not found' } }, 404);
   }
 
-  business.enabledMenus = body.enabledMenus || [];
-  recordAuditLog({
-    businessId: business.id,
-    userId: c.get('user').id,
-    action: 'UPDATE_DISTRIBUTOR_MODULES',
-    details: { businessName: business.name, enabledCount: business.enabledMenus.length },
+  await memoryStore.runAtomic(async (client) => {
+    business.enabledMenus = body.enabledMenus || [];
+    business.version = Number(business.version ?? 1) + 1;
+    if (client) await upsertBusinessRel(client, business);
+    recordAuditLog({
+      businessId: business.id,
+      userId: c.get('user').id,
+      action: 'UPDATE_DISTRIBUTOR_MODULES',
+      entity: 'businesses',
+      entityId: business.id,
+      details: { businessName: business.name, enabledCount: business.enabledMenus.length },
+      client,
+    });
   });
 
   return c.json({ success: true, business });
@@ -125,12 +159,19 @@ admin.put('/businesses/:id/status', async (c) => {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Distributor business not found' } }, 404);
   }
 
-  business.status = body.status;
-  recordAuditLog({
-    businessId: business.id,
-    userId: c.get('user').id,
-    action: 'UPDATE_DISTRIBUTOR_STATUS',
-    details: { businessName: business.name, newStatus: body.status },
+  await memoryStore.runAtomic(async (client) => {
+    business.status = body.status;
+    business.version = Number(business.version ?? 1) + 1;
+    if (client) await upsertBusinessRel(client, business);
+    recordAuditLog({
+      businessId: business.id,
+      userId: c.get('user').id,
+      action: 'UPDATE_DISTRIBUTOR_STATUS',
+      entity: 'businesses',
+      entityId: business.id,
+      details: { businessName: business.name, newStatus: body.status },
+      client,
+    });
   });
 
   return c.json({ success: true, business });
@@ -152,17 +193,25 @@ admin.put('/businesses/:id', async (c) => {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Distributor business not found' } }, 404);
   }
 
-  if (body.name !== undefined && body.name.trim()) business.name = body.name.trim();
-  if (body.gstin !== undefined) business.gstin = body.gstin ? body.gstin.trim().toUpperCase() : undefined;
-  if (body.stateCode !== undefined && body.stateCode.trim()) business.stateCode = body.stateCode.trim();
-  if (body.address !== undefined) business.address = body.address.trim();
-  if (body.status !== undefined) business.status = body.status;
+  await memoryStore.runAtomic(async (client) => {
+    if (body.name !== undefined && body.name.trim()) business.name = body.name.trim();
+    if (body.gstin !== undefined) business.gstin = body.gstin ? body.gstin.trim().toUpperCase() : undefined;
+    if (body.stateCode !== undefined && body.stateCode.trim()) business.stateCode = body.stateCode.trim();
+    if (body.address !== undefined) business.address = body.address.trim();
+    if (body.status !== undefined) business.status = body.status;
+    business.version = Number(business.version ?? 1) + 1;
 
-  recordAuditLog({
-    businessId: business.id,
-    userId: c.get('user').id,
-    action: 'SUPER_ADMIN_UPDATE_BUSINESS',
-    details: { businessName: business.name, updates: body },
+    if (client) await upsertBusinessRel(client, business);
+
+    recordAuditLog({
+      businessId: business.id,
+      userId: c.get('user').id,
+      action: 'SUPER_ADMIN_UPDATE_BUSINESS',
+      entity: 'businesses',
+      entityId: business.id,
+      details: { businessName: business.name, updates: body },
+      client,
+    });
   });
 
   return c.json({ success: true, business });
@@ -180,26 +229,51 @@ admin.delete('/businesses/:id', async (c) => {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Distributor business not found' } }, 404);
   }
 
-  const removedBiz = memoryStore.businesses.splice(bIdx, 1)[0];
+  let removedName = '';
+  await memoryStore.runAtomic(async (client) => {
+    if (client) {
+      await client.query(`DELETE FROM payment_allocations WHERE payment_id IN (SELECT id FROM payments_received_paid WHERE business_id = $1)`, [id]);
+      await client.query(`DELETE FROM payments_received_paid WHERE business_id = $1`, [id]);
+      await client.query(`DELETE FROM stock_movements WHERE business_id = $1`, [id]);
+      await client.query(`DELETE FROM bank_statement_lines WHERE business_id = $1`, [id]);
+      await client.query(`DELETE FROM cheques WHERE business_id = $1`, [id]);
+      await client.query(`DELETE FROM journal_lines WHERE entry_id IN (SELECT id FROM journal_entries WHERE business_id = $1)`, [id]);
+      await client.query(`DELETE FROM journal_entries WHERE business_id = $1`, [id]);
+      await client.query(`DELETE FROM document_lines WHERE document_id IN (SELECT id FROM documents WHERE business_id = $1)`, [id]);
+      await client.query(`DELETE FROM documents WHERE business_id = $1`, [id]);
+      await client.query(`DELETE FROM items WHERE business_id = $1`, [id]);
+      await client.query(`DELETE FROM parties WHERE business_id = $1`, [id]);
+      await client.query(`DELETE FROM accounts WHERE business_id = $1`, [id]);
+      await client.query(`DELETE FROM doc_counters WHERE business_id = $1`, [id]);
+      await client.query(`DELETE FROM idempotency_keys WHERE business_id = $1`, [id]);
+      await client.query(`DELETE FROM users WHERE business_id = $1 AND role <> 'super_admin'`, [id]);
+      await client.query(`DELETE FROM businesses WHERE id = $1`, [id]);
+    }
 
-  // Clean up associated users (preserving platform super admin)
-  memoryStore.users = memoryStore.users.filter((u) => u.businessId !== id || u.role === 'super_admin');
-  // Clean up linked data
-  memoryStore.parties = memoryStore.parties.filter((p) => p.businessId !== id);
-  memoryStore.items = memoryStore.items.filter((i) => i.businessId !== id);
-  memoryStore.documents = memoryStore.documents.filter((d) => d.businessId !== id);
-  memoryStore.cheques = memoryStore.cheques.filter((ch) => ch.businessId !== id);
-  memoryStore.payments = memoryStore.payments.filter((pay) => pay.businessId !== id);
-  memoryStore.journalEntries = memoryStore.journalEntries.filter((j) => j.businessId !== id);
+    const removedBiz = memoryStore.businesses.splice(bIdx, 1)[0];
+    removedName = removedBiz.name;
+    memoryStore.users = memoryStore.users.filter((u) => u.businessId !== id || u.role === 'super_admin');
+    memoryStore.parties = memoryStore.parties.filter((p) => p.businessId !== id);
+    memoryStore.items = memoryStore.items.filter((i) => i.businessId !== id);
+    memoryStore.documents = memoryStore.documents.filter((d) => d.businessId !== id);
+    memoryStore.cheques = memoryStore.cheques.filter((ch) => ch.businessId !== id);
+    memoryStore.payments = memoryStore.payments.filter((pay) => pay.businessId !== id);
+    memoryStore.journalEntries = memoryStore.journalEntries.filter((j) => j.businessId !== id);
+    memoryStore.stockMovements = memoryStore.stockMovements.filter((m) => m.businessId !== id);
+    memoryStore.bankStatementLines = memoryStore.bankStatementLines.filter((l) => l.businessId !== id);
 
-  recordAuditLog({
-    businessId: id,
-    userId: c.get('user').id,
-    action: 'SUPER_ADMIN_DELETE_BUSINESS',
-    details: { businessName: removedBiz.name },
+    recordAuditLog({
+      businessId: id,
+      userId: c.get('user').id,
+      action: 'SUPER_ADMIN_DELETE_BUSINESS',
+      entity: 'businesses',
+      entityId: id,
+      details: { businessName: removedName },
+      client,
+    });
   });
 
-  return c.json({ success: true, message: `Distributor "${removedBiz.name}" and all associated data permanently deleted` });
+  return c.json({ success: true, message: `Distributor "${removedName}" and all associated data permanently deleted` });
 });
 
 // GET /api/v1/admin/businesses/:id/users - Super Admin views all users under a distributor firm
@@ -273,13 +347,19 @@ admin.post('/businesses/:id/users', async (c) => {
     }, {} as any),
   };
 
-  memoryStore.users.push(newUser);
+  await memoryStore.runAtomic(async (client) => {
+    if (client) await upsertUserRel(client, newUser);
+    memoryStore.users.push(newUser);
 
-  recordAuditLog({
-    businessId,
-    userId: c.get('user').id,
-    action: 'SUPER_ADMIN_CREATE_USER',
-    details: { targetUsername: newUser.username, targetRole: newUser.role, businessName: business.name },
+    recordAuditLog({
+      businessId,
+      userId: c.get('user').id,
+      action: 'SUPER_ADMIN_CREATE_USER',
+      entity: 'users',
+      entityId: newUser.id,
+      details: { targetUsername: newUser.username, targetRole: newUser.role, businessName: business.name },
+      client,
+    });
   });
 
   return c.json({
@@ -321,31 +401,28 @@ admin.put('/businesses/:id/users/:userId', async (c) => {
     }
   }
 
-  if (body.name !== undefined && body.name.trim()) user.name = body.name.trim();
-  if (body.username !== undefined && body.username.trim()) {
-    const newUsername = body.username.trim().toLowerCase();
-    const conflict = memoryStore.users.find((u) => u.id !== userId && u.username.toLowerCase() === newUsername);
-    if (conflict) {
-      return c.json({ error: { code: 'DUPLICATE_USER', message: 'Username is already in use by another account' } }, 409);
+  await memoryStore.runAtomic(async (client) => {
+    if (body.name !== undefined && body.name.trim()) user.name = body.name.trim();
+    if (body.username !== undefined && body.username.trim()) {
+      user.username = body.username.trim().toLowerCase();
     }
-    user.username = newUsername;
-  }
-  if (body.email !== undefined && body.email.trim()) {
-    const newEmail = body.email.trim().toLowerCase();
-    const conflict = memoryStore.users.find((u) => u.id !== userId && u.email.toLowerCase() === newEmail);
-    if (conflict) {
-      return c.json({ error: { code: 'DUPLICATE_USER', message: 'Email is already in use by another account' } }, 409);
+    if (body.email !== undefined && body.email.trim()) {
+      user.email = body.email.trim().toLowerCase();
     }
-    user.email = newEmail;
-  }
-  if (body.role !== undefined) user.role = body.role;
-  if (body.isActive !== undefined) user.isActive = body.isActive;
+    if (body.role !== undefined) user.role = body.role;
+    if (body.isActive !== undefined) user.isActive = body.isActive;
 
-  recordAuditLog({
-    businessId,
-    userId: c.get('user').id,
-    action: 'SUPER_ADMIN_UPDATE_USER',
-    details: { targetUserId: user.id, targetUsername: user.username, updates: body },
+    if (client) await upsertUserRel(client, user);
+
+    recordAuditLog({
+      businessId,
+      userId: c.get('user').id,
+      action: 'SUPER_ADMIN_UPDATE_USER',
+      entity: 'users',
+      entityId: user.id,
+      details: { targetUserId: user.id, targetUsername: user.username, updates: body },
+      client,
+    });
   });
 
   return c.json({
@@ -377,15 +454,22 @@ admin.post('/businesses/:id/users/:userId/password', async (c) => {
     return c.json({ error: { code: 'NOT_FOUND', message: 'User not found in this firm' } }, 404);
   }
 
-  user.passwordHash = await hashPassword(body.newPassword);
-  user.failedAttempts = 0;
-  user.lockedUntil = null;
+  const passwordHash = await hashPassword(body.newPassword);
+  await memoryStore.runAtomic(async (client) => {
+    user.passwordHash = passwordHash;
+    user.failedAttempts = 0;
+    user.lockedUntil = null;
+    if (client) await upsertUserRel(client, user);
 
-  recordAuditLog({
-    businessId,
-    userId: c.get('user').id,
-    action: 'SUPER_ADMIN_RESET_PASSWORD',
-    details: { targetUserId: user.id, targetUsername: user.username },
+    recordAuditLog({
+      businessId,
+      userId: c.get('user').id,
+      action: 'SUPER_ADMIN_RESET_PASSWORD',
+      entity: 'users',
+      entityId: user.id,
+      details: { targetUserId: user.id, targetUsername: user.username },
+      client,
+    });
   });
 
   return c.json({ success: true, message: `Password for user "${user.username}" updated successfully` });
@@ -405,16 +489,24 @@ admin.delete('/businesses/:id/users/:userId', async (c) => {
     return c.json({ error: { code: 'FORBIDDEN', message: 'Cannot delete platform Super Administrator' } }, 403);
   }
 
-  const uIdx = memoryStore.users.findIndex((u) => u.id === userId);
-  if (uIdx !== -1) {
-    memoryStore.users.splice(uIdx, 1);
-  }
+  await memoryStore.runAtomic(async (client) => {
+    if (client) {
+      await client.query(`DELETE FROM users WHERE id = $1`, [userId]);
+    }
+    const uIdx = memoryStore.users.findIndex((u) => u.id === userId);
+    if (uIdx !== -1) {
+      memoryStore.users.splice(uIdx, 1);
+    }
 
-  recordAuditLog({
-    businessId,
-    userId: c.get('user').id,
-    action: 'SUPER_ADMIN_DELETE_USER',
-    details: { targetUserId: userId, targetUsername: user.username },
+    recordAuditLog({
+      businessId,
+      userId: c.get('user').id,
+      action: 'SUPER_ADMIN_DELETE_USER',
+      entity: 'users',
+      entityId: userId,
+      details: { targetUserId: userId, targetUsername: user.username },
+      client,
+    });
   });
 
   return c.json({ success: true, message: `User "${user.username}" deleted successfully` });
@@ -611,13 +703,20 @@ admin.post('/transactions', async (c) => {
           lineTotal: amount,
         },
       ],
+      version: 1,
     };
-    memoryStore.documents.push(newDoc);
-    recordAuditLog({
-      businessId,
-      userId: currentUser.id,
-      action: 'SUPER_ADMIN_CREATE_DOCUMENT',
-      details: { docNo: newDoc.docNo, type, amount },
+    await memoryStore.runAtomic(async (client) => {
+      if (client) await upsertDocumentRel(client, newDoc as any);
+      memoryStore.documents.push(newDoc);
+      recordAuditLog({
+        businessId,
+        userId: currentUser.id,
+        action: 'SUPER_ADMIN_CREATE_DOCUMENT',
+        entity: 'documents',
+        entityId: newDoc.id,
+        details: { docNo: newDoc.docNo, type, amount },
+        client,
+      });
     });
     return c.json({ success: true, transaction: newDoc }, 201);
   }
@@ -632,13 +731,21 @@ admin.post('/transactions', async (c) => {
       mode: (mode as any) || 'bank',
       amount,
       reference: refNo || `SA-${Date.now().toString().slice(-4)}`,
+      allocations: [],
+      status: 'posted' as const,
     };
-    memoryStore.payments.push(newPay);
-    recordAuditLog({
-      businessId,
-      userId: currentUser.id,
-      action: `SUPER_ADMIN_CREATE_${type.toUpperCase()}`,
-      details: { amount, mode: newPay.mode },
+    await memoryStore.runAtomic(async (client) => {
+      if (client) await insertPaymentRel(client, newPay);
+      memoryStore.payments.push(newPay);
+      recordAuditLog({
+        businessId,
+        userId: currentUser.id,
+        action: `SUPER_ADMIN_CREATE_${type.toUpperCase()}`,
+        entity: 'payments',
+        entityId: newPay.id,
+        details: { amount, mode: newPay.mode },
+        client,
+      });
     });
     return c.json({ success: true, transaction: newPay }, 201);
   }
@@ -657,13 +764,20 @@ admin.post('/transactions', async (c) => {
       status: 'pending',
       remarks: narration || 'Super Admin Cheque Entry',
       createdAt: new Date().toISOString(),
+      version: 1,
     };
-    memoryStore.cheques.push(newCheque);
-    recordAuditLog({
-      businessId,
-      userId: currentUser.id,
-      action: 'SUPER_ADMIN_CREATE_CHEQUE',
-      details: { chequeNo: newCheque.chequeNo, amount },
+    await memoryStore.runAtomic(async (client) => {
+      if (client) await upsertChequeRel(client, newCheque);
+      memoryStore.cheques.push(newCheque);
+      recordAuditLog({
+        businessId,
+        userId: currentUser.id,
+        action: 'SUPER_ADMIN_CREATE_CHEQUE',
+        entity: 'cheques',
+        entityId: newCheque.id,
+        details: { chequeNo: newCheque.chequeNo, amount },
+        client,
+      });
     });
     return c.json({ success: true, transaction: newCheque }, 201);
   }
@@ -671,7 +785,7 @@ admin.post('/transactions', async (c) => {
   return c.json({ error: { code: 'INVALID_TYPE', message: `Unsupported transaction type: ${type}` } }, 400);
 });
 
-// PUT /api/v1/admin/transactions/:type/:id - Super Admin edits ANY transaction of ANY type
+// PUT /api/v1/admin/transactions/:type/:id - Super Admin edits transaction (drafts/cheques only; posted documents/journals use Void)
 admin.put('/transactions/:type/:id', async (c) => {
   const type = c.req.param('type');
   const id = c.req.param('id');
@@ -681,22 +795,35 @@ admin.put('/transactions/:type/:id', async (c) => {
   if (type === 'sales_invoice' || type === 'purchase_bill' || type === 'document') {
     const doc = memoryStore.documents.find((d) => d.id === id);
     if (!doc) return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
-
-    if (body.docDate) doc.docDate = body.docDate;
-    if (body.dueDate !== undefined) doc.dueDate = body.dueDate;
-    if (body.docNo) doc.docNo = body.docNo;
-    if (body.partyId) doc.partyId = body.partyId;
-    if (body.status) doc.status = body.status;
-    if (body.amount !== undefined) {
-      doc.total = body.amount;
-      doc.subtotal = Math.round(body.amount * 0.82);
-      doc.taxTotal = Math.round(body.amount * 0.18);
+    if (doc.status === 'posted' && body.status !== 'void') {
+      return c.json(
+        { error: { code: 'IMMUTABLE_DOCUMENT', message: 'Posted documents are immutable. Use Void / Reversal instead.' } },
+        403
+      );
     }
-    recordAuditLog({
-      businessId: doc.businessId,
-      userId: currentUser.id,
-      action: 'SUPER_ADMIN_UPDATE_DOCUMENT',
-      details: { id: doc.id, docNo: doc.docNo, updates: body },
+
+    await memoryStore.runAtomic(async (client) => {
+      if (body.docDate) doc.docDate = body.docDate;
+      if (body.dueDate !== undefined) doc.dueDate = body.dueDate;
+      if (body.docNo) doc.docNo = body.docNo;
+      if (body.partyId) doc.partyId = body.partyId;
+      if (body.status) doc.status = body.status;
+      if (body.amount !== undefined) {
+        doc.total = body.amount;
+        doc.subtotal = Math.round(body.amount * 0.82);
+        doc.taxTotal = Math.round(body.amount * 0.18);
+      }
+      doc.version = Number(doc.version ?? 1) + 1;
+      if (client) await upsertDocumentRel(client, doc as any);
+      recordAuditLog({
+        businessId: doc.businessId,
+        userId: currentUser.id,
+        action: 'SUPER_ADMIN_UPDATE_DOCUMENT',
+        entity: 'documents',
+        entityId: doc.id,
+        details: { id: doc.id, docNo: doc.docNo, updates: body },
+        client,
+      });
     });
     return c.json({ success: true, transaction: doc });
   }
@@ -705,17 +832,23 @@ admin.put('/transactions/:type/:id', async (c) => {
     const pay = memoryStore.payments.find((p) => p.id === id);
     if (!pay) return c.json({ error: { code: 'NOT_FOUND', message: 'Payment not found' } }, 404);
 
-    if (body.payDate) pay.payDate = body.payDate;
-    if (body.amount !== undefined) pay.amount = body.amount;
-    if (body.partyId) pay.partyId = body.partyId;
-    if (body.reference !== undefined) pay.reference = body.reference;
-    if (body.mode) pay.mode = body.mode;
+    await memoryStore.runAtomic(async (client) => {
+      if (body.payDate) pay.payDate = body.payDate;
+      if (body.amount !== undefined) pay.amount = body.amount;
+      if (body.partyId) pay.partyId = body.partyId;
+      if (body.reference !== undefined) pay.reference = body.reference;
+      if (body.mode) pay.mode = body.mode;
+      if (client) await insertPaymentRel(client, pay);
 
-    recordAuditLog({
-      businessId: pay.businessId,
-      userId: currentUser.id,
-      action: 'SUPER_ADMIN_UPDATE_PAYMENT',
-      details: { id: pay.id, updates: body },
+      recordAuditLog({
+        businessId: pay.businessId,
+        userId: currentUser.id,
+        action: 'SUPER_ADMIN_UPDATE_PAYMENT',
+        entity: 'payments',
+        entityId: pay.id,
+        details: { id: pay.id, updates: body },
+        client,
+      });
     });
     return c.json({ success: true, transaction: pay });
   }
@@ -724,20 +857,27 @@ admin.put('/transactions/:type/:id', async (c) => {
     const ch = memoryStore.cheques.find((item) => item.id === id);
     if (!ch) return c.json({ error: { code: 'NOT_FOUND', message: 'Cheque not found' } }, 404);
 
-    if (body.chequeNumber) ch.chequeNo = body.chequeNumber;
-    if (body.chequeNo) ch.chequeNo = body.chequeNo;
-    if (body.chequeDate) ch.chequeDate = body.chequeDate;
-    if (body.amount !== undefined) ch.amount = body.amount;
-    if (body.status) ch.status = body.status;
-    if (body.bankName) ch.bankName = body.bankName;
-    if (body.notes !== undefined) ch.remarks = body.notes;
-    if (body.remarks !== undefined) ch.remarks = body.remarks;
+    await memoryStore.runAtomic(async (client) => {
+      if (body.chequeNumber) ch.chequeNo = body.chequeNumber;
+      if (body.chequeNo) ch.chequeNo = body.chequeNo;
+      if (body.chequeDate) ch.chequeDate = body.chequeDate;
+      if (body.amount !== undefined) ch.amount = body.amount;
+      if (body.status) ch.status = body.status;
+      if (body.bankName) ch.bankName = body.bankName;
+      if (body.notes !== undefined) ch.remarks = body.notes;
+      if (body.remarks !== undefined) ch.remarks = body.remarks;
+      ch.version = Number(ch.version ?? 1) + 1;
+      if (client) await upsertChequeRel(client, ch);
 
-    recordAuditLog({
-      businessId: ch.businessId,
-      userId: currentUser.id,
-      action: 'SUPER_ADMIN_UPDATE_CHEQUE',
-      details: { id: ch.id, updates: body },
+      recordAuditLog({
+        businessId: ch.businessId,
+        userId: currentUser.id,
+        action: 'SUPER_ADMIN_UPDATE_CHEQUE',
+        entity: 'cheques',
+        entityId: ch.id,
+        details: { id: ch.id, updates: body },
+        client,
+      });
     });
     return c.json({ success: true, transaction: ch });
   }
@@ -745,24 +885,16 @@ admin.put('/transactions/:type/:id', async (c) => {
   if (type === 'journal') {
     const j = memoryStore.journalEntries.find((item) => item.id === id);
     if (!j) return c.json({ error: { code: 'NOT_FOUND', message: 'Journal entry not found' } }, 404);
-
-    if (body.entryDate) j.entryDate = body.entryDate;
-    if (body.narration !== undefined) j.narration = body.narration;
-    if (body.isVoid !== undefined) j.isVoid = body.isVoid;
-
-    recordAuditLog({
-      businessId: j.businessId,
-      userId: currentUser.id,
-      action: 'SUPER_ADMIN_UPDATE_JOURNAL',
-      details: { id: j.id, updates: body },
-    });
-    return c.json({ success: true, transaction: j });
+    return c.json(
+      { error: { code: 'IMMUTABLE_JOURNAL', message: 'Posted journal entries cannot be edited directly. Use /api/v1/journal/:id/void instead.' } },
+      403
+    );
   }
 
   return c.json({ error: { code: 'INVALID_TYPE', message: `Unknown transaction type: ${type}` } }, 400);
 });
 
-// DELETE /api/v1/admin/transactions/:type/:id - Super Admin permanently deletes ANY transaction
+// DELETE /api/v1/admin/transactions/:type/:id - Delete draft/void transactions only; posted financial entries require Void/Reversal
 admin.delete('/transactions/:type/:id', async (c) => {
   const type = c.req.param('type');
   const id = c.req.param('id');
@@ -771,67 +903,103 @@ admin.delete('/transactions/:type/:id', async (c) => {
   if (type === 'sales_invoice' || type === 'purchase_bill' || type === 'document') {
     const idx = memoryStore.documents.findIndex((d) => d.id === id);
     if (idx === -1) return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
-    const removed = memoryStore.documents.splice(idx, 1)[0];
-    // Cascade delete any linked journal entries
-    memoryStore.journalEntries = memoryStore.journalEntries.filter(
-      (j) => j.id !== removed.entryId && j.sourceId !== removed.id
-    );
-    // Cascade remove any payment allocations referencing this document
-    for (const p of memoryStore.payments) {
-      if (p.allocations) {
-        p.allocations = p.allocations.filter((a) => a.documentId !== removed.id);
-      }
+    const doc = memoryStore.documents[idx];
+    if (doc.status === 'posted') {
+      return c.json(
+        { error: { code: 'FORBIDDEN', message: 'Posted documents cannot be deleted. Use Void / Reversal instead.' } },
+        403
+      );
     }
-    recordAuditLog({
-      businessId: removed.businessId,
-      userId: currentUser.id,
-      action: 'SUPER_ADMIN_DELETE_DOCUMENT',
-      details: { id: removed.id, docNo: removed.docNo, type: removed.docType },
+
+    await memoryStore.runAtomic(async (client) => {
+      if (client) {
+        await client.query(`DELETE FROM payment_allocations WHERE document_id = $1`, [doc.id]);
+        await client.query(`DELETE FROM document_lines WHERE document_id = $1`, [doc.id]);
+        await client.query(`DELETE FROM documents WHERE id = $1`, [doc.id]);
+      }
+      const removed = memoryStore.documents.splice(idx, 1)[0];
+      recordAuditLog({
+        businessId: removed.businessId,
+        userId: currentUser.id,
+        action: 'SUPER_ADMIN_DELETE_DOCUMENT',
+        entity: 'documents',
+        entityId: removed.id,
+        details: { id: removed.id, docNo: removed.docNo, type: removed.docType },
+        client,
+      });
     });
-    return c.json({ success: true, message: `Document #${removed.docNo} deleted successfully` });
+    return c.json({ success: true, message: `Document #${doc.docNo} deleted successfully` });
   }
 
   if (type === 'receipt' || type === 'payment') {
     const idx = memoryStore.payments.findIndex((p) => p.id === id);
     if (idx === -1) return c.json({ error: { code: 'NOT_FOUND', message: 'Payment not found' } }, 404);
-    const removed = memoryStore.payments.splice(idx, 1)[0];
-    // Cascade delete any linked journal entries
-    memoryStore.journalEntries = memoryStore.journalEntries.filter(
-      (j) => j.id !== removed.entryId && j.sourceId !== removed.id
-    );
-    recordAuditLog({
-      businessId: removed.businessId,
-      userId: currentUser.id,
-      action: 'SUPER_ADMIN_DELETE_PAYMENT',
-      details: { id: removed.id, kind: removed.kind, amount: removed.amount },
+    const pay = memoryStore.payments[idx];
+    if (pay.status !== 'void' && pay.entryId) {
+      return c.json(
+        { error: { code: 'FORBIDDEN', message: 'Active posted payments cannot be deleted. Use Void / Reversal instead.' } },
+        403
+      );
+    }
+
+    await memoryStore.runAtomic(async (client) => {
+      if (pay.allocations && pay.allocations.length > 0 && pay.status !== 'void') {
+        for (const alloc of pay.allocations) {
+          const doc = memoryStore.documents.find((d) => d.id === alloc.documentId);
+          if (doc) {
+            doc.paidAmount = Math.max(0, (doc.paidAmount || 0) - alloc.amount);
+            doc.version = Number(doc.version ?? 1) + 1;
+            if (client) await upsertDocumentRel(client, doc as any);
+          }
+        }
+      }
+      if (client) {
+        await client.query(`DELETE FROM payment_allocations WHERE payment_id = $1`, [pay.id]);
+        await client.query(`DELETE FROM payments_received_paid WHERE id = $1`, [pay.id]);
+      }
+      const removed = memoryStore.payments.splice(idx, 1)[0];
+      recordAuditLog({
+        businessId: removed.businessId,
+        userId: currentUser.id,
+        action: 'SUPER_ADMIN_DELETE_PAYMENT',
+        entity: 'payments',
+        entityId: removed.id,
+        details: { id: removed.id, kind: removed.kind, amount: removed.amount },
+        client,
+      });
     });
-    return c.json({ success: true, message: `${removed.kind} record deleted successfully` });
+    return c.json({ success: true, message: `${pay.kind} record deleted successfully` });
   }
 
   if (type === 'cheque') {
     const idx = memoryStore.cheques.findIndex((ch) => ch.id === id);
     if (idx === -1) return c.json({ error: { code: 'NOT_FOUND', message: 'Cheque not found' } }, 404);
-    const removed = memoryStore.cheques.splice(idx, 1)[0];
-    recordAuditLog({
-      businessId: removed.businessId,
-      userId: currentUser.id,
-      action: 'SUPER_ADMIN_DELETE_CHEQUE',
-      details: { id: removed.id, chequeNo: removed.chequeNo },
+    const ch = memoryStore.cheques[idx];
+    await memoryStore.runAtomic(async (client) => {
+      if (client) {
+        await client.query(`DELETE FROM cheques WHERE id = $1`, [ch.id]);
+      }
+      const removed = memoryStore.cheques.splice(idx, 1)[0];
+      recordAuditLog({
+        businessId: removed.businessId,
+        userId: currentUser.id,
+        action: 'SUPER_ADMIN_DELETE_CHEQUE',
+        entity: 'cheques',
+        entityId: removed.id,
+        details: { id: removed.id, chequeNo: removed.chequeNo },
+        client,
+      });
     });
-    return c.json({ success: true, message: `Cheque #${removed.chequeNo} deleted successfully` });
+    return c.json({ success: true, message: `Cheque #${ch.chequeNo} deleted successfully` });
   }
 
   if (type === 'journal') {
-    const idx = memoryStore.journalEntries.findIndex((j) => j.id === id);
-    if (idx === -1) return c.json({ error: { code: 'NOT_FOUND', message: 'Journal entry not found' } }, 404);
-    const removed = memoryStore.journalEntries.splice(idx, 1)[0];
-    recordAuditLog({
-      businessId: removed.businessId,
-      userId: currentUser.id,
-      action: 'SUPER_ADMIN_DELETE_JOURNAL',
-      details: { id: removed.id, entryNo: removed.entryNo },
-    });
-    return c.json({ success: true, message: `Journal Entry #${removed.entryNo} deleted successfully` });
+    const j = memoryStore.journalEntries.find((item) => item.id === id);
+    if (!j) return c.json({ error: { code: 'NOT_FOUND', message: 'Journal entry not found' } }, 404);
+    return c.json(
+      { error: { code: 'FORBIDDEN', message: 'Journal entries cannot be deleted permanently. Use Void / Reversal instead.' } },
+      403
+    );
   }
 
   return c.json({ error: { code: 'INVALID_TYPE', message: `Unknown transaction type: ${type}` } }, 400);

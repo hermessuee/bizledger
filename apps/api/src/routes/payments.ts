@@ -2,159 +2,452 @@ import { Hono } from 'hono';
 import { createPaymentReceiptSchema } from '@bizledger/shared';
 import { AppContext } from '../types';
 import { authMiddleware } from '../middleware/auth';
-import { requirePermission } from '../middleware/permissions';
+import { requireAnyPermission, requireRoles } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
+import { insertJournalEntryRel, insertPaymentRel, upsertDocumentRel } from '../db-relational';
 
 const payments = new Hono<AppContext>();
 payments.use('/*', authMiddleware);
 
 // GET /payments
-payments.get('/', async (c) => {
-  const businessId = c.get('businessId');
-  const user = c.get('user');
-  const kind = c.req.query('kind') as 'receipt' | 'payment' | undefined;
-  const isSuperAdmin = user.role === 'super_admin';
-  const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
+payments.get(
+  '/',
+  requireAnyPermission([
+    ['receipts', 'view'],
+    ['payments', 'view'],
+    ['master_governance', 'view'],
+    ['reports', 'view'],
+  ]),
+  async (c) => {
+    const businessId = c.get('businessId');
+    const user = c.get('user');
+    const kind = c.req.query('kind') as 'receipt' | 'payment' | undefined;
+    const isSuperAdmin = user.role === 'super_admin';
+    const isAll =
+      isSuperAdmin &&
+      (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
 
-  let list = isAll ? memoryStore.payments : memoryStore.payments.filter((p) => p.businessId === businessId);
-  if (kind) {
-    list = list.filter((p) => p.kind === kind);
+    let list = isAll ? memoryStore.payments : memoryStore.payments.filter((p) => p.businessId === businessId);
+    if (kind) {
+      list = list.filter((p) => p.kind === kind);
+    }
+
+    const enriched = list.map((item) => {
+      const party = memoryStore.parties.find((p) => p.id === item.partyId);
+      const distBiz = memoryStore.businesses.find((b) => b.id === item.businessId);
+      return {
+        ...item,
+        distributorName: distBiz?.name || 'Distributor',
+        partyName: party?.name || 'Unknown Party',
+      };
+    });
+
+    return c.json({ payments: enriched });
   }
+);
 
-  const enriched = list.map((item) => {
-    const party = memoryStore.parties.find((p) => p.id === item.partyId);
-    const distBiz = memoryStore.businesses.find((b) => b.id === item.businessId);
-    return {
-      ...item,
-      distributorName: distBiz?.name || 'Distributor',
-      partyName: party?.name || 'Unknown Party',
-    };
-  });
+// POST /payments - Record Receipt or Payment with strict cross-company & allocation validation
+payments.post(
+  '/',
+  requireAnyPermission([
+    ['receipts', 'create'],
+    ['payments', 'create'],
+    ['master_governance', 'create'],
+  ]),
+  async (c) => {
+    const businessId = c.get('businessId');
+    const user = c.get('user');
+    const isSuperAdmin = user.role === 'super_admin';
+    const body = await c.req.json();
+    const parsed = createPaymentReceiptSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: { code: 'VALIDATION_ERROR', message: 'Invalid payment data', details: parsed.error.format() } },
+        400
+      );
+    }
 
-  return c.json({ payments: enriched });
-});
+    const data = parsed.data;
+    const targetBusinessId =
+      isSuperAdmin && (body.businessId || body.targetBusinessId)
+        ? body.businessId || body.targetBusinessId
+        : businessId !== 'all'
+        ? businessId
+        : memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111';
 
-// POST /payments - Record Receipt or Payment
-payments.post('/', async (c) => {
-  const businessId = c.get('businessId');
-  const user = c.get('user');
-  const isSuperAdmin = user.role === 'super_admin';
-  const body = await c.req.json();
-  const parsed = createPaymentReceiptSchema.safeParse(body);
-  if (!parsed.success) {
-    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid payment data', details: parsed.error.format() } }, 400);
-  }
+    // Period locking check
+    const lockedUntil = memoryStore.isDateLocked(targetBusinessId, data.payDate);
+    if (lockedUntil) {
+      return c.json(
+        {
+          error: {
+            code: 'PERIOD_LOCKED',
+            message: `Financial period is locked through ${lockedUntil}. Payment on ${data.payDate} rejected.`,
+          },
+        },
+        403
+      );
+    }
 
-  const data = parsed.data;
-  const targetBusinessId = (isSuperAdmin && (body.businessId || body.targetBusinessId))
-    ? (body.businessId || body.targetBusinessId)
-    : (businessId !== 'all' ? businessId : (memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111'));
+    // Tenant isolation: verify party belongs to targetBusinessId
+    const party = memoryStore.parties.find((p) => p.id === data.partyId && p.businessId === targetBusinessId);
+    if (!party) {
+      return c.json(
+        { error: { code: 'FORBIDDEN', message: 'Party does not belong to this business.' } },
+        403
+      );
+    }
 
-  // Determine standard accounts
-  const findAccountByCode = (code: string) => memoryStore.accounts.find((a) => a.businessId === targetBusinessId && a.code === code);
-  const arAccount = findAccountByCode('1030'); // Accounts Receivable
-  const apAccount = findAccountByCode('2010'); // Accounts Payable
-  const cashAccount = findAccountByCode('1010'); // Cash in Hand
-  const defaultBankAccount = findAccountByCode('1020'); // HDFC Bank
+    // Determine and validate settlement account within targetBusinessId
+    const findAccountByCode = (code: string) =>
+      memoryStore.accounts.find((a) => a.businessId === targetBusinessId && a.code === code);
+    const arAccount = findAccountByCode('1030');
+    const apAccount = findAccountByCode('2010');
+    const cashAccount = findAccountByCode('1010');
+    const defaultBankAccount = findAccountByCode('1020');
 
-  let settlementAccountId = data.bankAccountId || defaultBankAccount?.id;
-  if (data.mode === 'cash' && cashAccount) {
-    settlementAccountId = cashAccount.id;
-  }
+    let settlementAccountId = data.bankAccountId || defaultBankAccount?.id;
+    if (data.mode === 'cash' && cashAccount) {
+      settlementAccountId = cashAccount.id;
+    }
 
-  if (!settlementAccountId || !arAccount || !apAccount) {
-    return c.json({ error: { code: 'CONFIG_ERROR', message: 'Required accounts missing for distributor' } }, 500);
-  }
-
-  // Create balanced double-entry journal entry:
-  const lines: Array<{ accountId: string; partyId?: string | null; debit: number; credit: number }> = [];
-
-  if (data.kind === 'receipt') {
-    lines.push({ accountId: settlementAccountId, debit: data.amount, credit: 0 });
-    lines.push({ accountId: arAccount.id, partyId: data.partyId, debit: 0, credit: data.amount });
-  } else {
-    lines.push({ accountId: apAccount.id, partyId: data.partyId, debit: data.amount, credit: 0 });
-    lines.push({ accountId: settlementAccountId, debit: 0, credit: data.amount });
-  }
-
-  const journalEntry = memoryStore.createJournalEntry({
-    businessId: targetBusinessId,
-    entryDate: data.payDate,
-    narration: `${data.kind === 'receipt' ? 'Receipt' : 'Payment'} via ${data.mode.toUpperCase()}${data.reference ? ' Ref: ' + data.reference : ''}`,
-    sourceType: data.kind,
-    createdBy: user.id,
-    lines,
-  });
-
-  const newPayment = {
-    id: crypto.randomUUID(),
-    businessId: targetBusinessId,
-    kind: data.kind,
-    partyId: data.partyId,
-    payDate: data.payDate,
-    mode: data.mode,
-    bankAccountId: data.bankAccountId,
-    chequeId: data.chequeId,
-    amount: data.amount,
-    reference: data.reference,
-    entryId: journalEntry.id,
-    allocations: data.allocations,
-  };
-
-  // Update paid_amount on allocated documents
-  if (data.allocations && data.allocations.length > 0) {
-    for (const alloc of data.allocations) {
-      const doc = memoryStore.documents.find((d) => d.id === alloc.documentId);
-      if (doc) {
-        doc.paidAmount = Math.min(doc.total, doc.paidAmount + alloc.amount);
+    if (data.bankAccountId) {
+      const customBank = memoryStore.accounts.find(
+        (a) => a.id === data.bankAccountId && a.businessId === targetBusinessId
+      );
+      if (!customBank) {
+        return c.json(
+          { error: { code: 'FORBIDDEN', message: 'Settlement bank account does not belong to this business.' } },
+          403
+        );
       }
     }
+
+    if (!settlementAccountId || !arAccount || !apAccount) {
+      return c.json(
+        { error: { code: 'CONFIG_ERROR', message: 'Required accounts missing for distributor' } },
+        500
+      );
+    }
+
+    // Strict allocation validation (business, party, doc status, docType, outstanding balance, and total <= amount)
+    const allocatedDocs: Array<{ doc: any; amount: number }> = [];
+    if (data.allocations && data.allocations.length > 0) {
+      let allocationSum = 0;
+      const expectedDocTypes =
+        data.kind === 'receipt'
+          ? new Set(['sales_invoice', 'debit_note'])
+          : new Set(['purchase_bill', 'credit_note']);
+
+      for (const alloc of data.allocations) {
+        if (!alloc.amount || alloc.amount <= 0) {
+          return c.json(
+            { error: { code: 'VALIDATION_ERROR', message: 'Allocation amount must be positive.' } },
+            400
+          );
+        }
+        allocationSum += alloc.amount;
+
+        const doc = memoryStore.documents.find((d) => d.id === alloc.documentId);
+        if (!doc) {
+          return c.json(
+            { error: { code: 'NOT_FOUND', message: `Allocated document ${alloc.documentId} not found.` } },
+            404
+          );
+        }
+        if (doc.businessId !== targetBusinessId) {
+          return c.json(
+            { error: { code: 'FORBIDDEN', message: 'Cross-business payment allocation is forbidden.' } },
+            403
+          );
+        }
+        if (doc.partyId !== data.partyId) {
+          return c.json(
+            { error: { code: 'VALIDATION_ERROR', message: `Document #${doc.docNo} belongs to a different party.` } },
+            400
+          );
+        }
+        if (doc.status !== 'posted') {
+          return c.json(
+            { error: { code: 'VALIDATION_ERROR', message: `Document #${doc.docNo} must be posted before allocation.` } },
+            400
+          );
+        }
+        if (!expectedDocTypes.has(doc.docType)) {
+          return c.json(
+            { error: { code: 'VALIDATION_ERROR', message: `Document #${doc.docNo} (${doc.docType}) cannot be allocated to a ${data.kind}.` } },
+            400
+          );
+        }
+
+        const outstanding = Math.max(0, doc.total - (doc.paidAmount || 0));
+        if (alloc.amount > outstanding) {
+          return c.json(
+            {
+              error: {
+                code: 'OVER_ALLOCATION',
+                message: `Allocation (${alloc.amount}) exceeds outstanding balance (${outstanding}) on #${doc.docNo}.`,
+              },
+            },
+            400
+          );
+        }
+        allocatedDocs.push({ doc, amount: alloc.amount });
+      }
+
+      if (allocationSum > data.amount) {
+        return c.json(
+          {
+            error: {
+              code: 'OVER_ALLOCATION',
+              message: `Total allocated amount (${allocationSum}) exceeds payment amount (${data.amount}).`,
+            },
+          },
+          400
+        );
+      }
+    }
+
+    const lines: Array<{ accountId: string; partyId?: string | null; debit: number; credit: number }> = [];
+    if (data.kind === 'receipt') {
+      lines.push({ accountId: settlementAccountId, debit: data.amount, credit: 0 });
+      lines.push({ accountId: arAccount.id, partyId: data.partyId, debit: 0, credit: data.amount });
+    } else {
+      lines.push({ accountId: apAccount.id, partyId: data.partyId, debit: data.amount, credit: 0 });
+      lines.push({ accountId: settlementAccountId, debit: 0, credit: data.amount });
+    }
+
+    let journalEntry: any;
+    let newPayment: any;
+    const prevJeLen = memoryStore.journalEntries.length;
+    const prevPayLen = memoryStore.payments.length;
+    const prevPaidSnapshots = allocatedDocs.map((a) => ({ doc: a.doc, paid: a.doc.paidAmount }));
+
+    try {
+      await memoryStore.runAtomic(async (client) => {
+        const paymentId = crypto.randomUUID();
+        journalEntry = memoryStore.createJournalEntry({
+          businessId: targetBusinessId,
+          entryDate: data.payDate,
+          narration: `${data.kind === 'receipt' ? 'Receipt' : 'Payment'} via ${data.mode.toUpperCase()}${data.reference ? ' Ref: ' + data.reference : ''}`,
+          sourceType: data.kind,
+          sourceId: paymentId,
+          createdBy: user.id,
+          lines,
+        });
+
+        newPayment = {
+          id: paymentId,
+          businessId: targetBusinessId,
+          kind: data.kind,
+          partyId: data.partyId,
+          payDate: data.payDate,
+          mode: data.mode,
+          bankAccountId: data.bankAccountId,
+          chequeId: data.chequeId,
+          amount: data.amount,
+          reference: data.reference,
+          entryId: journalEntry.id,
+          status: 'posted' as const,
+          createdBy: user.id,
+          version: 1,
+          allocations: data.allocations || [],
+        };
+
+        for (const item of allocatedDocs) {
+          item.doc.paidAmount = Math.min(item.doc.total, (item.doc.paidAmount || 0) + item.amount);
+        }
+        memoryStore.payments.push(newPayment);
+
+        if (client) {
+          await insertJournalEntryRel(client, journalEntry);
+          await insertPaymentRel(client, newPayment);
+          for (const item of allocatedDocs) {
+            await upsertDocumentRel(client, item.doc);
+          }
+        }
+
+        recordAuditLog({
+          businessId: targetBusinessId,
+          userId: user.id,
+          action: `RECORD_${data.kind.toUpperCase()}`,
+          entity: 'payments',
+          entityId: newPayment.id,
+          details: { amount: newPayment.amount, mode: newPayment.mode, allocationsCount: allocatedDocs.length },
+          client,
+        });
+      });
+    } catch (err) {
+      memoryStore.journalEntries.length = prevJeLen;
+      memoryStore.payments.length = prevPayLen;
+      for (const s of prevPaidSnapshots) s.doc.paidAmount = s.paid;
+      throw err;
+    }
+
+    return c.json({ payment: newPayment, journalEntry }, 201);
   }
+);
 
-  memoryStore.payments.push(newPayment);
+// POST /payments/:id/void - Reverse a posted payment/receipt cleanly & restore invoice paid_amount
+payments.post(
+  '/:id/void',
+  requireAnyPermission([
+    ['receipts', 'delete'],
+    ['payments', 'delete'],
+    ['master_governance', 'delete'],
+  ]),
+  requireRoles(['super_admin', 'owner', 'accountant']),
+  async (c) => {
+    const businessId = c.get('businessId');
+    const user = c.get('user');
+    const id = c.req.param('id');
+    const isSuperAdmin = user.role === 'super_admin';
 
-  recordAuditLog({
-    businessId: targetBusinessId,
-    userId: user.id,
-    action: `RECORD_${data.kind.toUpperCase()}`,
-    entity: 'payments',
-    entityId: newPayment.id,
-    details: { amount: newPayment.amount, mode: newPayment.mode },
-  });
+    const pay = memoryStore.payments.find((p) => p.id === id && (isSuperAdmin || p.businessId === businessId));
+    if (!pay) {
+      return c.json({ error: { code: 'NOT_FOUND', message: 'Payment record not found' } }, 404);
+    }
+    if (pay.status === 'void') {
+      return c.json({ error: { code: 'BAD_REQUEST', message: 'Payment is already voided' } }, 400);
+    }
 
-  return c.json({ payment: newPayment, journalEntry }, 201);
-});
+    const lockedUntil = memoryStore.isDateLocked(pay.businessId, pay.payDate);
+    if (lockedUntil) {
+      return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+    }
 
-// DELETE /payments/:id - Super Admin / Owner deletion
-payments.delete('/:id', async (c) => {
-  const businessId = c.get('businessId');
-  const user = c.get('user');
-  const id = c.req.param('id');
-  const isSuperAdmin = user.role === 'super_admin';
+    const prevJeLen = memoryStore.journalEntries.length;
+    const touchedDocs: Array<{ doc: any; prevPaid: number }> = [];
+    let reversalEntry: any = null;
 
-  const idx = memoryStore.payments.findIndex((p) => p.id === id && (isSuperAdmin || p.businessId === businessId));
-  if (idx === -1) {
-    return c.json({ error: { code: 'NOT_FOUND', message: 'Payment record not found' } }, 404);
+    try {
+      await memoryStore.runAtomic(async (client) => {
+        pay.status = 'void';
+        pay.voidedAt = new Date().toISOString();
+        pay.version = (pay.version || 1) + 1;
+
+        // Restore invoice/bill paidAmount for every allocation
+        if (pay.allocations && pay.allocations.length > 0) {
+          for (const alloc of pay.allocations) {
+            const doc = memoryStore.documents.find((d) => d.id === alloc.documentId && d.businessId === pay.businessId);
+            if (doc) {
+              touchedDocs.push({ doc, prevPaid: doc.paidAmount });
+              doc.paidAmount = Math.max(0, (doc.paidAmount || 0) - alloc.amount);
+            }
+          }
+        }
+
+        // Create contra reversal journal entry (keeping original entry intact so net = 0)
+        if (pay.entryId) {
+          const origEntry = memoryStore.journalEntries.find((e) => e.id === pay.entryId);
+          if (origEntry && !origEntry.isReversed) {
+            const reversalLines = origEntry.lines.map((l) => ({
+              accountId: l.accountId,
+              partyId: l.partyId,
+              debit: l.credit,
+              credit: l.debit,
+            }));
+            reversalEntry = memoryStore.createJournalEntry({
+              businessId: pay.businessId,
+              entryDate: new Date().toISOString().split('T')[0],
+              narration: `Reversal of voided ${pay.kind} #${pay.reference || pay.id.slice(0, 8)}`,
+              sourceType: pay.kind,
+              sourceId: pay.id,
+              createdBy: user.id,
+              lines: reversalLines,
+            });
+            reversalEntry.reversalOf = origEntry.id;
+            origEntry.isReversed = true;
+            origEntry.reversedByEntryId = reversalEntry.id;
+            origEntry.voidedAt = pay.voidedAt;
+            pay.reversalEntryId = reversalEntry.id;
+          }
+        }
+
+        if (client) {
+          if (pay.entryId) {
+            const orig = memoryStore.journalEntries.find((e) => e.id === pay.entryId);
+            if (orig) await insertJournalEntryRel(client, orig);
+          }
+          if (reversalEntry) await insertJournalEntryRel(client, reversalEntry);
+          await insertPaymentRel(client, pay);
+          for (const item of touchedDocs) {
+            await upsertDocumentRel(client, item.doc);
+          }
+        }
+
+        recordAuditLog({
+          businessId: pay.businessId,
+          userId: user.id,
+          action: `VOID_${pay.kind.toUpperCase()}`,
+          entity: 'payments',
+          entityId: pay.id,
+          details: { amount: pay.amount, restoredDocsCount: touchedDocs.length, reversalEntryId: reversalEntry?.id },
+          client,
+        });
+      });
+    } catch (err) {
+      pay.status = 'posted';
+      memoryStore.journalEntries.length = prevJeLen;
+      for (const s of touchedDocs) s.doc.paidAmount = s.prevPaid;
+      throw err;
+    }
+
+    return c.json({ success: true, payment: pay, reversalEntry });
   }
+);
 
-  const deleted = memoryStore.payments.splice(idx, 1)[0];
+// DELETE /payments/:id - Restricted to Owner/Super Admin ONLY; blocks deletion of active posted payments (use /void)
+payments.delete(
+  '/:id',
+  requireRoles(['super_admin', 'owner']),
+  async (c) => {
+    const businessId = c.get('businessId');
+    const user = c.get('user');
+    const id = c.req.param('id');
+    const isSuperAdmin = user.role === 'super_admin';
 
-  // Cascade delete any linked journal entries
-  memoryStore.journalEntries = memoryStore.journalEntries.filter(
-    (j) => j.id !== (deleted as any).entryId && j.sourceId !== deleted.id
-  );
+    const idx = memoryStore.payments.findIndex(
+      (p) => p.id === id && (isSuperAdmin || p.businessId === businessId)
+    );
+    if (idx === -1) {
+      return c.json({ error: { code: 'NOT_FOUND', message: 'Payment record not found' } }, 404);
+    }
 
-  recordAuditLog({
-    businessId: deleted.businessId,
-    userId: user.id,
-    action: isSuperAdmin ? 'SUPER_ADMIN_DELETE_PAYMENT' : 'DELETE_PAYMENT',
-    entity: 'payments',
-    entityId: id,
-    details: { kind: deleted.kind, amount: deleted.amount },
-  });
+    const pay = memoryStore.payments[idx];
+    if (pay.status !== 'void') {
+      return c.json(
+        {
+          error: {
+            code: 'PAYMENT_LOCKED',
+            message:
+              'Posted payments cannot be permanently deleted to preserve audit integrity. Please Void / Reverse the payment first.',
+          },
+        },
+        403
+      );
+    }
 
-  return c.json({ success: true, message: 'Payment entry removed' });
-});
+    await memoryStore.runAtomic(async (client) => {
+      if (client) {
+        await client.query(`DELETE FROM payments_received_paid WHERE id = $1`, [pay.id]);
+      }
+      memoryStore.payments.splice(idx, 1);
+
+      recordAuditLog({
+        businessId: pay.businessId,
+        userId: user.id,
+        action: isSuperAdmin ? 'SUPER_ADMIN_DELETE_PAYMENT' : 'DELETE_PAYMENT',
+        entity: 'payments',
+        entityId: id,
+        details: { kind: pay.kind, amount: pay.amount },
+        client,
+      });
+    });
+
+    return c.json({ success: true, message: 'Voided payment entry removed' });
+  }
+);
 
 export { payments as paymentRoutes };

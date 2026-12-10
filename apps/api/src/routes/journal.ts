@@ -5,19 +5,29 @@ import { authMiddleware } from '../middleware/auth';
 import { requirePermission } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
+import { insertJournalEntryRel } from '../db-relational';
 
 const journal = new Hono<AppContext>();
 journal.use('/*', authMiddleware);
 
-// GET /journal - List journal entries
+// GET /journal - List journal entries (with optional pagination)
 journal.get('/', requirePermission('journal', 'view'), (c) => {
   const businessId = c.get('businessId');
   const user = c.get('user');
+  const limitParam = c.req.query('limit');
+  const offsetParam = c.req.query('offset');
   const isSuperAdmin = user.role === 'super_admin';
   const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
 
-  const list = (isAll ? memoryStore.journalEntries : memoryStore.journalEntries.filter((e) => e.businessId === businessId))
+  let list = (isAll ? memoryStore.journalEntries : memoryStore.journalEntries.filter((e) => e.businessId === businessId))
     .sort((a, b) => new Date(b.entryDate).getTime() - new Date(a.entryDate).getTime());
+
+  const total = list.length;
+  if (limitParam !== undefined) {
+    const limit = Math.max(1, Math.min(500, parseInt(limitParam, 10) || 50));
+    const offset = Math.max(0, parseInt(offsetParam || '0', 10) || 0);
+    list = list.slice(offset, offset + limit);
+  }
 
   // Enrich with account, party, and distributor names
   const enriched = list.map((entry) => {
@@ -38,7 +48,7 @@ journal.get('/', requirePermission('journal', 'view'), (c) => {
     };
   });
 
-  return c.json({ entries: enriched });
+  return c.json({ entries: enriched, total });
 });
 
 // POST /journal - Create manual journal voucher
@@ -51,44 +61,82 @@ journal.post('/', requirePermission('journal', 'create'), async (c) => {
     return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid journal voucher', details: parsed.error.format() } }, 400);
   }
 
-  const entry = memoryStore.createJournalEntry({
-    businessId,
-    entryDate: parsed.data.entryDate,
-    narration: parsed.data.narration,
-    sourceType: 'manual',
-    createdBy: user.id,
-    lines: parsed.data.lines,
-  });
+  const targetBusinessId =
+    user.role === 'super_admin' && (body.businessId || businessId === 'all')
+      ? body.businessId || memoryStore.businesses[0]?.id
+      : businessId;
 
-  recordAuditLog({
-    businessId,
-    userId: user.id,
-    action: 'CREATE_JOURNAL_ENTRY',
-    entity: 'journal_entries',
-    entityId: entry.id,
-    details: { entryNo: entry.entryNo, linesCount: entry.lines.length },
-  });
+  const lockedUntil = memoryStore.isDateLocked(targetBusinessId, parsed.data.entryDate);
+  if (lockedUntil) {
+    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+  }
+
+  // Tenant isolation: verify every accountId & partyId belongs to targetBusinessId
+  for (const line of parsed.data.lines) {
+    if (!memoryStore.accounts.some((a) => a.id === line.accountId && a.businessId === targetBusinessId)) {
+      return c.json({ error: { code: 'FORBIDDEN', message: 'Account does not belong to this business.' } }, 403);
+    }
+    if (line.partyId && !memoryStore.parties.some((p) => p.id === line.partyId && p.businessId === targetBusinessId)) {
+      return c.json({ error: { code: 'FORBIDDEN', message: 'Party does not belong to this business.' } }, 403);
+    }
+  }
+
+  let entry: any;
+  const prevLen = memoryStore.journalEntries.length;
+  try {
+    await memoryStore.runAtomic(async (client) => {
+      entry = memoryStore.createJournalEntry({
+        businessId: targetBusinessId,
+        entryDate: parsed.data.entryDate,
+        narration: parsed.data.narration,
+        sourceType: 'manual',
+        createdBy: user.id,
+        lines: parsed.data.lines,
+      });
+
+      if (client) await insertJournalEntryRel(client, entry);
+
+      recordAuditLog({
+        businessId: targetBusinessId,
+        userId: user.id,
+        action: 'CREATE_JOURNAL_ENTRY',
+        entity: 'journal_entries',
+        entityId: entry.id,
+        details: { entryNo: entry.entryNo, linesCount: entry.lines.length },
+        client,
+      });
+    });
+  } catch (err) {
+    memoryStore.journalEntries.length = prevLen;
+    throw err;
+  }
 
   return c.json({ entry }, 201);
 });
 
-// POST /journal/:id/void - Voids an entry by creating an exact reversal entry!
+// POST /journal/:id/void - Voids an entry cleanly with a contra reversal entry (net 0)
 journal.post('/:id/void', requirePermission('journal', 'delete'), async (c) => {
   const businessId = c.get('businessId');
   const user = c.get('user');
   const id = c.req.param('id');
+  const isSuperAdmin = user.role === 'super_admin';
 
-  const existing = memoryStore.journalEntries.find((e) => e.id === id && e.businessId === businessId);
+  const existing = memoryStore.journalEntries.find(
+    (e) => e.id === id && (isSuperAdmin || e.businessId === businessId)
+  );
   if (!existing) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Journal entry not found' } }, 404);
   }
-  if (existing.isVoid) {
-    return c.json({ error: { code: 'BAD_REQUEST', message: 'Journal entry is already void' } }, 400);
+  if (existing.isVoid || existing.isReversed) {
+    return c.json({ error: { code: 'BAD_REQUEST', message: 'Journal entry is already reversed/void' } }, 400);
   }
 
-  existing.isVoid = true;
+  const lockedUntil = memoryStore.isDateLocked(existing.businessId, existing.entryDate);
+  if (lockedUntil) {
+    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+  }
 
-  // Swap debits and credits for reversal
+  // Keep original entry active (isVoid: false, isReversed: true) and create contra reversal entry so net = 0
   const reversalLines = existing.lines.map((l) => ({
     accountId: l.accountId,
     partyId: l.partyId,
@@ -96,26 +144,45 @@ journal.post('/:id/void', requirePermission('journal', 'delete'), async (c) => {
     credit: l.debit,
   }));
 
-  const reversalEntry = memoryStore.createJournalEntry({
-    businessId,
-    entryDate: new Date().toISOString().split('T')[0],
-    narration: `Reversal of entry ${existing.entryNo}: ${existing.narration || ''}`,
-    sourceType: 'manual',
-    sourceId: existing.id,
-    createdBy: user.id,
-    lines: reversalLines,
-  });
+  let reversalEntry: any;
+  const prevLen = memoryStore.journalEntries.length;
+  try {
+    await memoryStore.runAtomic(async (client) => {
+      reversalEntry = memoryStore.createJournalEntry({
+        businessId: existing.businessId,
+        entryDate: new Date().toISOString().split('T')[0],
+        narration: `Reversal of entry ${existing.entryNo}: ${existing.narration || ''}`,
+        sourceType: 'manual',
+        sourceId: existing.id,
+        createdBy: user.id,
+        lines: reversalLines,
+      });
+      reversalEntry.reversalOf = existing.id;
+      existing.isReversed = true;
+      existing.reversedByEntryId = reversalEntry.id;
+      existing.voidedAt = new Date().toISOString();
 
-  existing.reversalOf = reversalEntry.id;
+      if (client) {
+        await insertJournalEntryRel(client, existing);
+        await insertJournalEntryRel(client, reversalEntry);
+      }
 
-  recordAuditLog({
-    businessId,
-    userId: user.id,
-    action: 'VOID_JOURNAL_ENTRY',
-    entity: 'journal_entries',
-    entityId: existing.id,
-    details: { reversalEntryNo: reversalEntry.entryNo },
-  });
+      recordAuditLog({
+        businessId: existing.businessId,
+        userId: user.id,
+        action: 'VOID_JOURNAL_ENTRY',
+        entity: 'journal_entries',
+        entityId: existing.id,
+        details: { reversalEntryNo: reversalEntry.entryNo },
+        client,
+      });
+    });
+  } catch (err) {
+    existing.isReversed = false;
+    existing.reversedByEntryId = null;
+    memoryStore.journalEntries.length = prevLen;
+    throw err;
+  }
 
   return c.json({ success: true, reversalEntry });
 });

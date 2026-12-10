@@ -10,6 +10,8 @@ export interface Business {
   fyStartMonth: number;
   status?: 'active' | 'suspended' | 'trial';
   enabledMenus?: MenuKey[];
+  lockedUntilDate?: string | null;
+  version?: number;
   settings: Record<string, any>;
   createdAt: string;
 }
@@ -69,6 +71,7 @@ export interface Party {
   openingBalance: number; // in paise
   currentBalance?: number; // in paise
   discountPercentage?: number | null; // default 0
+  version?: number;
   isActive: boolean;
 }
 
@@ -95,6 +98,7 @@ export interface Item {
   discountPercentage?: number | null; // default 0
   trackStock: boolean;
   stockQty: number; // OpeningStockQty
+  version?: number;
   isActive?: boolean;
 }
 
@@ -116,6 +120,42 @@ export interface ChequeItem {
   bankCharges?: number;
   snoozedUntil?: string | null;
   remarks?: string | null;
+  version?: number;
+  createdAt: string;
+}
+
+export interface StockMovement {
+  id: string;
+  businessId: string;
+  itemId: string;
+  itemName?: string;
+  documentId?: string | null;
+  documentLineId?: string | null;
+  movementType: 'sale' | 'purchase' | 'sale_return' | 'purchase_return' | 'void_reversal' | 'adjustment' | 'opening';
+  qtyDelta: number;
+  unitCost: number; // paise
+  balanceAfter: number;
+  movementDate: string;
+  reference?: string | null;
+  createdBy?: string | null;
+  createdAt: string;
+}
+
+export interface BankStatementLine {
+  id: string;
+  businessId: string;
+  bankAccountId: string;
+  txnDate: string;
+  description: string;
+  reference?: string | null;
+  debit: number; // paise (withdrawal)
+  credit: number; // paise (deposit)
+  balance?: number; // paise
+  status: 'unmatched' | 'reconciled' | 'ignored';
+  matchedEntryId?: string | null;
+  matchedPaymentId?: string | null;
+  matchedChequeId?: string | null;
+  reconciledAt?: string | null;
   createdAt: string;
 }
 

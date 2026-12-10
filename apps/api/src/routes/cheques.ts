@@ -11,6 +11,7 @@ import { authMiddleware } from '../middleware/auth';
 import { requirePermission } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
+import { insertJournalEntryRel, upsertChequeRel } from '../db-relational';
 
 const cheques = new Hono<AppContext>();
 cheques.use('/*', authMiddleware);
@@ -147,6 +148,19 @@ cheques.post('/', requirePermission('cheques', 'create'), async (c) => {
     ? (body.businessId || body.targetBusinessId)
     : (businessId !== 'all' ? businessId : (memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111'));
 
+  const lockedUntil = memoryStore.isDateLocked(targetBusinessId, data.txnDate);
+  if (lockedUntil) {
+    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+  }
+
+  // Tenant isolation check on party and bank account
+  if (!memoryStore.parties.some((p) => p.id === data.partyId && p.businessId === targetBusinessId)) {
+    return c.json({ error: { code: 'FORBIDDEN', message: 'Selected party does not belong to this business.' } }, 403);
+  }
+  if (data.bankAccountId && !memoryStore.accounts.some((a) => a.id === data.bankAccountId && a.businessId === targetBusinessId)) {
+    return c.json({ error: { code: 'FORBIDDEN', message: 'Selected bank account does not belong to this business.' } }, 403);
+  }
+
   const findAccountByCode = (code: string) => memoryStore.accounts.find((a) => a.businessId === targetBusinessId && a.code === code);
 
   const newCheque: ChequeItem = {
@@ -163,173 +177,203 @@ cheques.post('/', requirePermission('cheques', 'create'), async (c) => {
     txnDate: data.txnDate,
     status: 'pending',
     remarks: data.remarks,
+    version: 1,
     createdAt: new Date().toISOString(),
   };
 
-  // If received post-dated cheque, create initial journal entry:
-  // Debit: Cheques in Hand (1040)
-  // Credit: Accounts Receivable (1030)
-  if (data.direction === 'received') {
-    const chequesInHand = findAccountByCode('1040');
-    const arAccount = findAccountByCode('1030');
-    if (chequesInHand && arAccount) {
-      memoryStore.createJournalEntry({
-        businessId,
-        entryDate: data.txnDate,
-        narration: `Received PDC #${data.chequeNo} dated ${data.chequeDate}`,
-        sourceType: 'cheque',
-        sourceId: newCheque.id,
-        createdBy: user.id,
-        lines: [
-          { accountId: chequesInHand.id, debit: data.amount, credit: 0 },
-          { accountId: arAccount.id, partyId: data.partyId, debit: 0, credit: data.amount },
-        ],
+  const prevJeLen = memoryStore.journalEntries.length;
+  const prevChqLen = memoryStore.cheques.length;
+
+  try {
+    await memoryStore.runAtomic(async (client) => {
+      let createdJe: any = null;
+      if (data.direction === 'received') {
+        const chequesInHand = findAccountByCode('1040');
+        const arAccount = findAccountByCode('1030');
+        if (chequesInHand && arAccount) {
+          createdJe = memoryStore.createJournalEntry({
+            businessId: targetBusinessId,
+            entryDate: data.txnDate,
+            narration: `Received PDC #${data.chequeNo} dated ${data.chequeDate}`,
+            sourceType: 'cheque',
+            sourceId: newCheque.id,
+            createdBy: user.id,
+            lines: [
+              { accountId: chequesInHand.id, debit: data.amount, credit: 0 },
+              { accountId: arAccount.id, partyId: data.partyId, debit: 0, credit: data.amount },
+            ],
+          });
+        }
+      } else if (data.direction === 'issued') {
+        const apAccount = findAccountByCode('2010');
+        const chequesIssuedAccount = findAccountByCode('2020');
+        if (apAccount && chequesIssuedAccount) {
+          createdJe = memoryStore.createJournalEntry({
+            businessId: targetBusinessId,
+            entryDate: data.txnDate,
+            narration: `Issued Cheque #${data.chequeNo} dated ${data.chequeDate}`,
+            sourceType: 'cheque',
+            sourceId: newCheque.id,
+            createdBy: user.id,
+            lines: [
+              { accountId: apAccount.id, partyId: data.partyId, debit: data.amount, credit: 0 },
+              { accountId: chequesIssuedAccount.id, debit: 0, credit: data.amount },
+            ],
+          });
+        }
+      }
+
+      memoryStore.cheques.push(newCheque);
+
+      if (client) {
+        await upsertChequeRel(client, newCheque);
+        if (createdJe) await insertJournalEntryRel(client, createdJe);
+      }
+
+      recordAuditLog({
+        businessId: targetBusinessId,
+        userId: user.id,
+        action: 'CREATE_CHEQUE',
+        entity: 'cheques',
+        entityId: newCheque.id,
+        details: { chequeNo: newCheque.chequeNo, amount: newCheque.amount, direction: newCheque.direction },
+        client,
       });
-    }
-  } else if (data.direction === 'issued') {
-    // If issued cheque:
-    // Debit: Accounts Payable (2010)
-    // Credit: Cheques Issued Clearing (2020)
-    const apAccount = findAccountByCode('2010');
-    const chequesIssuedAccount = findAccountByCode('2020');
-    if (apAccount && chequesIssuedAccount) {
-      memoryStore.createJournalEntry({
-        businessId,
-        entryDate: data.txnDate,
-        narration: `Issued Cheque #${data.chequeNo} dated ${data.chequeDate}`,
-        sourceType: 'cheque',
-        sourceId: newCheque.id,
-        createdBy: user.id,
-        lines: [
-          { accountId: apAccount.id, partyId: data.partyId, debit: data.amount, credit: 0 },
-          { accountId: chequesIssuedAccount.id, debit: 0, credit: data.amount },
-        ],
-      });
-    }
+    });
+  } catch (err) {
+    memoryStore.journalEntries.length = prevJeLen;
+    memoryStore.cheques.length = prevChqLen;
+    throw err;
   }
-
-  memoryStore.cheques.push(newCheque);
-
-  recordAuditLog({
-    businessId,
-    userId: user.id,
-    action: 'CREATE_CHEQUE',
-    entity: 'cheques',
-    entityId: newCheque.id,
-    details: { chequeNo: newCheque.chequeNo, amount: newCheque.amount, direction: newCheque.direction },
-  });
 
   return c.json({ cheque: newCheque }, 201);
 });
 
 // POST /cheques/:id/status - Status transitions with accounting entries!
-// Workflow: PENDING -> DEPOSITED -> CLEARED or BOUNCED
 cheques.post('/:id/status', requirePermission('cheques', 'edit'), async (c) => {
   const businessId = c.get('businessId');
   const user = c.get('user');
   const id = c.req.param('id');
+  const isSuperAdmin = user.role === 'super_admin';
   const body = await c.req.json();
   const parsed = updateChequeStatusSchema.safeParse(body);
   if (!parsed.success) {
     return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid status data', details: parsed.error.format() } }, 400);
   }
 
-  const chq = memoryStore.cheques.find((c) => c.id === id && c.businessId === businessId);
+  const chq = memoryStore.cheques.find((ch) => ch.id === id && (isSuperAdmin || ch.businessId === businessId));
   if (!chq) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Cheque not found' } }, 404);
   }
 
-  const { status, bounceReason, bankCharges = 0, depositBankAccountId } = parsed.data;
-  const oldStatus = chq.status;
-  chq.status = status;
-  if (bounceReason) chq.bounceReason = bounceReason;
-  if (bankCharges) chq.bankCharges = bankCharges;
-
-  const findAccountByCode = (code: string) => memoryStore.accounts.find((a) => a.businessId === businessId && a.code === code);
-  const bankAccount = depositBankAccountId
-    ? memoryStore.accounts.find((a) => a.id === depositBankAccountId)
-    : findAccountByCode('1020'); // HDFC Bank
-  const chequesInHand = findAccountByCode('1040');
-  const arAccount = findAccountByCode('1030');
-  const apAccount = findAccountByCode('2010');
-  const chequesIssuedAccount = findAccountByCode('2020');
-  const bankChargesAccount = findAccountByCode('5040');
-
-  const today = new Date().toISOString().split('T')[0];
-
-  // Perform accounting journal entry based on transition
-  if (status === 'cleared') {
-    if (chq.direction === 'received' && bankAccount && chequesInHand) {
-      // Received cheque cleared:
-      // Debit: Bank Account (1020)
-      // Credit: Cheques in Hand (1040)
-      memoryStore.createJournalEntry({
-        businessId,
-        entryDate: today,
-        narration: `Cheque #${chq.chequeNo} cleared in bank`,
-        sourceType: 'cheque',
-        sourceId: chq.id,
-        createdBy: user.id,
-        lines: [
-          { accountId: bankAccount.id, debit: chq.amount, credit: 0 },
-          { accountId: chequesInHand.id, debit: 0, credit: chq.amount },
-        ],
-      });
-    } else if (chq.direction === 'issued' && bankAccount && chequesIssuedAccount) {
-      // Issued cheque cleared:
-      // Debit: Cheques Issued Clearing (2020)
-      // Credit: Bank Account (1020)
-      memoryStore.createJournalEntry({
-        businessId,
-        entryDate: today,
-        narration: `Issued Cheque #${chq.chequeNo} presented and cleared`,
-        sourceType: 'cheque',
-        sourceId: chq.id,
-        createdBy: user.id,
-        lines: [
-          { accountId: chequesIssuedAccount.id, debit: chq.amount, credit: 0 },
-          { accountId: bankAccount.id, debit: 0, credit: chq.amount },
-        ],
-      });
-    }
-  } else if (status === 'bounced') {
-    // Received cheque bounced:
-    // Debit: Accounts Receivable (reopens customer outstanding)
-    // Optional Debit: Bank Charges (5040)
-    // Credit: Cheques in Hand or Bank (depending on if it was deposited/cleared previously)
-    if (chq.direction === 'received' && arAccount && chequesInHand) {
-      const creditAccount = (oldStatus === 'cleared' && bankAccount) ? bankAccount : chequesInHand;
-      const lines = [
-        { accountId: arAccount.id, partyId: chq.partyId, debit: chq.amount + bankCharges, credit: 0 },
-        { accountId: creditAccount.id, debit: 0, credit: chq.amount },
-      ];
-      if (bankCharges > 0 && bankChargesAccount) {
-        // If bank charges occurred, credit bank account for the charge
-        lines.push({ accountId: bankChargesAccount.id, debit: bankCharges, credit: 0 });
-        if (bankAccount) {
-          lines.push({ accountId: bankAccount.id, debit: 0, credit: bankCharges });
-        }
-      }
-      memoryStore.createJournalEntry({
-        businessId,
-        entryDate: today,
-        narration: `Cheque #${chq.chequeNo} BOUNCED: ${bounceReason || 'Insufficient funds'}. Reopened receivable.`,
-        sourceType: 'cheque',
-        sourceId: chq.id,
-        createdBy: user.id,
-        lines,
-      });
-    }
+  const expectedVersion = body.version !== undefined ? Number(body.version) : undefined;
+  if (expectedVersion !== undefined && (chq.version || 1) !== expectedVersion) {
+    return c.json({ error: { code: 'CONCURRENT_MODIFICATION', message: 'Cheque was modified concurrently.' } }, 409);
   }
 
-  recordAuditLog({
-    businessId,
-    userId: user.id,
-    action: 'UPDATE_CHEQUE_STATUS',
-    entity: 'cheques',
-    entityId: chq.id,
-    details: { oldStatus, newStatus: status, bounceReason, bankCharges },
-  });
+  const { status, bounceReason, bankCharges = 0, depositBankAccountId } = parsed.data;
+  const today = new Date().toISOString().split('T')[0];
+  const lockedUntil = memoryStore.isDateLocked(chq.businessId, today);
+  if (lockedUntil) {
+    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+  }
+
+  const findAccountByCode = (code: string) => memoryStore.accounts.find((a) => a.businessId === chq.businessId && a.code === code);
+  const bankAccount = depositBankAccountId
+    ? memoryStore.accounts.find((a) => a.id === depositBankAccountId && a.businessId === chq.businessId)
+    : findAccountByCode('1020');
+  if (depositBankAccountId && !bankAccount) {
+    return c.json({ error: { code: 'FORBIDDEN', message: 'Deposit bank account does not belong to this business.' } }, 403);
+  }
+
+  const oldStatus = chq.status;
+  const prevJeLen = memoryStore.journalEntries.length;
+
+  try {
+    await memoryStore.runAtomic(async (client) => {
+      chq.status = status;
+      if (bounceReason) chq.bounceReason = bounceReason;
+      if (bankCharges) chq.bankCharges = bankCharges;
+
+      const chequesInHand = findAccountByCode('1040');
+      const arAccount = findAccountByCode('1030');
+      const chequesIssuedAccount = findAccountByCode('2020');
+      const bankChargesAccount = findAccountByCode('5040');
+
+      let createdJe: any = null;
+      if (status === 'cleared') {
+        if (chq.direction === 'received' && bankAccount && chequesInHand) {
+          createdJe = memoryStore.createJournalEntry({
+            businessId: chq.businessId,
+            entryDate: today,
+            narration: `Cheque #${chq.chequeNo} cleared in bank`,
+            sourceType: 'cheque',
+            sourceId: chq.id,
+            createdBy: user.id,
+            lines: [
+              { accountId: bankAccount.id, debit: chq.amount, credit: 0 },
+              { accountId: chequesInHand.id, debit: 0, credit: chq.amount },
+            ],
+          });
+        } else if (chq.direction === 'issued' && bankAccount && chequesIssuedAccount) {
+          createdJe = memoryStore.createJournalEntry({
+            businessId: chq.businessId,
+            entryDate: today,
+            narration: `Issued Cheque #${chq.chequeNo} presented and cleared`,
+            sourceType: 'cheque',
+            sourceId: chq.id,
+            createdBy: user.id,
+            lines: [
+              { accountId: chequesIssuedAccount.id, debit: chq.amount, credit: 0 },
+              { accountId: bankAccount.id, debit: 0, credit: chq.amount },
+            ],
+          });
+        }
+      } else if (status === 'bounced') {
+        if (chq.direction === 'received' && arAccount && chequesInHand) {
+          const creditAccount = oldStatus === 'cleared' && bankAccount ? bankAccount : chequesInHand;
+          const lines = [
+            { accountId: arAccount.id, partyId: chq.partyId, debit: chq.amount + bankCharges, credit: 0 },
+            { accountId: creditAccount.id, debit: 0, credit: chq.amount },
+          ];
+          if (bankCharges > 0 && bankChargesAccount) {
+            lines.push({ accountId: bankChargesAccount.id, debit: bankCharges, credit: 0 });
+            if (bankAccount) lines.push({ accountId: bankAccount.id, debit: 0, credit: bankCharges });
+          }
+          createdJe = memoryStore.createJournalEntry({
+            businessId: chq.businessId,
+            entryDate: today,
+            narration: `Cheque #${chq.chequeNo} BOUNCED: ${bounceReason || 'Insufficient funds'}. Reopened receivable.`,
+            sourceType: 'cheque',
+            sourceId: chq.id,
+            createdBy: user.id,
+            lines,
+          });
+        }
+      }
+
+      if (client) {
+        await upsertChequeRel(client, chq, expectedVersion);
+        if (createdJe) await insertJournalEntryRel(client, createdJe);
+      } else {
+        chq.version = (chq.version || 1) + 1;
+      }
+
+      recordAuditLog({
+        businessId: chq.businessId,
+        userId: user.id,
+        action: 'UPDATE_CHEQUE_STATUS',
+        entity: 'cheques',
+        entityId: chq.id,
+        details: { oldStatus, newStatus: status, bounceReason, bankCharges },
+        client,
+      });
+    });
+  } catch (err) {
+    chq.status = oldStatus;
+    memoryStore.journalEntries.length = prevJeLen;
+    throw err;
+  }
 
   return c.json({ success: true, cheque: chq });
 });
@@ -345,7 +389,7 @@ cheques.post('/:id/snooze', requirePermission('cheques', 'edit'), async (c) => {
     return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid snooze days' } }, 400);
   }
 
-  const chq = memoryStore.cheques.find((c) => c.id === id && c.businessId === businessId);
+  const chq = memoryStore.cheques.find((ch) => ch.id === id && (user.role === 'super_admin' || ch.businessId === businessId));
   if (!chq) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Cheque not found' } }, 404);
   }
@@ -354,20 +398,24 @@ cheques.post('/:id/snooze', requirePermission('cheques', 'edit'), async (c) => {
   snoozeDate.setDate(snoozeDate.getDate() + parsed.data.days);
   chq.snoozedUntil = snoozeDate.toISOString().split('T')[0];
 
-  recordAuditLog({
-    businessId,
-    userId: user.id,
-    action: 'SNOOZE_CHEQUE',
-    entity: 'cheques',
-    entityId: chq.id,
-    details: { snoozedUntil: chq.snoozedUntil, days: parsed.data.days },
+  await memoryStore.runAtomic(async (client) => {
+    if (client) await upsertChequeRel(client, chq);
+    recordAuditLog({
+      businessId: chq.businessId,
+      userId: user.id,
+      action: 'SNOOZE_CHEQUE',
+      entity: 'cheques',
+      entityId: chq.id,
+      details: { snoozedUntil: chq.snoozedUntil, days: parsed.data.days },
+      client,
+    });
   });
 
   return c.json({ success: true, cheque: chq });
 });
 
-// DELETE /cheques/:id - Super Admin / Owner deletion
-cheques.delete('/:id', async (c) => {
+// DELETE /cheques/:id - Enforces cheques delete permission
+cheques.delete('/:id', requirePermission('cheques', 'delete'), async (c) => {
   const businessId = c.get('businessId');
   const user = c.get('user');
   const id = c.req.param('id');
@@ -378,20 +426,27 @@ cheques.delete('/:id', async (c) => {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Cheque not found' } }, 404);
   }
 
-  const deleted = memoryStore.cheques.splice(idx, 1)[0];
+  const deleted = memoryStore.cheques[idx];
 
-  // Cascade delete any linked journal entries
-  memoryStore.journalEntries = memoryStore.journalEntries.filter(
-    (j) => j.sourceId !== deleted.id
-  );
+  await memoryStore.runAtomic(async (client) => {
+    if (client) {
+      await client.query(`DELETE FROM journal_entries WHERE source_id = $1`, [deleted.id]);
+      await client.query(`DELETE FROM cheques WHERE id = $1`, [deleted.id]);
+    }
+    memoryStore.cheques.splice(idx, 1);
+    memoryStore.journalEntries = memoryStore.journalEntries.filter(
+      (j) => j.sourceId !== deleted.id
+    );
 
-  recordAuditLog({
-    businessId: deleted.businessId,
-    userId: user.id,
-    action: isSuperAdmin ? 'SUPER_ADMIN_DELETE_CHEQUE' : 'DELETE_CHEQUE',
-    entity: 'cheques',
-    entityId: id,
-    details: { chequeNo: deleted.chequeNo },
+    recordAuditLog({
+      businessId: deleted.businessId,
+      userId: user.id,
+      action: isSuperAdmin ? 'SUPER_ADMIN_DELETE_CHEQUE' : 'DELETE_CHEQUE',
+      entity: 'cheques',
+      entityId: id,
+      details: { chequeNo: deleted.chequeNo },
+      client,
+    });
   });
 
   return c.json({ success: true, message: 'Cheque removed successfully' });

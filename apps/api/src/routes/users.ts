@@ -13,6 +13,7 @@ import { requirePermission } from '../middleware/permissions';
 import { hashPassword } from '../crypto';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
+import { upsertUserRel } from '../db-relational';
 
 const users = new Hono<AppContext>();
 
@@ -96,15 +97,19 @@ users.post('/', requirePermission('users', 'create'), async (c) => {
     permissions,
   };
 
-  memoryStore.users.push(newUser);
+  await memoryStore.runAtomic(async (client) => {
+    if (client) await upsertUserRel(client, newUser);
+    memoryStore.users.push(newUser);
 
-  recordAuditLog({
-    businessId,
-    userId: currentUser.id,
-    action: 'CREATE_USER',
-    entity: 'users',
-    entityId: newUser.id,
-    details: { username: newUser.username, role: newUser.role },
+    recordAuditLog({
+      businessId,
+      userId: currentUser.id,
+      action: 'CREATE_USER',
+      entity: 'users',
+      entityId: newUser.id,
+      details: { username: newUser.username, role: newUser.role },
+      client,
+    });
   });
 
   return c.json(
@@ -145,19 +150,24 @@ users.put('/:id', requirePermission('users', 'edit'), async (c) => {
   if (data.role === 'super_admin') {
     return c.json({ error: { code: 'FORBIDDEN', message: 'Cannot assign Super Administrator role' } }, 403);
   }
-  if (data.name !== undefined) user.name = data.name;
-  if (data.email !== undefined) user.email = data.email;
-  if (data.role !== undefined) user.role = data.role;
-  if (data.isActive !== undefined) user.isActive = data.isActive;
-  if (data.mustChangePassword !== undefined) user.mustChangePassword = data.mustChangePassword;
+  await memoryStore.runAtomic(async (client) => {
+    if (data.name !== undefined) user.name = data.name;
+    if (data.email !== undefined) user.email = data.email;
+    if (data.role !== undefined) user.role = data.role;
+    if (data.isActive !== undefined) user.isActive = data.isActive;
+    if (data.mustChangePassword !== undefined) user.mustChangePassword = data.mustChangePassword;
 
-  recordAuditLog({
-    businessId,
-    userId: currentUser.id,
-    action: 'UPDATE_USER',
-    entity: 'users',
-    entityId: user.id,
-    details: data,
+    if (client) await upsertUserRel(client, user);
+
+    recordAuditLog({
+      businessId,
+      userId: currentUser.id,
+      action: 'UPDATE_USER',
+      entity: 'users',
+      entityId: user.id,
+      details: data,
+      client,
+    });
   });
 
   return c.json({ success: true, user });
@@ -179,18 +189,23 @@ users.post('/:id/reset-password', requirePermission('users', 'edit'), async (c) 
     return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid password format', details: parsed.error.format() } }, 400);
   }
 
-  user.passwordHash = await hashPassword(parsed.data.password);
-  user.mustChangePassword = parsed.data.mustChangePassword;
-  user.failedAttempts = 0;
-  user.lockedUntil = null;
+  const passwordHash = await hashPassword(parsed.data.password);
+  await memoryStore.runAtomic(async (client) => {
+    user.passwordHash = passwordHash;
+    user.mustChangePassword = parsed.data.mustChangePassword;
+    user.failedAttempts = 0;
+    user.lockedUntil = null;
+    if (client) await upsertUserRel(client, user);
 
-  recordAuditLog({
-    businessId,
-    userId: currentUser.id,
-    action: 'RESET_USER_PASSWORD',
-    entity: 'users',
-    entityId: user.id,
-    details: { mustChangePassword: user.mustChangePassword },
+    recordAuditLog({
+      businessId,
+      userId: currentUser.id,
+      action: 'RESET_USER_PASSWORD',
+      entity: 'users',
+      entityId: user.id,
+      details: { mustChangePassword: user.mustChangePassword },
+      client,
+    });
   });
 
   return c.json({ success: true, message: 'Password reset successfully' });
@@ -212,23 +227,28 @@ users.put('/:id/permissions', requirePermission('users', 'edit'), async (c) => {
     return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid permissions format', details: parsed.error.format() } }, 400);
   }
 
-  for (const perm of parsed.data.permissions) {
-    user.permissions[perm.menuKey] = {
-      canView: perm.canView,
-      canCreate: perm.canCreate,
-      canEdit: perm.canEdit,
-      canDelete: perm.canDelete,
-      canExport: perm.canExport,
-    };
-  }
+  await memoryStore.runAtomic(async (client) => {
+    for (const perm of parsed.data.permissions) {
+      user.permissions[perm.menuKey] = {
+        canView: perm.canView,
+        canCreate: perm.canCreate,
+        canEdit: perm.canEdit,
+        canDelete: perm.canDelete,
+        canExport: perm.canExport,
+      };
+    }
 
-  recordAuditLog({
-    businessId,
-    userId: currentUser.id,
-    action: 'UPDATE_USER_PERMISSIONS',
-    entity: 'users',
-    entityId: user.id,
-    details: { permissions: user.permissions },
+    if (client) await upsertUserRel(client, user);
+
+    recordAuditLog({
+      businessId,
+      userId: currentUser.id,
+      action: 'UPDATE_USER_PERMISSIONS',
+      entity: 'users',
+      entityId: user.id,
+      details: { permissions: user.permissions },
+      client,
+    });
   });
 
   return c.json({ success: true, permissions: user.permissions });

@@ -11,16 +11,31 @@ import {
   ChequeStatus,
   ChequeDirection,
   DocumentType,
+  StockMovement,
+  BankStatementLine,
 } from '@bizledger/shared';
 import { hashPassword, verifyPassword, generateRandomHex } from './crypto';
-import { Pool } from '@neondatabase/serverless';
+import { Pool, PoolClient } from '@neondatabase/serverless';
+import {
+  loadRelationalSnapshot,
+  getDbRevision,
+  withTransaction,
+  insertJournalEntryRel,
+  upsertDocumentRel,
+  upsertItemRel,
+  insertStockMovementRel,
+  upsertBusinessRel,
+  upsertAccountRel,
+  upsertUserRel,
+} from './db-relational';
 
-// In-memory data store with Neon PostgreSQL persistence
+// In-memory data store backed by relational Neon PostgreSQL persistence
 export class MemoryStore {
   private dbPool: Pool | null = null;
   private databaseUrl: string | null = null;
   public isHydrated = false;
   public lastHydratedAt = 0;
+  public lastRevision = 0;
   private isPersisting = false;
   private pendingPersist = false;
 
@@ -132,7 +147,10 @@ export class MemoryStore {
     sourceType?: string | null;
     sourceId?: string | null;
     isVoid: boolean;
+    isReversed?: boolean;
+    reversedByEntryId?: string | null;
     reversalOf?: string | null;
+    voidedAt?: string | null;
     createdBy?: string | null;
     createdAt: string;
     lines: Array<{
@@ -160,6 +178,9 @@ export class MemoryStore {
     paidAmount: number;
     status: 'draft' | 'posted' | 'void';
     entryId?: string | null;
+    reversalEntryId?: string | null;
+    voidedAt?: string | null;
+    version?: number;
     lines: Array<{
       id: string;
       itemId?: string | null;
@@ -169,6 +190,7 @@ export class MemoryStore {
       unit?: string | null;
       rate: number;
       discount: number;
+      discountPercent?: number;
       gstRate: number;
       cgst: number;
       sgst: number;
@@ -191,8 +213,16 @@ export class MemoryStore {
     amount: number;
     reference?: string | null;
     entryId?: string | null;
+    status?: 'posted' | 'void';
+    reversalEntryId?: string | null;
+    voidedAt?: string | null;
+    createdBy?: string | null;
+    version?: number;
     allocations?: Array<{ documentId: string; amount: number }>;
   }> = [];
+
+  stockMovements: StockMovement[] = [];
+  bankStatementLines: BankStatementLine[] = [];
 
   docCounters: Record<string, number> = {};
 
@@ -526,10 +556,144 @@ export class MemoryStore {
     return created;
   }
 
-  // Post document and generate double-entry ledger journal entries
+  // Period locking check
+  isDateLocked(businessId: string, dateStr?: string | null): string | null {
+    if (!dateStr) return null;
+    const biz = this.businesses.find((b) => b.id === businessId);
+    if (biz?.lockedUntilDate && dateStr <= biz.lockedUntilDate) {
+      return biz.lockedUntilDate;
+    }
+    return null;
+  }
+
+  // Apply stock movements when a document is posted
+  applyDocumentStockMovements(
+    doc: any,
+    userId?: string | null
+  ): { movements: StockMovement[]; updatedItems: Item[] } {
+    const movements: StockMovement[] = [];
+    const updatedItems: Item[] = [];
+    if (!doc || !Array.isArray(doc.lines)) return { movements, updatedItems };
+
+    const signMap: Record<string, { sign: number; type: StockMovement['movementType'] }> = {
+      sales_invoice: { sign: -1, type: 'sale' },
+      purchase_bill: { sign: 1, type: 'purchase' },
+      credit_note: { sign: 1, type: 'sale_return' },
+      debit_note: { sign: -1, type: 'purchase_return' },
+    };
+    const cfg = signMap[doc.docType];
+    if (!cfg) return { movements, updatedItems };
+
+    for (const line of doc.lines) {
+      const qty = Number(line.qty) || 0;
+      if (qty <= 0) continue;
+
+      let item = line.itemId
+        ? this.items.find((i) => i.id === line.itemId && i.businessId === doc.businessId)
+        : undefined;
+      if (!item && line.description) {
+        const descLower = String(line.description).trim().toLowerCase();
+        item = this.items.find(
+          (i) =>
+            i.businessId === doc.businessId &&
+            ((i.name && i.name.trim().toLowerCase() === descLower) ||
+              (i.skuName && i.skuName.trim().toLowerCase() === descLower))
+        );
+      }
+
+      if (!item) continue;
+
+      const delta = Number((qty * cfg.sign).toFixed(3));
+      const newBal = Number(((Number(item.stockQty) || 0) + delta).toFixed(3));
+      item.stockQty = newBal;
+      item.version = (item.version || 1) + 1;
+      if (!updatedItems.some((u) => u.id === item!.id)) {
+        updatedItems.push(item);
+      }
+
+      const unitCost =
+        doc.docType === 'purchase_bill'
+          ? Math.round(Number(line.rate || item.purchasePrice || 0))
+          : Math.round(Number(item.purchasePrice || line.rate || 0));
+
+      const mv: StockMovement = {
+        id: crypto.randomUUID(),
+        businessId: doc.businessId,
+        itemId: item.id,
+        itemName: item.name,
+        documentId: doc.id,
+        documentLineId: line.id,
+        movementType: cfg.type,
+        qtyDelta: delta,
+        unitCost,
+        balanceAfter: newBal,
+        movementDate: doc.docDate,
+        reference: doc.docNo,
+        createdBy: userId || null,
+        createdAt: new Date().toISOString(),
+      };
+      this.stockMovements.unshift(mv);
+      movements.push(mv);
+    }
+
+    return { movements, updatedItems };
+  }
+
+  // Reverse stock movements when a posted document is voided
+  reverseDocumentStockMovements(
+    doc: any,
+    userId?: string | null
+  ): { movements: StockMovement[]; updatedItems: Item[] } {
+    const movements: StockMovement[] = [];
+    const updatedItems: Item[] = [];
+    const origMovements = this.stockMovements.filter(
+      (m) => m.documentId === doc.id && m.movementType !== 'void_reversal'
+    );
+
+    for (const orig of origMovements) {
+      const item = this.items.find((i) => i.id === orig.itemId && i.businessId === doc.businessId);
+      if (!item) continue;
+
+      const revDelta = Number((-orig.qtyDelta).toFixed(3));
+      const newBal = Number(((Number(item.stockQty) || 0) + revDelta).toFixed(3));
+      item.stockQty = newBal;
+      item.version = (item.version || 1) + 1;
+      if (!updatedItems.some((u) => u.id === item.id)) {
+        updatedItems.push(item);
+      }
+
+      const mv: StockMovement = {
+        id: crypto.randomUUID(),
+        businessId: doc.businessId,
+        itemId: item.id,
+        itemName: item.name,
+        documentId: doc.id,
+        documentLineId: orig.documentLineId,
+        movementType: 'void_reversal',
+        qtyDelta: revDelta,
+        unitCost: orig.unitCost,
+        balanceAfter: newBal,
+        movementDate: new Date().toISOString().split('T')[0],
+        reference: `VOID ${doc.docNo}`,
+        createdBy: userId || null,
+        createdAt: new Date().toISOString(),
+      };
+      this.stockMovements.unshift(mv);
+      movements.push(mv);
+    }
+
+    return { movements, updatedItems };
+  }
+
+  // Post document and generate double-entry ledger journal entries + inventory movements
   postDocument(docId: string, userId?: string) {
     const doc = this.documents.find((d) => d.id === docId);
     if (!doc || doc.status === 'posted') return doc;
+
+    const lockedUntil = this.isDateLocked(doc.businessId, doc.docDate);
+    if (lockedUntil) {
+      throw new Error(`Financial period locked through ${lockedUntil}. Cannot post backdated document (${doc.docDate}).`);
+    }
 
     const docBusinessId = doc.businessId;
     const findAccountByCode = (code: string) =>
@@ -539,13 +703,6 @@ export class MemoryStore {
     const apAccount = findAccountByCode('2010'); // Accounts Payable
     const salesAccount = findAccountByCode('4010'); // Sales Income
     const purchasesAccount = findAccountByCode('5010'); // Purchases
-    const outputCgst = findAccountByCode('2030');
-    const outputSgst = findAccountByCode('2031');
-    const outputIgst = findAccountByCode('2032');
-    const inputCgst = findAccountByCode('1050');
-    const inputSgst = findAccountByCode('1051');
-    const inputIgst = findAccountByCode('1052');
-    const roundOffAccount = findAccountByCode('5050'); // Round Off Expense / Adjustment
 
     if (!arAccount || !apAccount || !salesAccount || !purchasesAccount) {
       console.warn(`[MemoryStore] Standard accounts missing for business ${docBusinessId}, seeding defaults...`);
@@ -618,25 +775,66 @@ export class MemoryStore {
       }
     }
 
-    try {
-      const journalEntry = this.createJournalEntry({
-        businessId: docBusinessId,
-        entryDate: doc.docDate,
-        narration: `Posting for ${doc.docType} #${doc.docNo}`,
-        sourceType: doc.docType,
-        sourceId: doc.id,
-        createdBy: userId || null,
-        lines,
-      });
+    const journalEntry = this.createJournalEntry({
+      businessId: docBusinessId,
+      entryDate: doc.docDate,
+      narration: `Posting for ${doc.docType} #${doc.docNo}`,
+      sourceType: doc.docType,
+      sourceId: doc.id,
+      createdBy: userId || null,
+      lines,
+    });
 
-      doc.status = 'posted';
-      doc.entryId = journalEntry.id;
-      return doc;
-    } catch (e) {
-      console.error(`[MemoryStore] Failed to post document ${doc.id}:`, e);
-      doc.status = 'posted';
-      return doc;
+    this.applyDocumentStockMovements(doc, userId);
+
+    doc.status = 'posted';
+    doc.entryId = journalEntry.id;
+    doc.version = (doc.version || 1) + 1;
+    return doc;
+  }
+
+  // Void document cleanly: preserves original journal entry & posts contra reversal entry (net 0) + reverses stock
+  voidDocument(docId: string, userId?: string) {
+    const doc = this.documents.find((d) => d.id === docId);
+    if (!doc || doc.status === 'void') return { doc, reversalEntry: null, stockReversals: [] as StockMovement[], updatedItems: [] as Item[] };
+
+    const wasPosted = doc.status === 'posted';
+    doc.status = 'void';
+    doc.voidedAt = new Date().toISOString();
+    doc.version = (doc.version || 1) + 1;
+
+    let reversalEntry: any = null;
+    if (wasPosted && doc.entryId) {
+      const origEntry = this.journalEntries.find((e) => e.id === doc.entryId);
+      if (origEntry && !origEntry.isReversed) {
+        const reversalLines = origEntry.lines.map((l) => ({
+          accountId: l.accountId,
+          partyId: l.partyId,
+          debit: l.credit,
+          credit: l.debit,
+        }));
+        reversalEntry = this.createJournalEntry({
+          businessId: doc.businessId,
+          entryDate: new Date().toISOString().split('T')[0],
+          narration: `Reversal of voided ${doc.docType} #${doc.docNo}`,
+          sourceType: doc.docType,
+          sourceId: doc.id,
+          createdBy: userId || null,
+          lines: reversalLines,
+        });
+        reversalEntry.reversalOf = origEntry.id;
+        origEntry.isReversed = true;
+        origEntry.reversedByEntryId = reversalEntry.id;
+        origEntry.voidedAt = doc.voidedAt;
+        doc.reversalEntryId = reversalEntry.id;
+      }
     }
+
+    const { movements: stockReversals, updatedItems } = wasPosted
+      ? this.reverseDocumentStockMovements(doc, userId)
+      : { movements: [], updatedItems: [] };
+
+    return { doc, reversalEntry, stockReversals, updatedItems };
   }
 
   seedDefaultAccountsForBusiness(businessId: string) {
@@ -768,86 +966,87 @@ export class MemoryStore {
     return this.dbPool;
   }
 
+  public async runAtomic<T>(fn: (client: PoolClient | null) => Promise<T>): Promise<T> {
+    const pool = this.getPool();
+    if (!pool) {
+      return await fn(null);
+    }
+    const result = await withTransaction(pool, fn);
+    this.lastRevision = await getDbRevision(pool);
+    return result;
+  }
+
   public async hydrateFromDatabase(url?: string): Promise<boolean> {
     if (url) this.setDatabaseUrl(url);
     const pool = this.getPool();
     if (!pool) return false;
 
     try {
-      await pool.query(`
-        CREATE TABLE IF NOT EXISTS system_store_snapshot (
-          key TEXT PRIMARY KEY,
-          data JSONB NOT NULL,
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-        )
-      `);
-
-      const res = await pool.query(
-        `SELECT data, updated_at FROM system_store_snapshot WHERE key = $1`,
-        ['app_state']
-      );
-
-      if (res.rows && res.rows.length > 0 && res.rows[0].data) {
-        const snapshot = res.rows[0].data;
-        if (res.rows[0].updated_at) {
-          this.lastHydratedAt = new Date(res.rows[0].updated_at).getTime();
-        }
-        if (Array.isArray(snapshot.businesses) && snapshot.businesses.length > 0) {
-          this.businesses = snapshot.businesses;
-        }
-        if (Array.isArray(snapshot.users) && snapshot.users.length > 0) {
-          this.users = snapshot.users;
-          // Ensure platform super admin is always present
-          if (!this.users.some((u) => u.role === 'super_admin' || u.username === 'anoopsue')) {
-            const allPerms: any = {};
-            for (const key of MENU_KEYS) {
-              allPerms[key] = { canView: true, canCreate: true, canEdit: true, canDelete: true, canExport: true };
-            }
-            this.users.unshift({
-              id: '00000000-0000-0000-0000-000000000001',
-              businessId: 'all',
-              name: 'Platform Super Administrator (anoopsue)',
-              email: 'anoopsue@bizledger.in',
-              username: 'anoopsue',
-              passwordHash: 'pbkdf2$10000$1234567890abcdef1234567890abcdef$61e7cb401d0fd7d3fa9b8b8b4f5e4fdaced4e39c085f8532b9a02b3be30ae01d',
-              role: 'super_admin' as Role,
-              isActive: true,
-              mustChangePassword: false,
-              failedAttempts: 0,
-              lockedUntil: null,
-              lastLoginAt: new Date().toISOString(),
-              createdAt: new Date().toISOString(),
-              permissions: allPerms,
-            });
-          }
-        }
-        if (Array.isArray(snapshot.parties)) this.parties = snapshot.parties;
-        if (Array.isArray(snapshot.items)) this.items = snapshot.items;
-        if (Array.isArray(snapshot.accounts)) this.accounts = snapshot.accounts;
-        if (Array.isArray(snapshot.documents)) this.documents = snapshot.documents;
-        if (Array.isArray(snapshot.cheques)) this.cheques = snapshot.cheques;
-        if (Array.isArray(snapshot.payments)) this.payments = snapshot.payments;
-        if (Array.isArray(snapshot.journalEntries)) this.journalEntries = snapshot.journalEntries;
-        if (Array.isArray(snapshot.auditLogs)) this.auditLogs = snapshot.auditLogs;
-        if (snapshot.docCounters && typeof snapshot.docCounters === 'object') {
-          this.docCounters = snapshot.docCounters;
-        }
+      // 1. Primary path: Load directly from normalized relational PostgreSQL tables
+      const rel = await loadRelationalSnapshot(pool);
+      if (rel) {
+        this.lastRevision = rel.revision;
+        this.businesses = rel.businesses;
+        this.users = rel.users;
+        this.accounts = rel.accounts;
+        this.parties = rel.parties;
+        this.items = rel.items;
+        this.journalEntries = rel.journalEntries;
+        this.documents = rel.documents;
+        this.cheques = rel.cheques;
+        this.payments = rel.payments;
+        this.stockMovements = rel.stockMovements;
+        this.bankStatementLines = rel.bankStatementLines;
+        this.docCounters = rel.docCounters;
+        this.auditLogs = rel.auditLogs;
         this.isHydrated = true;
-        console.log(`[MemoryStore] Successfully hydrated from PostgreSQL: ${this.businesses.length} businesses, ${this.users.length} users, ${this.documents.length} documents.`);
-        return true;
-      } else {
-        // First run: persist current in-memory seed state
-        await this.persistToDatabase();
-        this.isHydrated = true;
+        console.log(
+          `[MemoryStore] Hydrated from relational PostgreSQL (rev ${this.lastRevision}): ${this.businesses.length} businesses, ${this.parties.length} parties, ${this.items.length} items, ${this.documents.length} documents.`
+        );
         return true;
       }
+
+      // 2. Legacy fallback: hydrate from snapshot if relational schema 002 hasn't been applied yet
+      const snapCheck = await pool.query(
+        `SELECT to_regclass('public.system_store_snapshot') IS NOT NULL AS exists`
+      );
+      if (snapCheck.rows[0]?.exists) {
+        const res = await pool.query(
+          `SELECT data, updated_at FROM system_store_snapshot WHERE key = $1`,
+          ['app_state']
+        );
+        if (res.rows && res.rows.length > 0 && res.rows[0].data) {
+          const snapshot = res.rows[0].data;
+          if (res.rows[0].updated_at) {
+            this.lastHydratedAt = new Date(res.rows[0].updated_at).getTime();
+          }
+          if (Array.isArray(snapshot.businesses) && snapshot.businesses.length > 0) this.businesses = snapshot.businesses;
+          if (Array.isArray(snapshot.users) && snapshot.users.length > 0) this.users = snapshot.users;
+          if (Array.isArray(snapshot.parties)) this.parties = snapshot.parties;
+          if (Array.isArray(snapshot.items)) this.items = snapshot.items;
+          if (Array.isArray(snapshot.accounts)) this.accounts = snapshot.accounts;
+          if (Array.isArray(snapshot.documents)) this.documents = snapshot.documents;
+          if (Array.isArray(snapshot.cheques)) this.cheques = snapshot.cheques;
+          if (Array.isArray(snapshot.payments)) this.payments = snapshot.payments;
+          if (Array.isArray(snapshot.journalEntries)) this.journalEntries = snapshot.journalEntries;
+          if (Array.isArray(snapshot.auditLogs)) this.auditLogs = snapshot.auditLogs;
+          if (snapshot.docCounters && typeof snapshot.docCounters === 'object') {
+            this.docCounters = snapshot.docCounters;
+          }
+          this.isHydrated = true;
+          return true;
+        }
+      }
+
+      this.isHydrated = true;
+      return true;
     } catch (err) {
       console.error('[MemoryStore] Failed to hydrate from database:', err);
       return false;
     }
   }
 
-  // Cross-instance synchronization check: pulls fresh snapshot if database has newer data
+  // Cross-instance synchronization check via lightweight store_sync_state.revision
   public async syncIfNeeded(url?: string): Promise<boolean> {
     if (url) this.setDatabaseUrl(url);
     const pool = this.getPool();
@@ -858,16 +1057,9 @@ export class MemoryStore {
     }
 
     try {
-      const res = await pool.query(
-        `SELECT updated_at FROM system_store_snapshot WHERE key = $1`,
-        ['app_state']
-      );
-      if (res.rows && res.rows.length > 0 && res.rows[0].updated_at) {
-        const dbTimestamp = new Date(res.rows[0].updated_at).getTime();
-        if (dbTimestamp > this.lastHydratedAt) {
-          console.log(`[MemoryStore] Out of sync instance detected (DB: ${dbTimestamp} > Local: ${this.lastHydratedAt}). Reloading latest snapshot...`);
-          return await this.hydrateFromDatabase();
-        }
+      const dbRevision = await getDbRevision(pool);
+      if (dbRevision > 0 && dbRevision !== this.lastRevision) {
+        return await this.hydrateFromDatabase();
       }
       return true;
     } catch (err) {
@@ -879,104 +1071,16 @@ export class MemoryStore {
   public async persistToDatabase(): Promise<boolean> {
     const pool = this.getPool();
     if (!pool) return false;
-
-    if (this.isPersisting) {
-      this.pendingPersist = true;
-      return true;
-    }
-
-    this.isPersisting = true;
     try {
-      const snapshot = {
-        businesses: this.businesses,
-        users: this.users,
-        parties: this.parties,
-        items: this.items,
-        accounts: this.accounts,
-        documents: this.documents,
-        cheques: this.cheques,
-        payments: this.payments,
-        journalEntries: this.journalEntries,
-        auditLogs: this.auditLogs.slice(-500),
-        docCounters: this.docCounters,
-      };
-
-      const persistRes = await pool.query(
-        `INSERT INTO system_store_snapshot (key, data, updated_at) 
-         VALUES ($1, $2, now()) 
-         ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()
-         RETURNING updated_at`,
-        ['app_state', JSON.stringify(snapshot)]
-      );
-
-      if (persistRes.rows && persistRes.rows[0]?.updated_at) {
-        this.lastHydratedAt = new Date(persistRes.rows[0].updated_at).getTime();
-      }
-
-      // Dual-sync to relational businesses table so Neon Console tables view reflects all distributors
-      await pool.query(`
-        INSERT INTO businesses (id, name, gstin, state_code, address, currency, fy_start_month, settings, status, enabled_menus)
-        SELECT 
-          (b->>'id')::uuid,
-          b->>'name',
-          b->>'gstin',
-          b->>'stateCode',
-          b->>'address',
-          COALESCE(b->>'currency', 'INR'),
-          COALESCE((b->>'fyStartMonth')::int, 4),
-          COALESCE(b->'settings', '{}'::jsonb),
-          COALESCE(b->>'status', 'active'),
-          COALESCE(b->'enabledMenus', '[]'::jsonb)
-        FROM system_store_snapshot, jsonb_array_elements(data->'businesses') as b
-        WHERE key = 'app_state'
-        ON CONFLICT (id) DO UPDATE SET
-          name = EXCLUDED.name,
-          gstin = EXCLUDED.gstin,
-          state_code = EXCLUDED.state_code,
-          address = EXCLUDED.address,
-          currency = EXCLUDED.currency,
-          fy_start_month = EXCLUDED.fy_start_month,
-          settings = EXCLUDED.settings,
-          status = EXCLUDED.status,
-          enabled_menus = EXCLUDED.enabled_menus
-      `).catch((e) => console.warn('[MemoryStore] businesses table sync warning:', e));
-
-      // Dual-sync to relational users table so Neon Console tables view reflects all users
-      await pool.query(`
-        INSERT INTO users (id, business_id, name, email, username, password_hash, role, is_active, must_change_password)
-        SELECT 
-          (u->>'id')::uuid,
-          CASE WHEN u->>'businessId' = 'all' THEN NULL ELSE (u->>'businessId')::uuid END,
-          u->>'name',
-          u->>'email',
-          u->>'username',
-          u->>'passwordHash',
-          u->>'role',
-          COALESCE((u->>'isActive')::boolean, true),
-          COALESCE((u->>'mustChangePassword')::boolean, false)
-        FROM system_store_snapshot, jsonb_array_elements(data->'users') as u
-        WHERE key = 'app_state'
-        ON CONFLICT (id) DO UPDATE SET
-          name = EXCLUDED.name,
-          email = EXCLUDED.email,
-          username = EXCLUDED.username,
-          password_hash = EXCLUDED.password_hash,
-          role = EXCLUDED.role,
-          is_active = EXCLUDED.is_active,
-          must_change_password = EXCLUDED.must_change_password
-      `).catch((e) => console.warn('[MemoryStore] users table sync warning:', e));
-
+      // Relational persistence is executed atomically inside runAtomic transactions;
+      // bump revision so other isolates stay synced if needed.
+      await withTransaction(pool, async () => {});
+      this.lastRevision = await getDbRevision(pool);
       this.isHydrated = true;
       return true;
     } catch (err) {
-      console.error('[MemoryStore] Failed to persist snapshot to database:', err);
+      console.error('[MemoryStore] persistToDatabase revision sync failed:', err);
       return false;
-    } finally {
-      this.isPersisting = false;
-      if (this.pendingPersist) {
-        this.pendingPersist = false;
-        this.persistToDatabase().catch(() => {});
-      }
     }
   }
 }

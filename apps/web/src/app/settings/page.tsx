@@ -4,10 +4,10 @@ import React, { useState, useEffect } from 'react';
 import { AppShell } from '@/components/layout/AppShell';
 import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
-import { Settings, Save, BellRing, Building, Shield } from 'lucide-react';
+import { Save, BellRing, Building, Lock, Download, Upload, ShieldAlert } from 'lucide-react';
 
 export default function SettingsPage() {
-  const { business, hasPermission } = useAuth();
+  const { user, hasPermission } = useAuth();
   const [name, setName] = useState('');
   const [gstin, setGstin] = useState('');
   const [address, setAddress] = useState('');
@@ -17,8 +17,18 @@ export default function SettingsPage() {
   const [accountNo, setAccountNo] = useState('');
   const [ifsc, setIfsc] = useState('');
   const [branch, setBranch] = useState('');
+  const [version, setVersion] = useState<number | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
+
+  // Financial Period Locking state
+  const [lockedUntilDate, setLockedUntilDate] = useState('');
+  const [lockSaving, setLockSaving] = useState(false);
+
+  // Backup & Restore state
+  const [backupBusy, setBackupBusy] = useState(false);
+
+  const canLockOrRestore = user?.role === 'owner' || user?.role === 'super_admin';
 
   useEffect(() => {
     api.get('/api/v1/settings').then((res) => {
@@ -27,6 +37,8 @@ export default function SettingsPage() {
         setName(b.name || '');
         setGstin(b.gstin || '');
         setAddress(b.address || '');
+        setVersion(b.version);
+        setLockedUntilDate(b.lockedUntilDate || '');
         if (b.settings?.alertDaysBefore) {
           setAlertDaysBefore(b.settings.alertDaysBefore.join(', '));
         }
@@ -53,10 +65,11 @@ export default function SettingsPage() {
         .map((s) => parseInt(s.trim(), 10))
         .filter((n) => !isNaN(n));
 
-      await api.put('/api/v1/settings', {
+      const res = await api.put('/api/v1/settings', {
         name,
         gstin,
         address,
+        version,
         settings: {
           alertDaysBefore: daysArr,
           invoicePrefix,
@@ -68,12 +81,76 @@ export default function SettingsPage() {
           },
         },
       });
+      if (res?.business?.version) setVersion(res.business.version);
       setMessage('Company settings updated successfully!');
       setTimeout(() => setMessage(''), 3000);
     } catch (err: any) {
       alert(err.message || 'Failed to update settings');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSavePeriodLock = async (nextDate: string | null) => {
+    setLockSaving(true);
+    setMessage('');
+    try {
+      const res = await api.put('/api/v1/settings/period-lock', { lockedUntilDate: nextDate });
+      setLockedUntilDate(res.lockedUntilDate || '');
+      setMessage(
+        res.lockedUntilDate
+          ? `Financial period locked up to ${res.lockedUntilDate}. Backdated entries are blocked.`
+          : 'Financial period lock cleared.'
+      );
+      setTimeout(() => setMessage(''), 4000);
+    } catch (err: any) {
+      alert(err.message || 'Failed to update period lock');
+    } finally {
+      setLockSaving(false);
+    }
+  };
+
+  const handleExportBackup = async () => {
+    try {
+      setBackupBusy(true);
+      const dump = await api.get('/api/v1/backup/export');
+      const blob = new Blob([JSON.stringify(dump, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `hermes_backup_${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setMessage('Full JSON backup downloaded successfully.');
+      setTimeout(() => setMessage(''), 3000);
+    } catch (err: any) {
+      alert(err.message || 'Failed to export backup');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleRestoreFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (!confirm('Restoring a backup replaces current business transactions and masters with the backup contents. Continue?')) {
+      return;
+    }
+
+    try {
+      setBackupBusy(true);
+      const text = await file.text();
+      const payload = JSON.parse(text);
+      const res = await api.post('/api/v1/backup/restore', payload);
+      setMessage(
+        `Backup restored: ${res.restored?.parties || 0} parties, ${res.restored?.items || 0} items, ${res.restored?.documents || 0} documents.`
+      );
+    } catch (err: any) {
+      alert(err.message || 'Failed to restore backup');
+    } finally {
+      setBackupBusy(false);
     }
   };
 
@@ -85,7 +162,7 @@ export default function SettingsPage() {
             Company & System Settings
           </h1>
           <p className="text-xs text-slate-500">
-            Configure business identity, GST credentials, cheque alert thresholds, and bank details
+            Configure business identity, GST credentials, cheque alerts, period locks, and backups
           </p>
         </div>
 
@@ -98,7 +175,7 @@ export default function SettingsPage() {
         <form onSubmit={handleSave} className="space-y-6 text-xs">
           {/* Business Info */}
           <div className="bg-white dark:bg-slate-900 p-5 rounded-xl border space-y-4">
-            <h3 className="font-bold text-sm text-slate-900 border-b pb-2 flex items-center space-x-2">
+            <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100 border-b pb-2 flex items-center space-x-2">
               <Building className="w-4 h-4 text-blue-600" />
               <span>Business Profile</span>
             </h3>
@@ -138,9 +215,9 @@ export default function SettingsPage() {
             </div>
           </div>
 
-          {/* Cheque Alert Configuration (Key Requirement) */}
+          {/* Cheque Alert Configuration */}
           <div className="bg-white dark:bg-slate-900 p-5 rounded-xl border space-y-4">
-            <h3 className="font-bold text-sm text-slate-900 border-b pb-2 flex items-center space-x-2">
+            <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100 border-b pb-2 flex items-center space-x-2">
               <BellRing className="w-4 h-4 text-amber-600" />
               <span>Cheque & PDC Alert Thresholds</span>
             </h3>
@@ -164,7 +241,7 @@ export default function SettingsPage() {
 
           {/* Bank Details for Invoices */}
           <div className="bg-white dark:bg-slate-900 p-5 rounded-xl border space-y-4">
-            <h3 className="font-bold text-sm text-slate-900 border-b pb-2">
+            <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100 border-b pb-2">
               Bank Details (Printed on Tax Invoices for Client Payments)
             </h3>
 
@@ -230,6 +307,89 @@ export default function SettingsPage() {
             </div>
           )}
         </form>
+
+        {/* Financial Period Locking */}
+        <div className="bg-white dark:bg-slate-900 p-5 rounded-xl border space-y-4 text-xs">
+          <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100 border-b pb-2 flex items-center space-x-2">
+            <Lock className="w-4 h-4 text-rose-600" />
+            <span>Financial Period Locking</span>
+          </h3>
+          <p className="text-[11px] text-slate-500">
+            Lock closed accounting periods to block creating, posting, voiding, or importing backdated transactions on or before the selected date.
+          </p>
+          <div className="flex flex-wrap items-end gap-3">
+            <div>
+              <label className="block font-semibold mb-1">Locked Until Date (Inclusive)</label>
+              <input
+                type="date"
+                value={lockedUntilDate}
+                disabled={!canLockOrRestore || lockSaving}
+                onChange={(e) => setLockedUntilDate(e.target.value)}
+                className="px-3 py-2 border rounded-lg outline-none font-mono disabled:opacity-60"
+              />
+            </div>
+            {canLockOrRestore && (
+              <>
+                <button
+                  type="button"
+                  disabled={lockSaving || !lockedUntilDate}
+                  onClick={() => handleSavePeriodLock(lockedUntilDate)}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-lg font-semibold"
+                >
+                  {lockSaving ? 'Updating...' : 'Apply Period Lock'}
+                </button>
+                {lockedUntilDate && (
+                  <button
+                    type="button"
+                    disabled={lockSaving}
+                    onClick={() => handleSavePeriodLock(null)}
+                    className="px-3 py-2 border border-slate-300 rounded-lg font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    Clear Lock
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Backup & Restore */}
+        <div className="bg-white dark:bg-slate-900 p-5 rounded-xl border space-y-4 text-xs">
+          <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100 border-b pb-2 flex items-center space-x-2">
+            <ShieldAlert className="w-4 h-4 text-indigo-600" />
+            <span>Backup Export & Restore</span>
+          </h3>
+          <p className="text-[11px] text-slate-500">
+            Download a complete relational JSON backup of your company accounts, parties, items, invoices, bills, payments, cheques, and stock movements, or restore from an exported backup file.
+          </p>
+          <div className="flex flex-wrap items-center gap-3">
+            {hasPermission('settings', 'export') && (
+              <button
+                type="button"
+                disabled={backupBusy}
+                onClick={handleExportBackup}
+                className="inline-flex items-center px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg font-semibold"
+              >
+                <Download className="w-4 h-4 mr-1.5" />
+                {backupBusy ? 'Working...' : 'Export JSON Backup'}
+              </button>
+            )}
+
+            {canLockOrRestore && (
+              <label className="inline-flex items-center px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700 rounded-lg font-semibold cursor-pointer">
+                <Upload className="w-4 h-4 mr-1.5 text-indigo-600" />
+                <span>Restore from JSON Backup</span>
+                <input
+                  type="file"
+                  accept="application/json,.json"
+                  disabled={backupBusy}
+                  onChange={handleRestoreFile}
+                  className="hidden"
+                />
+              </label>
+            )}
+          </div>
+        </div>
       </div>
     </AppShell>
   );

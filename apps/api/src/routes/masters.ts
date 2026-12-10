@@ -3,57 +3,93 @@ import {
   createPartySchema,
   createItemSchema,
   createAccountSchema,
+  StockMovement,
 } from '@bizledger/shared';
 import { AppContext } from '../types';
 import { authMiddleware } from '../middleware/auth';
-import { requirePermission } from '../middleware/permissions';
+import { requirePermission, requireAnyPermission } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
+import {
+  upsertPartyRel,
+  upsertItemRel,
+  upsertAccountRel,
+  insertStockMovementRel,
+} from '../db-relational';
 
 export const partiesRoute = new Hono<AppContext>();
 partiesRoute.use('/*', authMiddleware);
 
-partiesRoute.get('/', requirePermission('customers', 'view'), (c) => {
-  const businessId = c.get('businessId');
-  const user = c.get('user');
-  const isSuperAdmin = user.role === 'super_admin';
-  const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
-  const kind = c.req.query('kind'); // 'customer' | 'vendor'
+function partyInUse(partyId: string): boolean {
+  return (
+    memoryStore.documents.some((d) => d.partyId === partyId) ||
+    memoryStore.payments.some((p) => p.partyId === partyId) ||
+    memoryStore.cheques.some((ch) => ch.partyId === partyId) ||
+    memoryStore.journalEntries.some((je) => je.lines.some((l) => l.partyId === partyId))
+  );
+}
 
-  let list = isAll ? memoryStore.parties : memoryStore.parties.filter((p) => p.businessId === businessId);
-  if (kind) {
-    list = list.filter((p) => p.kind === kind || p.kind === 'both');
-  }
+partiesRoute.get(
+  '/',
+  requireAnyPermission([
+    ['customers', 'view'],
+    ['vendors', 'view'],
+  ]),
+  (c) => {
+    const businessId = c.get('businessId');
+    const user = c.get('user');
+    const isSuperAdmin = user.role === 'super_admin';
+    const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
+    const kind = c.req.query('kind'); // 'customer' | 'vendor'
+    const limitParam = c.req.query('limit');
+    const offsetParam = c.req.query('offset');
 
-  // Calculate current balances from journal lines
-  const enriched = list.map((party) => {
-    let balance = party.openingBalance;
-    for (const entry of memoryStore.journalEntries) {
-      if (entry.businessId === party.businessId && !entry.isVoid) {
-        for (const line of entry.lines) {
-          if (line.partyId === party.id) {
-            // Debit increases customer balance (receivable), credit decreases
-            if (party.kind === 'customer') {
-              balance += line.debit - line.credit;
-            } else {
-              balance += line.credit - line.debit;
+    let list = isAll ? memoryStore.parties : memoryStore.parties.filter((p) => p.businessId === businessId);
+    if (kind) {
+      list = list.filter((p) => p.kind === kind || p.kind === 'both');
+    }
+
+    const total = list.length;
+    const offset = Math.max(0, Number(offsetParam) || 0);
+    const limit = limitParam !== undefined ? Math.max(1, Math.min(1000, Number(limitParam) || 100)) : undefined;
+    const sliced = limit !== undefined ? list.slice(offset, offset + limit) : list;
+
+    // Calculate current balances from journal lines
+    const enriched = sliced.map((party) => {
+      let balance = party.openingBalance;
+      for (const entry of memoryStore.journalEntries) {
+        if (entry.businessId === party.businessId && !entry.isVoid) {
+          for (const line of entry.lines) {
+            if (line.partyId === party.id) {
+              // Debit increases customer balance (receivable), credit decreases
+              if (party.kind === 'customer') {
+                balance += line.debit - line.credit;
+              } else {
+                balance += line.credit - line.debit;
+              }
             }
           }
         }
       }
-    }
-    const distBiz = memoryStore.businesses.find((b) => b.id === party.businessId);
-    return {
-      ...party,
-      distributorName: distBiz?.name || 'Distributor',
-      currentBalance: balance,
-    };
-  });
+      const distBiz = memoryStore.businesses.find((b) => b.id === party.businessId);
+      return {
+        ...party,
+        distributorName: distBiz?.name || 'Distributor',
+        currentBalance: balance,
+      };
+    });
 
-  return c.json({ parties: enriched });
-});
+    return c.json({ parties: enriched, total, limit: limit ?? total, offset });
+  }
+);
 
-partiesRoute.post('/', requirePermission('customers', 'create'), async (c) => {
+partiesRoute.post(
+  '/',
+  requireAnyPermission([
+    ['customers', 'create'],
+    ['vendors', 'create'],
+  ]),
+  async (c) => {
   const businessId = c.get('businessId');
   const user = c.get('user');
   const isSuperAdmin = user.role === 'super_admin';
@@ -94,202 +130,363 @@ partiesRoute.post('/', requirePermission('customers', 'create'), async (c) => {
     businessId: targetBusinessId,
     ...parsed.data,
     currentBalance: parsed.data.openingBalance,
+    version: 1,
   };
 
-  memoryStore.parties.push(newParty);
+  await memoryStore.runAtomic(async (client) => {
+    if (client) {
+      await upsertPartyRel(client, newParty as any);
+    }
+    memoryStore.parties.push(newParty);
 
-  recordAuditLog({
-    businessId: targetBusinessId,
-    userId: user.id,
-    action: isSuperAdmin ? 'SUPER_ADMIN_CREATE_PARTY' : 'CREATE_PARTY',
-    entity: 'parties',
-    entityId: newParty.id,
-    details: { name: newParty.name, kind: newParty.kind },
+    recordAuditLog({
+      businessId: targetBusinessId,
+      userId: user.id,
+      action: isSuperAdmin ? 'SUPER_ADMIN_CREATE_PARTY' : 'CREATE_PARTY',
+      entity: 'parties',
+      entityId: newParty.id,
+      details: { name: newParty.name, kind: newParty.kind },
+      client,
+    });
   });
 
   return c.json({ party: newParty }, 201);
 });
 
 // PUT /parties/:id - Edit customer or vendor details (including enable/disable isActive)
-partiesRoute.put('/:id', async (c) => {
-  const businessId = c.get('businessId');
-  const user = c.get('user');
-  const id = c.req.param('id');
-  const isSuperAdmin = user.role === 'super_admin';
-  const body = await c.req.json();
+partiesRoute.put(
+  '/:id',
+  requireAnyPermission([
+    ['customers', 'edit'],
+    ['vendors', 'edit'],
+  ]),
+  async (c) => {
+    const businessId = c.get('businessId');
+    const user = c.get('user');
+    const id = c.req.param('id');
+    const isSuperAdmin = user.role === 'super_admin';
+    const body = await c.req.json();
 
-  const party = memoryStore.parties.find((p) => p.id === id && (isSuperAdmin || p.businessId === businessId));
-  if (!party) {
-    return c.json({ error: { code: 'NOT_FOUND', message: 'Party not found' } }, 404);
-  }
+    const party = memoryStore.parties.find((p) => p.id === id && (isSuperAdmin || p.businessId === businessId));
+    if (!party) {
+      return c.json({ error: { code: 'NOT_FOUND', message: 'Party not found' } }, 404);
+    }
 
-  if (body.name !== undefined || body.retailer_name !== undefined) {
-    party.name = (body.retailer_name || body.name || '').trim();
-  }
-  if (body.retailer_code !== undefined || body.retailerCode !== undefined) {
-    party.retailerCode = body.retailer_code || body.retailerCode || null;
-  }
-  if (body.distributor_code !== undefined || body.distributorCode !== undefined) {
-    party.distributorCode = body.distributor_code || body.distributorCode || null;
-  }
-  if (body.distributor_name !== undefined || body.distributorName !== undefined) {
-    party.distributorName = body.distributor_name || body.distributorName || null;
-  }
-  if (body.discount_percentage !== undefined || body.discountPercentage !== undefined) {
-    party.discountPercentage = Number(body.discount_percentage ?? body.discountPercentage ?? 0);
-  }
-  if (body.address_1 !== undefined || body.address1 !== undefined) {
-    party.address1 = body.address_1 || body.address1 || null;
-  }
-  if (body.mobile_number !== undefined || body.mobileNumber !== undefined) {
-    party.mobileNumber = body.mobile_number || body.mobileNumber || null;
-  }
-  if (body.latitude !== undefined) party.latitude = body.latitude ? String(body.latitude) : null;
-  if (body.longitude !== undefined) party.longitude = body.longitude ? String(body.longitude) : null;
-  if (body.tin_location_name !== undefined || body.tinLocationName !== undefined) {
-    party.tinLocationName = body.tin_location_name || body.tinLocationName || null;
-  }
-  if (body.pan_no !== undefined || body.panNo !== undefined) {
-    party.panNo = body.pan_no || body.panNo || null;
-  }
-  if (body.dl_number !== undefined || body.dlNumber !== undefined) {
-    party.dlNumber = body.dl_number || body.dlNumber || null;
-  }
-  if (body.dl_expiry_date !== undefined || body.dlExpiryDate !== undefined) {
-    party.dlExpiryDate = body.dl_expiry_date || body.dlExpiryDate || null;
-  }
-  if (body.gst_no !== undefined || body.gstin !== undefined) {
-    const g = body.gst_no || body.gstin;
-    party.gstin = g ? g.trim().toUpperCase() : null;
-    party.gstNo = party.gstin;
-  }
-  if (body.phone !== undefined) party.phone = body.phone ? body.phone.trim() : null;
-  if (body.email !== undefined) party.email = body.email ? body.email.trim() : null;
-  if (body.address !== undefined) party.address = body.address ? body.address.trim() : null;
-  if (body.creditDays !== undefined) party.creditDays = Number(body.creditDays) || 30;
-  if (body.isActive !== undefined) party.isActive = Boolean(body.isActive);
-  if (isSuperAdmin && body.businessId) party.businessId = body.businessId;
+    const expectedVersion = body.version !== undefined ? Number(body.version) : undefined;
+    if (expectedVersion !== undefined && Number(party.version ?? 1) !== expectedVersion) {
+      return c.json({ error: { code: 'CONFLICT', message: 'Record was modified concurrently. Please refresh and retry.' } }, 409);
+    }
 
-  recordAuditLog({
-    businessId: party.businessId,
-    userId: user.id,
-    action: isSuperAdmin ? 'SUPER_ADMIN_UPDATE_PARTY' : 'UPDATE_PARTY',
-    entity: 'parties',
-    entityId: party.id,
-    details: { name: party.name, isActive: party.isActive },
-  });
+    const updatedParty: any = { ...party };
+    if (body.name !== undefined || body.retailer_name !== undefined) {
+      updatedParty.name = (body.retailer_name || body.name || '').trim();
+    }
+    if (body.retailer_code !== undefined || body.retailerCode !== undefined) {
+      updatedParty.retailerCode = body.retailer_code || body.retailerCode || null;
+    }
+    if (body.distributor_code !== undefined || body.distributorCode !== undefined) {
+      updatedParty.distributorCode = body.distributor_code || body.distributorCode || null;
+    }
+    if (body.distributor_name !== undefined || body.distributorName !== undefined) {
+      updatedParty.distributorName = body.distributor_name || body.distributorName || null;
+    }
+    if (body.discount_percentage !== undefined || body.discountPercentage !== undefined) {
+      updatedParty.discountPercentage = Number(body.discount_percentage ?? body.discountPercentage ?? 0);
+    }
+    if (body.address_1 !== undefined || body.address1 !== undefined) {
+      updatedParty.address1 = body.address_1 || body.address1 || null;
+    }
+    if (body.mobile_number !== undefined || body.mobileNumber !== undefined) {
+      updatedParty.mobileNumber = body.mobile_number || body.mobileNumber || null;
+    }
+    if (body.latitude !== undefined) updatedParty.latitude = body.latitude ? String(body.latitude) : null;
+    if (body.longitude !== undefined) updatedParty.longitude = body.longitude ? String(body.longitude) : null;
+    if (body.tin_location_name !== undefined || body.tinLocationName !== undefined) {
+      updatedParty.tinLocationName = body.tin_location_name || body.tinLocationName || null;
+    }
+    if (body.pan_no !== undefined || body.panNo !== undefined) {
+      updatedParty.panNo = body.pan_no || body.panNo || null;
+    }
+    if (body.dl_number !== undefined || body.dlNumber !== undefined) {
+      updatedParty.dlNumber = body.dl_number || body.dlNumber || null;
+    }
+    if (body.dl_expiry_date !== undefined || body.dlExpiryDate !== undefined) {
+      updatedParty.dlExpiryDate = body.dl_expiry_date || body.dlExpiryDate || null;
+    }
+    if (body.gst_no !== undefined || body.gstin !== undefined) {
+      const g = body.gst_no || body.gstin;
+      updatedParty.gstin = g ? g.trim().toUpperCase() : null;
+      updatedParty.gstNo = updatedParty.gstin;
+    }
+    if (body.phone !== undefined) updatedParty.phone = body.phone ? body.phone.trim() : null;
+    if (body.email !== undefined) updatedParty.email = body.email ? body.email.trim() : null;
+    if (body.address !== undefined) updatedParty.address = body.address ? body.address.trim() : null;
+    if (body.creditDays !== undefined) updatedParty.creditDays = Number(body.creditDays) || 30;
+    if (body.isActive !== undefined) updatedParty.isActive = Boolean(body.isActive);
+    if (isSuperAdmin && body.businessId) updatedParty.businessId = body.businessId;
+    updatedParty.version = Number(party.version ?? 1) + 1;
 
-  return c.json({ success: true, party });
-});
+    await memoryStore.runAtomic(async (client) => {
+      if (client) {
+        await upsertPartyRel(client, updatedParty, expectedVersion);
+      }
+      Object.assign(party, updatedParty);
+
+      recordAuditLog({
+        businessId: party.businessId,
+        userId: user.id,
+        action: isSuperAdmin ? 'SUPER_ADMIN_UPDATE_PARTY' : 'UPDATE_PARTY',
+        entity: 'parties',
+        entityId: party.id,
+        details: { name: party.name, isActive: party.isActive, version: party.version },
+        client,
+      });
+    });
+
+    return c.json({ success: true, party });
+  }
+);
 
 // POST /parties/batch/discounts - Bulk update customer discount percentages
-partiesRoute.post('/batch/discounts', async (c) => {
-  const businessId = c.get('businessId');
-  const user = c.get('user');
-  const isSuperAdmin = user.role === 'super_admin';
-  const body = await c.req.json<{ updates: Array<{ id: string; discountPercentage: number }> }>();
-  if (!body.updates || !Array.isArray(body.updates)) {
-    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'updates array is required' } }, 400);
-  }
-  let count = 0;
-  for (const u of body.updates) {
-    const party = memoryStore.parties.find((p) => p.id === u.id && (isSuperAdmin || p.businessId === businessId));
-    if (party) {
-      party.discountPercentage = Math.max(0, Math.min(100, Number(u.discountPercentage) || 0));
-      count++;
+partiesRoute.post(
+  '/batch/discounts',
+  requireAnyPermission([
+    ['customers', 'edit'],
+    ['vendors', 'edit'],
+    ['settings', 'edit'],
+  ]),
+  async (c) => {
+    const businessId = c.get('businessId');
+    const user = c.get('user');
+    const isSuperAdmin = user.role === 'super_admin';
+    const body = await c.req.json<{ updates: Array<{ id: string; discountPercentage: number }> }>();
+    if (!body.updates || !Array.isArray(body.updates)) {
+      return c.json({ error: { code: 'VALIDATION_ERROR', message: 'updates array is required' } }, 400);
     }
+
+    let count = 0;
+    await memoryStore.runAtomic(async (client) => {
+      for (const u of body.updates) {
+        const party = memoryStore.parties.find((p) => p.id === u.id && (isSuperAdmin || p.businessId === businessId));
+        if (party) {
+          party.discountPercentage = Math.max(0, Math.min(100, Number(u.discountPercentage) || 0));
+          party.version = Number(party.version ?? 1) + 1;
+          if (client) await upsertPartyRel(client, party);
+          count++;
+        }
+      }
+      if (count > 0) {
+        recordAuditLog({
+          businessId: businessId === 'all' ? (memoryStore.businesses[0]?.id || 'all') : businessId,
+          userId: user.id,
+          action: 'BATCH_UPDATE_PARTY_DISCOUNTS',
+          entity: 'parties',
+          entityId: 'batch',
+          details: { count },
+          client,
+        });
+      }
+    });
+    return c.json({ success: true, count });
   }
-  return c.json({ success: true, count });
-});
+);
 
 // POST /parties/batch-delete - Bulk delete parties (Customers / Vendors)
-partiesRoute.post('/batch-delete', async (c) => {
-  const businessId = c.get('businessId');
-  const user = c.get('user');
-  const isSuperAdmin = user.role === 'super_admin';
-  const body = await c.req.json<{ ids: string[] }>();
+partiesRoute.post(
+  '/batch-delete',
+  requireAnyPermission([
+    ['customers', 'delete'],
+    ['vendors', 'delete'],
+  ]),
+  async (c) => {
+    const businessId = c.get('businessId');
+    const user = c.get('user');
+    const isSuperAdmin = user.role === 'super_admin';
+    const body = await c.req.json<{ ids: string[] }>();
 
-  const ids = Array.isArray(body?.ids) ? Array.from(new Set(body.ids.filter(Boolean))) : [];
-  if (ids.length === 0) {
-    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'ids array is required' } }, 400);
-  }
-
-  const idSet = new Set(ids);
-  const deletedNames: string[] = [];
-  const deletedBusinessIds = new Set<string>();
-
-  memoryStore.parties = memoryStore.parties.filter((p) => {
-    if (idSet.has(p.id) && (isSuperAdmin || p.businessId === businessId)) {
-      deletedNames.push(p.name);
-      deletedBusinessIds.add(p.businessId);
-      return false;
+    const ids = Array.isArray(body?.ids) ? Array.from(new Set(body.ids.filter(Boolean))) : [];
+    if (ids.length === 0) {
+      return c.json({ error: { code: 'VALIDATION_ERROR', message: 'ids array is required' } }, 400);
     }
-    return true;
-  });
 
-  if (deletedNames.length > 0) {
-    recordAuditLog({
-      businessId: businessId === 'all' ? (Array.from(deletedBusinessIds)[0] || 'all') : businessId,
-      userId: user.id,
-      action: isSuperAdmin ? 'SUPER_ADMIN_BATCH_DELETE_PARTIES' : 'BATCH_DELETE_PARTIES',
-      entity: 'parties',
-      entityId: ids.slice(0, 5).join(','),
-      details: { count: deletedNames.length, sampleNames: deletedNames.slice(0, 10) },
+    const idSet = new Set(ids);
+    const blockedNames: string[] = [];
+    const candidates = memoryStore.parties.filter((p) => idSet.has(p.id) && (isSuperAdmin || p.businessId === businessId));
+    for (const p of candidates) {
+      if (partyInUse(p.id)) blockedNames.push(p.name);
+    }
+    if (blockedNames.length > 0) {
+      return c.json(
+        {
+          error: {
+            code: 'PARTY_IN_USE',
+            message: `Cannot delete party with existing transactions: ${blockedNames.slice(0, 3).join(', ')}. Deactivate instead.`,
+          },
+        },
+        409
+      );
+    }
+
+    const deletedNames: string[] = [];
+    const deletedBusinessIds = new Set<string>();
+    const deleteIds = new Set(candidates.map((p) => p.id));
+
+    await memoryStore.runAtomic(async (client) => {
+      if (client && deleteIds.size > 0) {
+        await client.query(`DELETE FROM parties WHERE id = ANY($1::uuid[])`, [Array.from(deleteIds)]);
+      }
+      memoryStore.parties = memoryStore.parties.filter((p) => {
+        if (deleteIds.has(p.id)) {
+          deletedNames.push(p.name);
+          deletedBusinessIds.add(p.businessId);
+          return false;
+        }
+        return true;
+      });
+
+      if (deletedNames.length > 0) {
+        recordAuditLog({
+          businessId: businessId === 'all' ? (Array.from(deletedBusinessIds)[0] || 'all') : businessId,
+          userId: user.id,
+          action: isSuperAdmin ? 'SUPER_ADMIN_BATCH_DELETE_PARTIES' : 'BATCH_DELETE_PARTIES',
+          entity: 'parties',
+          entityId: ids.slice(0, 5).join(','),
+          details: { count: deletedNames.length, sampleNames: deletedNames.slice(0, 10) },
+          client,
+        });
+      }
+    });
+
+    return c.json({
+      success: true,
+      deletedCount: deletedNames.length,
+      message: `${deletedNames.length} party record(s) removed successfully`,
     });
   }
+);
 
-  return c.json({
-    success: true,
-    deletedCount: deletedNames.length,
-    message: `${deletedNames.length} party record(s) removed successfully`,
-  });
-});
+// DELETE /parties/:id - Delete party
+partiesRoute.delete(
+  '/:id',
+  requireAnyPermission([
+    ['customers', 'delete'],
+    ['vendors', 'delete'],
+  ]),
+  async (c) => {
+    const businessId = c.get('businessId');
+    const user = c.get('user');
+    const id = c.req.param('id');
+    const isSuperAdmin = user.role === 'super_admin';
 
-// DELETE /parties/:id - Delete party (Super Admin master authority)
-partiesRoute.delete('/:id', async (c) => {
-  const businessId = c.get('businessId');
-  const user = c.get('user');
-  const id = c.req.param('id');
-  const isSuperAdmin = user.role === 'super_admin';
+    const idx = memoryStore.parties.findIndex((p) => p.id === id && (isSuperAdmin || p.businessId === businessId));
+    if (idx === -1) {
+      return c.json({ error: { code: 'NOT_FOUND', message: 'Party not found' } }, 404);
+    }
 
-  const idx = memoryStore.parties.findIndex((p) => p.id === id && (isSuperAdmin || p.businessId === businessId));
-  if (idx === -1) {
-    return c.json({ error: { code: 'NOT_FOUND', message: 'Party not found' } }, 404);
+    if (partyInUse(id)) {
+      return c.json(
+        {
+          error: {
+            code: 'PARTY_IN_USE',
+            message: 'Cannot delete party referenced by invoices, bills, payments, cheques, or journal entries. Deactivate instead.',
+          },
+        },
+        409
+      );
+    }
+
+    let deletedName = '';
+    let deletedBiz = '';
+    await memoryStore.runAtomic(async (client) => {
+      if (client) {
+        await client.query(`DELETE FROM parties WHERE id = $1`, [id]);
+      }
+      const [deleted] = memoryStore.parties.splice(idx, 1);
+      deletedName = deleted.name;
+      deletedBiz = deleted.businessId;
+
+      recordAuditLog({
+        businessId: deletedBiz,
+        userId: user.id,
+        action: isSuperAdmin ? 'SUPER_ADMIN_DELETE_PARTY' : 'DELETE_PARTY',
+        entity: 'parties',
+        entityId: id,
+        details: { name: deletedName },
+        client,
+      });
+    });
+
+    return c.json({ success: true, message: 'Party removed successfully' });
   }
-
-  const deleted = memoryStore.parties.splice(idx, 1)[0];
-
-  recordAuditLog({
-    businessId: deleted.businessId,
-    userId: user.id,
-    action: isSuperAdmin ? 'SUPER_ADMIN_DELETE_PARTY' : 'DELETE_PARTY',
-    entity: 'parties',
-    entityId: id,
-    details: { name: deleted.name },
-  });
-
-  return c.json({ success: true, message: 'Party removed successfully' });
-});
+);
 
 // Items & Services
 export const itemsRoute = new Hono<AppContext>();
 itemsRoute.use('/*', authMiddleware);
+
+function itemInUse(itemId: string): boolean {
+  return memoryStore.documents.some((d) => d.lines.some((l) => l.itemId === itemId));
+}
 
 itemsRoute.get('/', requirePermission('items', 'view'), (c) => {
   const businessId = c.get('businessId');
   const user = c.get('user');
   const isSuperAdmin = user.role === 'super_admin';
   const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
+  const limitParam = c.req.query('limit');
+  const offsetParam = c.req.query('offset');
 
-  let list = isAll ? memoryStore.items : memoryStore.items.filter((i) => i.businessId === businessId);
-  const enriched = list.map((item) => {
+  const list = isAll ? memoryStore.items : memoryStore.items.filter((i) => i.businessId === businessId);
+  const total = list.length;
+  const offset = Math.max(0, Number(offsetParam) || 0);
+  const limit = limitParam !== undefined ? Math.max(1, Math.min(1000, Number(limitParam) || 100)) : undefined;
+  const sliced = limit !== undefined ? list.slice(offset, offset + limit) : list;
+
+  const enriched = sliced.map((item) => {
     const distBiz = memoryStore.businesses.find((b) => b.id === item.businessId);
     return {
       ...item,
       distributorName: distBiz?.name || 'Distributor',
     };
   });
-  return c.json({ items: enriched });
+  return c.json({ items: enriched, total, limit: limit ?? total, offset });
+});
+
+itemsRoute.get('/stock-ledger', requirePermission('items', 'view'), (c) => {
+  const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
+  const itemId = c.req.query('itemId');
+  const fromDate = c.req.query('fromDate');
+  const toDate = c.req.query('toDate');
+
+  let list = isAll
+    ? memoryStore.stockMovements
+    : memoryStore.stockMovements.filter((m) => m.businessId === businessId);
+  if (itemId) list = list.filter((m) => m.itemId === itemId);
+  if (fromDate) list = list.filter((m) => m.movementDate >= fromDate);
+  if (toDate) list = list.filter((m) => m.movementDate <= toDate);
+
+  const sorted = [...list].sort((a, b) => {
+    if (a.movementDate !== b.movementDate) return b.movementDate.localeCompare(a.movementDate);
+    return (b.createdAt || '').localeCompare(a.createdAt || '');
+  });
+
+  const enriched = sorted.map((m) => {
+    const it = memoryStore.items.find((i) => i.id === m.itemId);
+    const doc = m.documentId ? memoryStore.documents.find((d) => d.id === m.documentId) : undefined;
+    return {
+      ...m,
+      itemName: it?.name || m.itemName || 'Unknown Item',
+      skuCode: it?.skuCode || null,
+      unit: it?.unit || 'PCS',
+      referenceNumber: doc?.docNo || m.reference || null,
+      notes: m.reference || null,
+    };
+  });
+
+  return c.json({ movements: enriched, total: enriched.length });
 });
 
 itemsRoute.post('/', requirePermission('items', 'create'), async (c) => {
@@ -338,24 +535,48 @@ itemsRoute.post('/', requirePermission('items', 'create'), async (c) => {
     id: crypto.randomUUID(),
     businessId: targetBusinessId,
     ...parsed.data,
+    version: 1,
   };
 
-  memoryStore.items.push(newItem);
+  await memoryStore.runAtomic(async (client) => {
+    if (client) await upsertItemRel(client, newItem as any);
+    memoryStore.items.push(newItem);
 
-  recordAuditLog({
-    businessId: targetBusinessId,
-    userId: user.id,
-    action: isSuperAdmin ? 'SUPER_ADMIN_CREATE_ITEM' : 'CREATE_ITEM',
-    entity: 'items',
-    entityId: newItem.id,
-    details: { name: newItem.name, hsnSac: newItem.hsnSac },
+    if (Number(newItem.stockQty || 0) !== 0) {
+      const openingMove: StockMovement = {
+        id: crypto.randomUUID(),
+        businessId: targetBusinessId,
+        itemId: newItem.id,
+        itemName: newItem.name,
+        movementDate: new Date().toISOString().split('T')[0],
+        movementType: 'opening',
+        qtyDelta: Number(newItem.stockQty),
+        unitCost: Number(newItem.purchasePrice || 0),
+        balanceAfter: Number(newItem.stockQty),
+        reference: 'Opening stock balance',
+        createdBy: user.id,
+        createdAt: new Date().toISOString(),
+      };
+      if (client) await insertStockMovementRel(client, openingMove);
+      memoryStore.stockMovements.push(openingMove);
+    }
+
+    recordAuditLog({
+      businessId: targetBusinessId,
+      userId: user.id,
+      action: isSuperAdmin ? 'SUPER_ADMIN_CREATE_ITEM' : 'CREATE_ITEM',
+      entity: 'items',
+      entityId: newItem.id,
+      details: { name: newItem.name, hsnSac: newItem.hsnSac },
+      client,
+    });
   });
 
   return c.json({ item: newItem }, 201);
 });
 
-// PUT /items/:id - Edit item details (including unit and enable/disable isActive)
-itemsRoute.put('/:id', async (c) => {
+// POST /items/:id/adjust-stock - Manual stock adjustment with movement ledger entry
+itemsRoute.post('/:id/adjust-stock', requirePermission('items', 'edit'), async (c) => {
   const businessId = c.get('businessId');
   const user = c.get('user');
   const id = c.req.param('id');
@@ -367,88 +588,189 @@ itemsRoute.put('/:id', async (c) => {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Item not found' } }, 404);
   }
 
+  const delta = Number(body.qtyDelta);
+  if (!Number.isFinite(delta) || delta === 0) {
+    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Non-zero qtyDelta is required' } }, 400);
+  }
+
+  const movementDate = (body.movementDate || new Date().toISOString().split('T')[0]).trim();
+  const lockedUntil = memoryStore.isDateLocked(item.businessId, movementDate);
+  if (lockedUntil) {
+    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}` } }, 403);
+  }
+
+  const notes = (body.notes || 'Manual stock adjustment').trim();
+  const nextQty = Number(item.stockQty || 0) + delta;
+
+  const mv: StockMovement = {
+    id: crypto.randomUUID(),
+    businessId: item.businessId,
+    itemId: item.id,
+    itemName: item.name,
+    movementDate,
+    movementType: 'adjustment',
+    qtyDelta: delta,
+    unitCost: Number(item.purchasePrice || 0),
+    balanceAfter: nextQty,
+    reference: notes,
+    createdBy: user.id,
+    createdAt: new Date().toISOString(),
+  };
+
+  await memoryStore.runAtomic(async (client) => {
+    item.stockQty = nextQty;
+    item.version = Number(item.version ?? 1) + 1;
+    if (client) {
+      await upsertItemRel(client, item);
+      await insertStockMovementRel(client, mv);
+    }
+    memoryStore.stockMovements.push(mv);
+
+    recordAuditLog({
+      businessId: item.businessId,
+      userId: user.id,
+      action: 'ADJUST_STOCK',
+      entity: 'items',
+      entityId: item.id,
+      details: { qtyDelta: delta, balanceAfter: nextQty, notes },
+      client,
+    });
+  });
+
+  return c.json({ success: true, item, movement: mv }, 201);
+});
+
+// PUT /items/:id - Edit item details (including unit and enable/disable isActive)
+itemsRoute.put('/:id', requirePermission('items', 'edit'), async (c) => {
+  const businessId = c.get('businessId');
+  const user = c.get('user');
+  const id = c.req.param('id');
+  const isSuperAdmin = user.role === 'super_admin';
+  const body = await c.req.json();
+
+  const item = memoryStore.items.find((i) => i.id === id && (isSuperAdmin || i.businessId === businessId));
+  if (!item) {
+    return c.json({ error: { code: 'NOT_FOUND', message: 'Item not found' } }, 404);
+  }
+
+  const expectedVersion = body.version !== undefined ? Number(body.version) : undefined;
+  if (expectedVersion !== undefined && Number(item.version ?? 1) !== expectedVersion) {
+    return c.json({ error: { code: 'CONFLICT', message: 'Item was modified concurrently. Please refresh and retry.' } }, 409);
+  }
+
+  const updated: any = { ...item };
   if (body.name !== undefined || body.sku_name !== undefined) {
-    item.name = (body.sku_name || body.name || '').trim();
-    item.skuName = item.name;
+    updated.name = (body.sku_name || body.name || '').trim();
+    updated.skuName = updated.name;
   }
   if (body.sku_code !== undefined || body.skuCode !== undefined) {
-    item.skuCode = body.sku_code || body.skuCode || null;
+    updated.skuCode = body.sku_code || body.skuCode || null;
   }
-  if (body.company !== undefined) item.company = body.company || null;
-  if (body.category !== undefined) item.category = body.category || null;
+  if (body.company !== undefined) updated.company = body.company || null;
+  if (body.category !== undefined) updated.category = body.category || null;
   if (body.product_batch !== undefined || body.productBatch !== undefined) {
-    item.productBatch = body.product_batch || body.productBatch || null;
+    updated.productBatch = body.product_batch || body.productBatch || null;
   }
   if (body.mrp !== undefined) {
-    item.mrp = body.mrp !== null ? Math.round(Number(body.mrp)) : null;
+    updated.mrp = body.mrp !== null ? Math.round(Number(body.mrp)) : null;
   }
   if (body.rlp !== undefined || body.salePrice !== undefined) {
     const val = body.rlp !== undefined ? body.rlp : body.salePrice;
-    item.rlp = val !== null ? Math.round(Number(val)) : 0;
-    item.salePrice = item.rlp;
+    updated.rlp = val !== null ? Math.round(Number(val)) : 0;
+    updated.salePrice = updated.rlp;
   }
-  if (body.upc !== undefined) item.upc = body.upc || null;
+  if (body.upc !== undefined) updated.upc = body.upc || null;
   if (body.hsn_code !== undefined || body.hsnSac !== undefined || body.hsnCode !== undefined) {
     const h = body.hsn_code || body.hsnCode || body.hsnSac;
-    item.hsnCode = h ? h.trim() : null;
-    item.hsnSac = item.hsnCode;
+    updated.hsnCode = h ? h.trim() : null;
+    updated.hsnSac = updated.hsnCode;
   }
   if (body.expiry_date !== undefined || body.expiryDate !== undefined) {
-    item.expiryDate = body.expiry_date || body.expiryDate || null;
+    updated.expiryDate = body.expiry_date || body.expiryDate || null;
   }
   if (body.ean_code !== undefined || body.eanCode !== undefined) {
-    item.eanCode = body.ean_code || body.eanCode || null;
+    updated.eanCode = body.ean_code || body.eanCode || null;
   }
   if (body.unit !== undefined || body.Unit !== undefined) {
-    item.unit = (body.Unit || body.unit || 'PCS').trim().toUpperCase();
+    updated.unit = (body.Unit || body.unit || 'PCS').trim().toUpperCase();
   }
-  if (body.purchasePrice !== undefined) item.purchasePrice = Math.round(Number(body.purchasePrice));
+  if (body.purchasePrice !== undefined) updated.purchasePrice = Math.round(Number(body.purchasePrice));
   if (body.gstRate !== undefined || body.GSTRatePercent !== undefined) {
-    item.gstRate = Number(body.GSTRatePercent ?? body.gstRate ?? 0);
+    updated.gstRate = Number(body.GSTRatePercent ?? body.gstRate ?? 0);
   }
   if (body.stockQty !== undefined || body.OpeningStockQty !== undefined) {
-    item.stockQty = Number(body.OpeningStockQty ?? body.stockQty ?? 0);
+    updated.stockQty = Number(body.OpeningStockQty ?? body.stockQty ?? 0);
   }
   if (body.discount_percentage !== undefined || body.discountPercentage !== undefined) {
-    item.discountPercentage = Number(body.discount_percentage ?? body.discountPercentage ?? 0);
+    updated.discountPercentage = Number(body.discount_percentage ?? body.discountPercentage ?? 0);
   }
-  if (body.isActive !== undefined) item.isActive = Boolean(body.isActive);
-  if (isSuperAdmin && body.businessId) item.businessId = body.businessId;
+  if (body.isActive !== undefined) updated.isActive = Boolean(body.isActive);
+  if (isSuperAdmin && body.businessId) updated.businessId = body.businessId;
+  updated.version = Number(item.version ?? 1) + 1;
 
-  recordAuditLog({
-    businessId: item.businessId,
-    userId: user.id,
-    action: isSuperAdmin ? 'SUPER_ADMIN_UPDATE_ITEM' : 'UPDATE_ITEM',
-    entity: 'items',
-    entityId: item.id,
-    details: { name: item.name, unit: item.unit, isActive: item.isActive },
+  await memoryStore.runAtomic(async (client) => {
+    if (client) await upsertItemRel(client, updated, expectedVersion);
+    Object.assign(item, updated);
+
+    recordAuditLog({
+      businessId: item.businessId,
+      userId: user.id,
+      action: isSuperAdmin ? 'SUPER_ADMIN_UPDATE_ITEM' : 'UPDATE_ITEM',
+      entity: 'items',
+      entityId: item.id,
+      details: { name: item.name, unit: item.unit, isActive: item.isActive, version: item.version },
+      client,
+    });
   });
 
   return c.json({ success: true, item });
 });
 
 // POST /items/batch/discounts - Bulk update item discount percentages
-itemsRoute.post('/batch/discounts', async (c) => {
-  const businessId = c.get('businessId');
-  const user = c.get('user');
-  const isSuperAdmin = user.role === 'super_admin';
-  const body = await c.req.json<{ updates: Array<{ id: string; discountPercentage: number }> }>();
-  if (!body.updates || !Array.isArray(body.updates)) {
-    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'updates array is required' } }, 400);
-  }
-  let count = 0;
-  for (const u of body.updates) {
-    const item = memoryStore.items.find((i) => i.id === u.id && (isSuperAdmin || i.businessId === businessId));
-    if (item) {
-      item.discountPercentage = Math.max(0, Math.min(100, Number(u.discountPercentage) || 0));
-      count++;
+itemsRoute.post(
+  '/batch/discounts',
+  requireAnyPermission([
+    ['items', 'edit'],
+    ['settings', 'edit'],
+  ]),
+  async (c) => {
+    const businessId = c.get('businessId');
+    const user = c.get('user');
+    const isSuperAdmin = user.role === 'super_admin';
+    const body = await c.req.json<{ updates: Array<{ id: string; discountPercentage: number }> }>();
+    if (!body.updates || !Array.isArray(body.updates)) {
+      return c.json({ error: { code: 'VALIDATION_ERROR', message: 'updates array is required' } }, 400);
     }
+
+    let count = 0;
+    await memoryStore.runAtomic(async (client) => {
+      for (const u of body.updates) {
+        const item = memoryStore.items.find((i) => i.id === u.id && (isSuperAdmin || i.businessId === businessId));
+        if (item) {
+          item.discountPercentage = Math.max(0, Math.min(100, Number(u.discountPercentage) || 0));
+          item.version = Number(item.version ?? 1) + 1;
+          if (client) await upsertItemRel(client, item);
+          count++;
+        }
+      }
+      if (count > 0) {
+        recordAuditLog({
+          businessId: businessId === 'all' ? (memoryStore.businesses[0]?.id || 'all') : businessId,
+          userId: user.id,
+          action: 'BATCH_UPDATE_ITEM_DISCOUNTS',
+          entity: 'items',
+          entityId: 'batch',
+          details: { count },
+          client,
+        });
+      }
+    });
+    return c.json({ success: true, count });
   }
-  return c.json({ success: true, count });
-});
+);
 
 // POST /items/batch-delete - Bulk delete catalog items & services
-itemsRoute.post('/batch-delete', async (c) => {
+itemsRoute.post('/batch-delete', requirePermission('items', 'delete'), async (c) => {
   const businessId = c.get('businessId');
   const user = c.get('user');
   const isSuperAdmin = user.role === 'super_admin';
@@ -460,28 +782,50 @@ itemsRoute.post('/batch-delete', async (c) => {
   }
 
   const idSet = new Set(ids);
+  const candidates = memoryStore.items.filter((i) => idSet.has(i.id) && (isSuperAdmin || i.businessId === businessId));
+  const blockedNames = candidates.filter((i) => itemInUse(i.id)).map((i) => i.name);
+  if (blockedNames.length > 0) {
+    return c.json(
+      {
+        error: {
+          code: 'ITEM_IN_USE',
+          message: `Cannot delete items referenced in invoices/bills: ${blockedNames.slice(0, 3).join(', ')}. Deactivate instead.`,
+        },
+      },
+      409
+    );
+  }
+
+  const deleteIds = new Set(candidates.map((i) => i.id));
   const deletedNames: string[] = [];
   const deletedBusinessIds = new Set<string>();
 
-  memoryStore.items = memoryStore.items.filter((i) => {
-    if (idSet.has(i.id) && (isSuperAdmin || i.businessId === businessId)) {
-      deletedNames.push(i.name);
-      deletedBusinessIds.add(i.businessId);
-      return false;
+  await memoryStore.runAtomic(async (client) => {
+    if (client && deleteIds.size > 0) {
+      await client.query(`DELETE FROM items WHERE id = ANY($1::uuid[])`, [Array.from(deleteIds)]);
     }
-    return true;
-  });
-
-  if (deletedNames.length > 0) {
-    recordAuditLog({
-      businessId: businessId === 'all' ? (Array.from(deletedBusinessIds)[0] || 'all') : businessId,
-      userId: user.id,
-      action: isSuperAdmin ? 'SUPER_ADMIN_BATCH_DELETE_ITEMS' : 'BATCH_DELETE_ITEMS',
-      entity: 'items',
-      entityId: ids.slice(0, 5).join(','),
-      details: { count: deletedNames.length, sampleNames: deletedNames.slice(0, 10) },
+    memoryStore.stockMovements = memoryStore.stockMovements.filter((m) => !deleteIds.has(m.itemId));
+    memoryStore.items = memoryStore.items.filter((i) => {
+      if (deleteIds.has(i.id)) {
+        deletedNames.push(i.name);
+        deletedBusinessIds.add(i.businessId);
+        return false;
+      }
+      return true;
     });
-  }
+
+    if (deletedNames.length > 0) {
+      recordAuditLog({
+        businessId: businessId === 'all' ? (Array.from(deletedBusinessIds)[0] || 'all') : businessId,
+        userId: user.id,
+        action: isSuperAdmin ? 'SUPER_ADMIN_BATCH_DELETE_ITEMS' : 'BATCH_DELETE_ITEMS',
+        entity: 'items',
+        entityId: ids.slice(0, 5).join(','),
+        details: { count: deletedNames.length, sampleNames: deletedNames.slice(0, 10) },
+        client,
+      });
+    }
+  });
 
   return c.json({
     success: true,
@@ -490,8 +834,8 @@ itemsRoute.post('/batch-delete', async (c) => {
   });
 });
 
-// DELETE /items/:id - Delete item (Super Admin master authority)
-itemsRoute.delete('/:id', async (c) => {
+// DELETE /items/:id - Delete item
+itemsRoute.delete('/:id', requirePermission('items', 'delete'), async (c) => {
   const businessId = c.get('businessId');
   const user = c.get('user');
   const id = c.req.param('id');
@@ -502,15 +846,34 @@ itemsRoute.delete('/:id', async (c) => {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Item not found' } }, 404);
   }
 
-  const deleted = memoryStore.items.splice(idx, 1)[0];
+  if (itemInUse(id)) {
+    return c.json(
+      {
+        error: {
+          code: 'ITEM_IN_USE',
+          message: 'Cannot delete item referenced in invoices or bills. Deactivate instead.',
+        },
+      },
+      409
+    );
+  }
 
-  recordAuditLog({
-    businessId: deleted.businessId,
-    userId: user.id,
-    action: isSuperAdmin ? 'SUPER_ADMIN_DELETE_ITEM' : 'DELETE_ITEM',
-    entity: 'items',
-    entityId: id,
-    details: { name: deleted.name },
+  await memoryStore.runAtomic(async (client) => {
+    if (client) {
+      await client.query(`DELETE FROM items WHERE id = $1`, [id]);
+    }
+    memoryStore.stockMovements = memoryStore.stockMovements.filter((m) => m.itemId !== id);
+    const [deleted] = memoryStore.items.splice(idx, 1);
+
+    recordAuditLog({
+      businessId: deleted.businessId,
+      userId: user.id,
+      action: isSuperAdmin ? 'SUPER_ADMIN_DELETE_ITEM' : 'DELETE_ITEM',
+      entity: 'items',
+      entityId: id,
+      details: { name: deleted.name },
+      client,
+    });
   });
 
   return c.json({ success: true, message: 'Item removed successfully' });
@@ -548,15 +911,19 @@ accountsRoute.post('/', requirePermission('chart_of_accounts', 'create'), async 
     isActive: true,
   };
 
-  memoryStore.accounts.push(newAccount);
+  await memoryStore.runAtomic(async (client) => {
+    if (client) await upsertAccountRel(client, newAccount);
+    memoryStore.accounts.push(newAccount);
 
-  recordAuditLog({
-    businessId,
-    userId: user.id,
-    action: 'CREATE_ACCOUNT',
-    entity: 'accounts',
-    entityId: newAccount.id,
-    details: { code: newAccount.code, name: newAccount.name },
+    recordAuditLog({
+      businessId,
+      userId: user.id,
+      action: 'CREATE_ACCOUNT',
+      entity: 'accounts',
+      entityId: newAccount.id,
+      details: { code: newAccount.code, name: newAccount.name },
+      client,
+    });
   });
 
   return c.json({ account: newAccount }, 201);
