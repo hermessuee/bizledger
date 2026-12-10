@@ -12,44 +12,84 @@ dashboard.get('/', (c) => {
   const isSuperAdmin = user.role === 'super_admin';
   const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
 
-  // Compute key KPIs
+  // Compute key KPIs strictly from live posted documents & ledger entries (zero mock fallbacks)
   let totalSales = 0;
   let totalPurchases = 0;
+  let outputGst = 0;
+  let inputGst = 0;
+
+  // Prepare last 6 calendar months buckets for Sales vs Purchases Trend
+  const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const now = new Date();
+  const monthBuckets: Array<{ ym: string; month: string; sales: number; purchases: number }> = [];
+  const bucketMap = new Map<string, { ym: string; month: string; sales: number; purchases: number }>();
+
+  for (let offset = 5; offset >= 0; offset--) {
+    const d = new Date(now.getFullYear(), now.getMonth() - offset, 1);
+    const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    const bucket = {
+      ym,
+      month: monthNames[d.getMonth()],
+      sales: 0,
+      purchases: 0,
+    };
+    monthBuckets.push(bucket);
+    bucketMap.set(ym, bucket);
+  }
 
   for (const doc of memoryStore.documents) {
     if ((isAll || doc.businessId === businessId) && doc.status === 'posted') {
-      if (doc.docType === 'sales_invoice') totalSales += doc.total;
-      if (doc.docType === 'purchase_bill') totalPurchases += doc.total;
-    }
-  }
+      const ym = typeof doc.docDate === 'string' ? doc.docDate.slice(0, 7) : '';
+      const bucket = bucketMap.get(ym);
 
-  // Cash and bank balance
-  let cashBankBalance = 0;
-  const cashBankCodes = ['1010', '1020'];
-  for (const acct of memoryStore.accounts) {
-    if ((isAll || acct.businessId === businessId) && cashBankCodes.includes(acct.code)) {
-      for (const entry of memoryStore.journalEntries) {
-        if ((isAll || entry.businessId === businessId) && !entry.isVoid) {
-          for (const line of entry.lines) {
-            if (line.accountId === acct.id) {
-              cashBankBalance += line.debit - line.credit;
-            }
-          }
-        }
+      let docTax = 0;
+      for (const l of doc.lines || []) {
+        docTax += (l.cgst || 0) + (l.sgst || 0) + (l.igst || 0);
+      }
+
+      if (doc.docType === 'sales_invoice') {
+        totalSales += doc.total;
+        outputGst += docTax;
+        if (bucket) bucket.sales += doc.total;
+      } else if (doc.docType === 'credit_note') {
+        totalSales -= doc.total;
+        outputGst -= docTax;
+        if (bucket) bucket.sales -= doc.total;
+      } else if (doc.docType === 'purchase_bill') {
+        totalPurchases += doc.total;
+        inputGst += docTax;
+        if (bucket) bucket.purchases += doc.total;
+      } else if (doc.docType === 'debit_note') {
+        totalPurchases -= doc.total;
+        inputGst -= docTax;
+        if (bucket) bucket.purchases -= doc.total;
       }
     }
   }
 
-  // Receivables & Payables
+  const gstPayable = Math.max(0, outputGst - inputGst);
+
+  // Build account lookup for fast O(1) journal line checks
+  const scopedAccountsById = new Map(
+    memoryStore.accounts
+      .filter((a) => isAll || a.businessId === businessId)
+      .map((a) => [a.id, a])
+  );
+
+  // Cash & Bank (1010, 1020), Receivables (1030), Payables (2010)
+  let cashBankBalance = 0;
   let receivables = 0;
   let payables = 0;
+  const cashBankCodes = new Set(['1010', '1020']);
 
   for (const entry of memoryStore.journalEntries) {
     if ((isAll || entry.businessId === businessId) && !entry.isVoid) {
       for (const line of entry.lines) {
-        const acct = memoryStore.accounts.find((a) => a.id === line.accountId);
-        if (acct?.code === '1030') receivables += line.debit - line.credit;
-        if (acct?.code === '2010') payables += line.credit - line.debit;
+        const acct = scopedAccountsById.get(line.accountId);
+        if (!acct) continue;
+        if (cashBankCodes.has(acct.code)) cashBankBalance += line.debit - line.credit;
+        if (acct.code === '1030') receivables += line.debit - line.credit;
+        if (acct.code === '2010') payables += line.credit - line.debit;
       }
     }
   }
@@ -86,25 +126,21 @@ dashboard.get('/', (c) => {
     }
   }
 
-  // Monthly trend mock/real data
-  const monthlyTrend = [
-    { month: 'Oct', sales: 45000000, purchases: 32000000 },
-    { month: 'Nov', sales: 62000000, purchases: 41000000 },
-    { month: 'Dec', sales: 58000000, purchases: 39000000 },
-    { month: 'Jan', sales: 71000000, purchases: 48000000 },
-    { month: 'Feb', sales: 84000000, purchases: 52000000 },
-    { month: 'Mar', sales: totalSales > 0 ? totalSales : 95000000, purchases: totalPurchases > 0 ? totalPurchases : 61000000 },
-  ];
+  const monthlyTrend = monthBuckets.map(({ month, sales, purchases }) => ({
+    month,
+    sales,
+    purchases,
+  }));
 
   return c.json({
     kpis: {
-      totalSales: totalSales || 95000000,
-      totalPurchases: totalPurchases || 61000000,
-      netProfit: (totalSales || 95000000) - (totalPurchases || 61000000),
-      cashBankBalance: cashBankBalance || 18500000,
-      receivables: receivables || 21000000,
-      payables: payables || 4200000,
-      gstPayable: 1650000,
+      totalSales,
+      totalPurchases,
+      netProfit: totalSales - totalPurchases,
+      cashBankBalance,
+      receivables,
+      payables,
+      gstPayable,
     },
     chequesWidget: {
       dueTodayCount: chequesDueTodayCount,

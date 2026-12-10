@@ -19,6 +19,7 @@ import {
   FileText,
   CreditCard,
   CheckSquare,
+  RotateCcw,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -32,17 +33,24 @@ import {
 
 export default function DashboardPage() {
   const router = useRouter();
-  const { hasPermission } = useAuth();
+  const { business, hasPermission } = useAuth();
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
 
+  const fetchDashboard = async () => {
+    try {
+      setLoading(true);
+      const res = await api.get('/api/v1/dashboard', true);
+      setData(res);
+    } catch {
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
-    api
-      .get('/api/v1/dashboard')
-      .then((res) => setData(res))
-      .catch(() => {})
-      .finally(() => setLoading(false));
-  }, []);
+    fetchDashboard();
+  }, [business?.id]);
 
   const chartData = data?.monthlyTrend?.map((m: any) => ({
     name: m.month,
@@ -65,6 +73,16 @@ export default function DashboardPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={fetchDashboard}
+              disabled={loading}
+              className="inline-flex items-center px-3 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 transition disabled:opacity-50"
+              title="Refresh dashboard figures"
+            >
+              <RotateCcw className={`w-3.5 h-3.5 mr-1.5 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
             {hasPermission('sales_invoices', 'create') && (
               <button
                 onClick={() => router.push('/invoices')}

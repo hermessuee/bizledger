@@ -140,6 +140,11 @@ payments.delete('/:id', async (c) => {
 
   const deleted = memoryStore.payments.splice(idx, 1)[0];
 
+  // Cascade delete any linked journal entries
+  memoryStore.journalEntries = memoryStore.journalEntries.filter(
+    (j) => j.id !== (deleted as any).entryId && j.sourceId !== deleted.id
+  );
+
   recordAuditLog({
     businessId: deleted.businessId,
     userId: user.id,

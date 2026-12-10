@@ -223,6 +223,61 @@ describe('API Integration & Accounting Workflows', () => {
     expect(delData.success).toBe(true);
   });
 
+  it('batch-deletes all remaining documents and reflects zero KPIs on dashboard (no stale mock values)', async () => {
+    const { memoryStore } = await import('../src/store');
+    const saLoginRes = await app.request('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        usernameOrEmail: 'anoopsue',
+        password: 'hermes1*',
+      }),
+    });
+    const { accessToken: saToken } = await saLoginRes.json();
+
+    // Delete payments, cheques, and documents via API so linked journal entries are cascade-cleaned
+    for (const p of [...memoryStore.payments]) {
+      const pDelRes = await app.request(`/api/v1/payments/${p.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${saToken}` },
+      });
+      expect(pDelRes.status).toBe(200);
+    }
+    for (const chq of [...memoryStore.cheques]) {
+      const cDelRes = await app.request(`/api/v1/cheques/${chq.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${saToken}` },
+      });
+      expect(cDelRes.status).toBe(200);
+    }
+    if (memoryStore.documents.length > 0) {
+      const ids = memoryStore.documents.map((d) => d.id);
+      const batchRes = await app.request('/api/v1/documents/batch-delete', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${saToken}`,
+        },
+        body: JSON.stringify({ ids }),
+      });
+      expect(batchRes.status).toBe(200);
+    }
+
+    const dashRes = await app.request('/api/v1/dashboard', {
+      headers: { Authorization: `Bearer ${saToken}` },
+    });
+    expect(dashRes.status).toBe(200);
+    const dash = await dashRes.json();
+    expect(dash.kpis.totalSales).toBe(0);
+    expect(dash.kpis.totalPurchases).toBe(0);
+    expect(dash.kpis.netProfit).toBe(0);
+    expect(dash.kpis.cashBankBalance).toBe(0);
+    expect(dash.kpis.receivables).toBe(0);
+    expect(dash.kpis.payables).toBe(0);
+    expect(dash.kpis.gstPayable).toBe(0);
+    expect(dash.monthlyTrend.every((m: any) => m.sales === 0 && m.purchases === 0)).toBe(true);
+  });
+
   it('supports persistent database snapshots gracefully without DATABASE_URL', async () => {
     const { memoryStore } = await import('../src/store');
     expect(typeof memoryStore.hydrateFromDatabase).toBe('function');
