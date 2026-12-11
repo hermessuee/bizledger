@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { createPaymentReceiptSchema } from '@bizledger/shared';
 import { AppContext } from '../types';
 import { authMiddleware } from '../middleware/auth';
-import { requireAnyPermission, requireRoles } from '../middleware/permissions';
+import { requireAnyPermission, requireRoles, hasMenuPermission } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
 import { insertJournalEntryRel, insertPaymentRel, upsertDocumentRel } from '../db-relational';
@@ -47,6 +47,12 @@ payments.get(
   }
 );
 
+function hasExactPaymentPermission(user: any, kind: 'receipt' | 'payment', action: 'create' | 'delete'): boolean {
+  if (hasMenuPermission(user, 'master_governance', action)) return true;
+  const menuKey = kind === 'receipt' ? 'receipts' : 'payments';
+  return hasMenuPermission(user, menuKey, action);
+}
+
 // POST /payments - Record Receipt or Payment with strict cross-company & allocation validation
 payments.post(
   '/',
@@ -69,6 +75,12 @@ payments.post(
     }
 
     const data = parsed.data;
+    if (!hasExactPaymentPermission(user, data.kind, 'create')) {
+      return c.json(
+        { error: { code: 'FORBIDDEN', message: `Permission denied for recording ${data.kind} transactions.` } },
+        403
+      );
+    }
     const targetBusinessId =
       isSuperAdmin && (body.businessId || body.targetBusinessId)
         ? body.businessId || body.targetBusinessId
@@ -131,7 +143,8 @@ payments.post(
       );
     }
 
-    // Strict allocation validation (business, party, doc status, docType, outstanding balance, and total <= amount)
+    // Strict aggregated allocation validation (aggregates duplicate docIds before checking outstanding & total <= amount)
+    const aggregatedAllocMap = new Map<string, number>();
     const allocatedDocs: Array<{ doc: any; amount: number }> = [];
     if (data.allocations && data.allocations.length > 0) {
       let allocationSum = 0;
@@ -148,11 +161,26 @@ payments.post(
           );
         }
         allocationSum += alloc.amount;
+        aggregatedAllocMap.set(alloc.documentId, (aggregatedAllocMap.get(alloc.documentId) || 0) + alloc.amount);
+      }
 
-        const doc = memoryStore.documents.find((d) => d.id === alloc.documentId);
+      if (allocationSum > data.amount) {
+        return c.json(
+          {
+            error: {
+              code: 'OVER_ALLOCATION',
+              message: `Total allocated amount (${allocationSum}) exceeds payment amount (${data.amount}).`,
+            },
+          },
+          400
+        );
+      }
+
+      for (const [docId, combinedAllocAmt] of aggregatedAllocMap.entries()) {
+        const doc = memoryStore.documents.find((d) => d.id === docId);
         if (!doc) {
           return c.json(
-            { error: { code: 'NOT_FOUND', message: `Allocated document ${alloc.documentId} not found.` } },
+            { error: { code: 'NOT_FOUND', message: `Allocated document ${docId} not found.` } },
             404
           );
         }
@@ -182,30 +210,18 @@ payments.post(
         }
 
         const outstanding = Math.max(0, doc.total - (doc.paidAmount || 0));
-        if (alloc.amount > outstanding) {
+        if (combinedAllocAmt > outstanding) {
           return c.json(
             {
               error: {
                 code: 'OVER_ALLOCATION',
-                message: `Allocation (${alloc.amount}) exceeds outstanding balance (${outstanding}) on #${doc.docNo}.`,
+                message: `Combined allocation (${combinedAllocAmt}) exceeds outstanding balance (${outstanding}) on #${doc.docNo}.`,
               },
             },
             400
           );
         }
-        allocatedDocs.push({ doc, amount: alloc.amount });
-      }
-
-      if (allocationSum > data.amount) {
-        return c.json(
-          {
-            error: {
-              code: 'OVER_ALLOCATION',
-              message: `Total allocated amount (${allocationSum}) exceeds payment amount (${data.amount}).`,
-            },
-          },
-          400
-        );
+        allocatedDocs.push({ doc, amount: combinedAllocAmt });
       }
     }
 
@@ -222,10 +238,37 @@ payments.post(
     let newPayment: any;
     const prevJeLen = memoryStore.journalEntries.length;
     const prevPayLen = memoryStore.payments.length;
-    const prevPaidSnapshots = allocatedDocs.map((a) => ({ doc: a.doc, paid: a.doc.paidAmount }));
+    const prevPaidSnapshots = allocatedDocs.map((a) => ({ doc: a.doc, paid: a.doc.paidAmount, version: a.doc.version }));
 
     try {
       await memoryStore.runAtomic(async (client) => {
+        const lockedVersions = new Map<string, number>();
+        if (client && allocatedDocs.length > 0) {
+          const docIds = allocatedDocs.map((a) => a.doc.id);
+          const lockRes = await client.query(
+            `SELECT id, total, paid_amount, version, status FROM documents WHERE id = ANY($1::uuid[]) FOR UPDATE`,
+            [docIds]
+          );
+          for (const row of lockRes.rows) {
+            const addAmt = aggregatedAllocMap.get(row.id) || 0;
+            const freshTotal = Number(row.total || 0);
+            const freshPaid = Number(row.paid_amount || 0);
+            if (row.status !== 'posted' || freshPaid + addAmt > freshTotal) {
+              const err: any = new Error(
+                `Concurrent payment conflict on document #${row.id}: allocation exceeds remaining unpaid balance.`
+              );
+              err.status = 409;
+              err.code = 'CONCURRENT_PAYMENT_CONFLICT';
+              throw err;
+            }
+            const item = allocatedDocs.find((a) => a.doc.id === row.id);
+            if (item) {
+              item.doc.paidAmount = freshPaid;
+              lockedVersions.set(row.id, Number(row.version || 1));
+            }
+          }
+        }
+
         const paymentId = crypto.randomUUID();
         journalEntry = memoryStore.createJournalEntry({
           businessId: targetBusinessId,
@@ -252,11 +295,19 @@ payments.post(
           status: 'posted' as const,
           createdBy: user.id,
           version: 1,
-          allocations: data.allocations || [],
+          allocations: Array.from(aggregatedAllocMap.entries()).map(([documentId, amount]) => ({ documentId, amount })),
         };
 
         for (const item of allocatedDocs) {
-          item.doc.paidAmount = Math.min(item.doc.total, (item.doc.paidAmount || 0) + item.amount);
+          const nextPaid = (item.doc.paidAmount || 0) + item.amount;
+          if (nextPaid > item.doc.total) {
+            const err: any = new Error(`Allocation exceeds total on #${item.doc.docNo}.`);
+            err.status = 400;
+            err.code = 'OVER_ALLOCATION';
+            throw err;
+          }
+          item.doc.paidAmount = nextPaid;
+          item.doc.version = Number(item.doc.version ?? 1) + 1;
         }
         memoryStore.payments.push(newPayment);
 
@@ -264,7 +315,7 @@ payments.post(
           await insertJournalEntryRel(client, journalEntry);
           await insertPaymentRel(client, newPayment);
           for (const item of allocatedDocs) {
-            await upsertDocumentRel(client, item.doc);
+            await upsertDocumentRel(client, item.doc, lockedVersions.get(item.doc.id));
           }
         }
 
@@ -307,6 +358,12 @@ payments.post(
     const pay = memoryStore.payments.find((p) => p.id === id && (isSuperAdmin || p.businessId === businessId));
     if (!pay) {
       return c.json({ error: { code: 'NOT_FOUND', message: 'Payment record not found' } }, 404);
+    }
+    if (!hasExactPaymentPermission(user, pay.kind, 'delete')) {
+      return c.json(
+        { error: { code: 'FORBIDDEN', message: `Permission denied for voiding ${pay.kind} transactions.` } },
+        403
+      );
     }
     if (pay.status === 'void') {
       return c.json({ error: { code: 'BAD_REQUEST', message: 'Payment is already voided' } }, 400);
@@ -416,6 +473,12 @@ payments.delete(
     }
 
     const pay = memoryStore.payments[idx];
+    if (!hasExactPaymentPermission(user, pay.kind, 'delete')) {
+      return c.json(
+        { error: { code: 'FORBIDDEN', message: `Permission denied for deleting ${pay.kind} transactions.` } },
+        403
+      );
+    }
     if (pay.status !== 'void') {
       return c.json(
         {

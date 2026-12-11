@@ -44,6 +44,8 @@ import {
   Printer,
   RotateCcw,
   Percent,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from 'lucide-react';
 
 const MENU_ICONS: Record<MenuKey, React.ComponentType<{ className?: string }>> = {
@@ -156,6 +158,23 @@ export function AppShell({
   const { user, business, loading, logout, hasPermission, switchBusiness } = useAuth();
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      setSidebarCollapsed(localStorage.getItem('hermes_sidebar_collapsed') === 'true');
+    }
+  }, []);
+
+  const toggleSidebarCollapse = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('hermes_sidebar_collapsed', String(next));
+      }
+      return next;
+    });
+  };
   const [userDropdownOpen, setUserDropdownOpen] = useState(false);
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   const [chequeAlertsOpen, setChequeAlertsOpen] = useState(false);
@@ -275,53 +294,81 @@ export function AppShell({
 
       {/* Sidebar */}
       <aside
-        className={`fixed lg:static inset-y-0 left-0 z-50 w-64 bg-slate-900 text-slate-100 flex flex-col transition-transform duration-200 ease-in-out border-r border-slate-800 ${
+        className={`fixed lg:static inset-y-0 left-0 z-50 ${
+          sidebarCollapsed ? 'lg:w-[74px] w-64' : 'w-64'
+        } bg-slate-900 text-slate-100 flex flex-col transition-all duration-200 ease-in-out border-r border-slate-800 shrink-0 ${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
         }`}
       >
-        {/* Brand */}
-        <div className="h-16 flex items-center justify-between px-6 border-b border-slate-800 bg-slate-950/40">
-          <div className="flex items-center space-x-3">
+        {/* Top Brand & Menu Hide/Show Toggle */}
+        <div className={`h-16 flex items-center ${sidebarCollapsed ? 'lg:justify-center lg:px-2 px-4 justify-between' : 'justify-between px-4'} border-b border-slate-800 bg-slate-950/40`}>
+          <div className={`flex items-center ${sidebarCollapsed ? 'lg:hidden space-x-2.5' : 'space-x-2.5'} truncate`}>
             <img
               src={`${basePath}/hermes-logo.jpg`}
               alt="Hermes Logo"
-              className="w-9 h-9 rounded-lg object-contain bg-white p-0.5 shadow-md shadow-amber-500/10 border border-amber-500/30"
+              className="w-9 h-9 rounded-lg object-contain bg-white p-0.5 shadow-md shadow-amber-500/10 border border-amber-500/30 shrink-0"
             />
-            <div>
+            <div className="truncate">
               <span className="font-bold text-base tracking-wide text-white">Hermes ERP</span>
               <span className="block text-[10px] text-amber-400 uppercase font-mono tracking-wider">
                 Distribution Edition
               </span>
             </div>
           </div>
-          <button
-            onClick={() => setSidebarOpen(false)}
-            className="lg:hidden text-slate-400 hover:text-white"
-          >
-            <X className="w-5 h-5" />
-          </button>
+
+          <div className="flex items-center space-x-1">
+            <button
+              type="button"
+              onClick={toggleSidebarCollapse}
+              title={sidebarCollapsed ? 'Expand Left Menu Bar' : 'Hide Menu Labels (Icons Only)'}
+              aria-label={sidebarCollapsed ? 'Expand Left Menu Bar' : 'Hide Menu Labels (Icons Only)'}
+              className="hidden lg:inline-flex items-center justify-center p-2 rounded-lg text-slate-300 hover:text-amber-300 hover:bg-slate-800 border border-slate-700/70 transition"
+            >
+              {sidebarCollapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
+            </button>
+            <button
+              onClick={() => setSidebarOpen(false)}
+              className="lg:hidden text-slate-400 hover:text-white p-1"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Business Badge */}
-        {user.role === 'super_admin' ? (
-          <div className="px-5 py-3 bg-amber-950/30 border-b border-amber-500/30 text-xs">
-            <div className="flex items-center space-x-1.5 text-amber-400 font-bold mb-0.5">
-              <ShieldAlert className="w-3.5 h-3.5" />
-              <span>Platform Super-Admin</span>
+        {!sidebarCollapsed && (
+          user.role === 'super_admin' ? (
+            <div className="px-5 py-3 bg-amber-950/30 border-b border-amber-500/30 text-xs">
+              <div className="flex items-center space-x-1.5 text-amber-400 font-bold mb-0.5">
+                <ShieldAlert className="w-3.5 h-3.5" />
+                <span>Platform Super-Admin</span>
+              </div>
+              <p className="text-[11px] text-slate-300 font-medium truncate">
+                {business?.id && business.id !== 'all' ? `Distributor: ${business.name}` : '🌐 All Distributors (Master View)'}
+              </p>
             </div>
-            <p className="text-[11px] text-slate-300 font-medium truncate">
-              {business?.id && business.id !== 'all' ? `Distributor: ${business.name}` : '🌐 All Distributors (Master View)'}
-            </p>
-          </div>
-        ) : (
-          <div className="px-5 py-3 bg-slate-850/60 border-b border-slate-800/80 text-xs">
-            <p className="font-semibold text-slate-200 truncate">{business?.name || 'My Business'}</p>
-            <p className="text-[11px] text-slate-400 truncate">GSTIN: {business?.gstin || 'Not Configured'}</p>
+          ) : (
+            <div className="px-5 py-3 bg-slate-850/60 border-b border-slate-800/80 text-xs">
+              <p className="font-semibold text-slate-200 truncate">{business?.name || 'My Business'}</p>
+              <p className="text-[11px] text-slate-400 truncate">GSTIN: {business?.gstin || 'Not Configured'}</p>
+            </div>
+          )
+        )}
+        {sidebarCollapsed && (
+          <div
+            className="hidden lg:flex justify-center py-2.5 border-b border-slate-800/80 bg-slate-950/20"
+            title={business?.name || 'Hermes ERP'}
+          >
+            <img
+              src={`${basePath}/hermes-logo.jpg`}
+              alt="Hermes Logo"
+              className="w-8 h-8 rounded-lg object-contain bg-white p-0.5 border border-amber-500/30"
+            />
           </div>
         )}
 
-        {/* Tree View Navigation list */}
-        <nav className="flex-1 overflow-y-auto py-3 px-2.5 space-y-2">
+        {/* Tree View Navigation list (or Compact Icon Rail when collapsed) */}
+        <nav className={`flex-1 overflow-y-auto py-3 ${sidebarCollapsed ? 'lg:px-1.5 px-2.5' : 'px-2.5'} space-y-2`}>
           {NAV_GROUPS.map((group) => {
             const visibleItems = group.itemKeys.filter((menuKey) => {
               if (menuKey === 'admin_portal' && user.role !== 'super_admin') return false;
@@ -340,6 +387,44 @@ export function AppShell({
             const isExpanded = expandedGroups[group.id] ?? false;
             const GroupIcon = group.icon;
             const hasActiveChild = visibleItems.some((key) => currentMenu === key || pathname === MENU_ROUTES[key]);
+
+            if (sidebarCollapsed && !sidebarOpen) {
+              return (
+                <div key={group.id} className="hidden lg:flex flex-col items-center space-y-1 pb-2 border-b border-slate-800/70 last:border-b-0">
+                  {visibleItems.map((menuKey) => {
+                    const Icon = MENU_ICONS[menuKey];
+                    const route = MENU_ROUTES[menuKey];
+                    const label = MENU_LABELS[menuKey];
+                    const isActive = currentMenu === menuKey || pathname === route;
+
+                    return (
+                      <a
+                        key={menuKey}
+                        href={route}
+                        title={label}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          router.push(route);
+                          setSidebarOpen(false);
+                        }}
+                        className={`relative w-10 h-10 flex items-center justify-center rounded-xl transition-all ${
+                          isActive
+                            ? 'bg-gradient-to-br from-amber-500/25 to-blue-600/35 border border-amber-500/50 text-amber-300 shadow-xs'
+                            : 'text-slate-400 hover:text-white hover:bg-slate-800/70'
+                        }`}
+                      >
+                        <Icon className={`w-4 h-4 ${isActive ? 'text-amber-400' : ''}`} />
+                        {menuKey === 'cheques' && alerts.totalCount > 0 && (
+                          <span className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] px-0.5 rounded-full text-[9px] font-bold bg-amber-500 text-slate-950 flex items-center justify-center">
+                            {alerts.totalCount}
+                          </span>
+                        )}
+                      </a>
+                    );
+                  })}
+                </div>
+              );
+            }
 
             return (
               <div key={group.id} className="space-y-1">
@@ -415,17 +500,19 @@ export function AppShell({
         </nav>
 
         {/* User Footer */}
-        <div className="p-4 border-t border-slate-800 bg-slate-950/50 flex items-center justify-between">
-          <div className="flex items-center space-x-3 truncate">
-            <div className="w-8 h-8 rounded-full bg-slate-700 flex items-center justify-center text-xs font-bold text-white uppercase">
+        <div className={`p-4 border-t border-slate-800 bg-slate-950/50 flex items-center ${sidebarCollapsed ? 'lg:justify-center lg:px-2 justify-between' : 'justify-between'}`}>
+          <div className="flex items-center space-x-3 truncate" title={`${user.name} (${user.role})`}>
+            <div className="w-8 h-8 rounded-full bg-slate-700 flex items-center justify-center text-xs font-bold text-white uppercase shrink-0">
               {user.name.slice(0, 2)}
             </div>
-            <div className="truncate">
-              <p className="text-xs font-semibold text-slate-200 truncate">{user.name}</p>
-              <span className="inline-block px-1.5 py-0.2 text-[10px] uppercase font-bold rounded bg-slate-800 text-blue-400">
-                {user.role}
-              </span>
-            </div>
+            {!sidebarCollapsed && (
+              <div className="truncate">
+                <p className="text-xs font-semibold text-slate-200 truncate">{user.name}</p>
+                <span className="inline-block px-1.5 py-0.2 text-[10px] uppercase font-bold rounded bg-slate-800 text-blue-400">
+                  {user.role}
+                </span>
+              </div>
+            )}
           </div>
         </div>
       </aside>

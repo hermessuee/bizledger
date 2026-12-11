@@ -650,6 +650,15 @@ describe('API Integration & Phase 1 Hardening Workflows', () => {
         expect(dRes.status).toBe(200);
       }
     }
+    for (const je of [...memoryStore.journalEntries]) {
+      if (!je.isReversed && !je.isVoid && !je.reversalOf && je.sourceType === 'manual') {
+        const vJeRes = await app.request(`/api/v1/journal/${je.id}/void`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${saToken}` },
+        });
+        expect(vJeRes.status).toBe(200);
+      }
+    }
 
     // Trial balance remains balanced and nets to 0 across income/expense/AR/AP/cash
     const tbRes = await app.request('/api/v1/reports/trial-balance', {
@@ -1079,5 +1088,177 @@ describe('Phase 2 Complete Accounting & Inventory Workflows', () => {
     expect(saDocPutRes.status).toBe(200);
     expect((await saDocPutRes.json()).document.docDate).toBe('2026-12-02');
     expect(memoryStore.journalEntries.find((j) => j.id === bill.entryId)?.entryDate).toBe('2026-12-02');
+  });
+
+  it('enforces BL-002 duplicate allocation aggregation, BL-004/005 exact permissions, BL-007/008 stock adjustment journal, and BL-009/010 FY & tenant numbering', async () => {
+    const { memoryStore } = await import('../src/store');
+    const partiesRes = await app.request('/api/v1/parties', { headers: { Authorization: `Bearer ${token}` } });
+    const parties = (await partiesRes.json()).parties;
+    const customer = parties.find((p: any) => p.kind === 'customer');
+    const vendor = parties.find((p: any) => p.kind === 'vendor');
+
+    // BL-009 & BL-010: FY derived from docDate & tenant-scoped numbering
+    const febDocRes = await app.request('/api/v1/documents', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        docType: 'sales_invoice',
+        docDate: '2027-02-15',
+        partyId: customer.id,
+        placeOfSupply: '32',
+        subtotal: 10000,
+        taxTotal: 0,
+        roundOff: 0,
+        total: 10000,
+        autoPost: true,
+        lines: [{ description: 'FY Test', qty: 1, rate: 10000, discount: 0, gstRate: 0, cgst: 0, sgst: 0, igst: 0, lineTotal: 10000 }],
+      }),
+    });
+    expect(febDocRes.status).toBe(201);
+    const febDoc = (await febDocRes.json()).document;
+    expect(febDoc.docNo.startsWith('INV/2026-27/')).toBe(true);
+
+    const marDocRes = await app.request('/api/v1/documents', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        docType: 'sales_invoice',
+        docDate: '2026-03-15',
+        partyId: customer.id,
+        placeOfSupply: '32',
+        subtotal: 5000,
+        taxTotal: 0,
+        roundOff: 0,
+        total: 5000,
+        lines: [{ description: 'Prev FY Test', qty: 1, rate: 5000, discount: 0, gstRate: 0, cgst: 0, sgst: 0, igst: 0, lineTotal: 5000 }],
+      }),
+    });
+    expect(marDocRes.status).toBe(201);
+    expect((await marDocRes.json()).document.docNo.startsWith('INV/2025-26/')).toBe(true);
+
+    // BL-002: Duplicate invoice allocation lines exceeding outstanding balance (6000 + 6000 > 10000) must be rejected
+    const dupAllocRes = await app.request('/api/v1/payments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        kind: 'receipt',
+        partyId: customer.id,
+        payDate: '2027-02-16',
+        mode: 'bank',
+        amount: 12000,
+        allocations: [
+          { documentId: febDoc.id, amount: 6000 },
+          { documentId: febDoc.id, amount: 6000 },
+        ],
+      }),
+    });
+    expect(dupAllocRes.status).toBe(400);
+    expect((await dupAllocRes.json()).error.code).toBe('OVER_ALLOCATION');
+
+    // BL-004 & BL-005: Sales-only user cannot create purchase_bill or payment
+    const salesUserRes = await app.request('/api/v1/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        name: 'Sales Only Rep',
+        username: `salesonly_${Date.now()}`,
+        email: `sales_${Date.now()}@test.com`,
+        password: 'Password@123',
+        role: 'staff',
+        permissions: [
+          { menuKey: 'sales_invoices', canView: true, canCreate: true, canEdit: true, canDelete: true, canExport: false },
+          { menuKey: 'receipts', canView: true, canCreate: true, canEdit: false, canDelete: false, canExport: false },
+        ],
+      }),
+    });
+    expect(salesUserRes.status).toBe(201);
+    const salesUsername = (await salesUserRes.json()).user.username;
+    const salesLogin = await (await app.request('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usernameOrEmail: salesUsername, password: 'Password@123' }),
+    })).json();
+
+    const forbiddenBillRes = await app.request('/api/v1/documents', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${salesLogin.accessToken}` },
+      body: JSON.stringify({
+        docType: 'purchase_bill',
+        docDate: '2027-02-16',
+        partyId: vendor.id,
+        placeOfSupply: '32',
+        subtotal: 1000,
+        taxTotal: 0,
+        roundOff: 0,
+        total: 1000,
+        lines: [{ description: 'Blocked Bill', qty: 1, rate: 1000, discount: 0, gstRate: 0, cgst: 0, sgst: 0, igst: 0, lineTotal: 1000 }],
+      }),
+    });
+    expect(forbiddenBillRes.status).toBe(403);
+
+    const forbiddenPayRes = await app.request('/api/v1/payments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${salesLogin.accessToken}` },
+      body: JSON.stringify({
+        kind: 'payment',
+        partyId: vendor.id,
+        payDate: '2027-02-16',
+        mode: 'cash',
+        amount: 500,
+      }),
+    });
+    expect(forbiddenPayRes.status).toBe(403);
+
+    // BL-007 & BL-008: Stock adjustment checks negative stock, version conflict, and posts GL journal (1060 <-> 5070)
+    const adjItemRes = await app.request('/api/v1/items', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ name: 'BL008 Test Item', unit: 'PCS', rlp: 2000, purchasePrice: 1000, OpeningStockQty: 10, trackStock: true }),
+    });
+    const adjItem = (await adjItemRes.json()).item;
+
+    const negAdjRes = await app.request(`/api/v1/items/${adjItem.id}/adjust-stock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ qtyDelta: -20, movementDate: '2027-02-16', version: adjItem.version }),
+    });
+    expect(negAdjRes.status).toBe(400);
+    expect((await negAdjRes.json()).error.code).toBe('INSUFFICIENT_STOCK');
+
+    const okAdjRes = await app.request(`/api/v1/items/${adjItem.id}/adjust-stock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ qtyDelta: -3, movementDate: '2027-02-16', notes: 'Shrinkage write-off', version: adjItem.version }),
+    });
+    expect(okAdjRes.status).toBe(201);
+    const adjData = await okAdjRes.json();
+    expect(adjData.item.stockQty).toBe(7);
+    expect(adjData.journalEntry).toBeDefined();
+    expect(adjData.journalEntry.lines.reduce((s: number, l: any) => s + l.debit, 0)).toBe(3000);
+    expect(adjData.journalEntry.lines.reduce((s: number, l: any) => s + l.credit, 0)).toBe(3000);
+
+    // Stale version fails 409
+    const staleAdjRes = await app.request(`/api/v1/items/${adjItem.id}/adjust-stock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ qtyDelta: 1, movementDate: '2027-02-16', version: adjItem.version }),
+    });
+    expect(staleAdjRes.status).toBe(409);
+
+    // BL-003: Fail closed when DATABASE_URL configured without reachable pool
+    const { MemoryStore } = await import('../src/store');
+    const closedStore = new MemoryStore();
+    (closedStore as any).databaseUrl = 'postgresql://invalid';
+    (closedStore as any).dbPool = null;
+    (closedStore as any).getPool = () => null;
+    await expect(closedStore.runAtomic(async () => 'should_not_run')).rejects.toThrow();
+
+    // Detailed Audit Trail enriched export endpoint supports filters & high limit
+    const auditRes = await app.request('/api/v1/audit-log?limit=2000&search=ADJUST_STOCK', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(auditRes.status).toBe(200);
+    const auditBody = await auditRes.json();
+    expect(auditBody.logs.some((l: any) => l.action === 'ADJUST_STOCK' && l.userName)).toBe(true);
   });
 });

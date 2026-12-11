@@ -12,6 +12,13 @@ const ACTION_MAP: Record<PermissionAction, 'canView' | 'canCreate' | 'canEdit' |
   export: 'canExport',
 };
 
+export function hasMenuPermission(user: any, menuKey: MenuKey, action: PermissionAction = 'view'): boolean {
+  if (!user) return false;
+  if (user.role === 'super_admin' || user.role === 'owner') return true;
+  const permField = ACTION_MAP[action];
+  return Boolean(user.permissions?.[menuKey]?.[permField]);
+}
+
 export function requirePermission(
   menuKey: MenuKey,
   action: PermissionAction = 'view'

@@ -1092,6 +1092,22 @@ export async function upsertDocCounterRel(
   );
 }
 
+export async function allocateNextDocNoRel(
+  client: PoolClient,
+  businessId: string,
+  docType: string,
+  fy: string
+): Promise<number> {
+  const res = await client.query(
+    `INSERT INTO doc_counters (business_id, doc_type, fy, last_no)
+     VALUES ($1,$2,$3,1)
+     ON CONFLICT (business_id, doc_type, fy) DO UPDATE SET last_no = doc_counters.last_no + 1
+     RETURNING last_no`,
+    [businessId, docType, fy]
+  );
+  return Number(res.rows[0]?.last_no || 1);
+}
+
 export async function insertAuditLogRel(poolOrClient: Pool | PoolClient, log: {
   businessId: string;
   userId?: string | null;

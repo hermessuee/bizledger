@@ -17,6 +17,7 @@ import {
   insertStockMovementRel,
   upsertWarehouseRel,
   upsertItemWarehouseStockRel,
+  insertJournalEntryRel,
 } from '../db-relational';
 
 export const partiesRoute = new Hono<AppContext>();
@@ -627,7 +628,7 @@ itemsRoute.post('/', requirePermission('items', 'create'), async (c) => {
   return c.json({ item: newItem }, 201);
 });
 
-// POST /items/:id/adjust-stock - Manual stock adjustment with movement ledger entry
+// POST /items/:id/adjust-stock - Atomic stock adjustment with optimistic concurrency, negative guard, and balanced GL journal entry
 itemsRoute.post('/:id/adjust-stock', requirePermission('items', 'edit'), async (c) => {
   const businessId = c.get('businessId');
   const user = c.get('user');
@@ -638,6 +639,11 @@ itemsRoute.post('/:id/adjust-stock', requirePermission('items', 'edit'), async (
   const item = memoryStore.items.find((i) => i.id === id && (isSuperAdmin || i.businessId === businessId));
   if (!item) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Item not found' } }, 404);
+  }
+
+  const expectedVersion = body.version !== undefined ? Number(body.version) : undefined;
+  if (expectedVersion !== undefined && Number(item.version ?? 1) !== expectedVersion) {
+    return c.json({ error: { code: 'CONFLICT', message: 'Item stock was modified concurrently. Please refresh and retry.' } }, 409);
   }
 
   const delta = Number(body.qtyDelta);
@@ -658,34 +664,108 @@ itemsRoute.post('/:id/adjust-stock', requirePermission('items', 'edit'), async (
     return c.json({ error: { code: 'FORBIDDEN', message: 'Selected warehouse does not belong to item business' } }, 403);
   }
 
-  const notes = (body.notes || 'Manual stock adjustment').trim();
-  const nextQty = Number(item.stockQty || 0) + delta;
+  const allowNegative = Boolean(body.allowNegative);
+  const currentWhStock = memoryStore.itemWarehouseStock.find((s) => s.itemId === item.id && s.warehouseId === targetWh.id)?.qty ?? Number(item.stockQty || 0);
+  if (!allowNegative && (Number(item.stockQty || 0) + delta < 0 || currentWhStock + delta < 0)) {
+    return c.json(
+      { error: { code: 'INSUFFICIENT_STOCK', message: `Insufficient stock for adjustment (Available: ${Math.min(Number(item.stockQty || 0), currentWhStock)}, Requested delta: ${delta}).` } },
+      400
+    );
+  }
 
-  const mv: StockMovement = {
-    id: crypto.randomUUID(),
-    businessId: item.businessId,
-    itemId: item.id,
-    itemName: item.name,
-    warehouseId: targetWh.id,
-    movementDate,
-    movementType: 'adjustment',
-    qtyDelta: delta,
-    unitCost: Number(item.avgCost ?? item.purchasePrice ?? 0),
-    balanceAfter: nextQty,
-    reference: notes,
-    createdBy: user.id,
-    createdAt: new Date().toISOString(),
-  };
+  const notes = (body.notes || 'Manual stock adjustment').trim();
+  const unitCost = Number(item.avgCost ?? item.purchasePrice ?? 0);
+  const adjValuePaise = item.trackStock !== false && unitCost > 0 ? Math.round(Math.abs(delta) * unitCost) : 0;
+
+  let mv!: StockMovement;
+  let adjustmentJournal: any = null;
 
   await memoryStore.runAtomic(async (client) => {
+    let lockedItemVersion = expectedVersion;
+    if (client) {
+      const lockRes = await client.query(`SELECT stock_qty, version FROM items WHERE id = $1 FOR UPDATE`, [item.id]);
+      if (lockRes.rows[0]) {
+        const freshQty = Number(lockRes.rows[0].stock_qty || 0);
+        const freshVer = Number(lockRes.rows[0].version || 1);
+        if (expectedVersion !== undefined && freshVer !== expectedVersion) {
+          const err: any = new Error('Item stock was modified concurrently.');
+          err.status = 409;
+          err.code = 'CONFLICT';
+          throw err;
+        }
+        if (!allowNegative && freshQty + delta < 0) {
+          const err: any = new Error('Insufficient stock for atomic adjustment.');
+          err.status = 400;
+          err.code = 'INSUFFICIENT_STOCK';
+          throw err;
+        }
+        item.stockQty = freshQty;
+        lockedItemVersion = freshVer;
+      }
+    }
+
+    const nextQty = Number(item.stockQty || 0) + delta;
+    mv = {
+      id: crypto.randomUUID(),
+      businessId: item.businessId,
+      itemId: item.id,
+      itemName: item.name,
+      warehouseId: targetWh.id,
+      movementDate,
+      movementType: 'adjustment',
+      qtyDelta: delta,
+      unitCost,
+      balanceAfter: nextQty,
+      reference: notes,
+      createdBy: user.id,
+      createdAt: new Date().toISOString(),
+    };
+
     item.stockQty = nextQty;
     item.version = Number(item.version ?? 1) + 1;
     const iws = memoryStore.adjustWarehouseStock(item.businessId, item.id, targetWh.id, delta);
+
+    if (adjValuePaise > 0) {
+      let invAcct = memoryStore.accounts.find((a) => a.businessId === item.businessId && a.code === '1060');
+      if (!invAcct) {
+        invAcct = { id: crypto.randomUUID(), businessId: item.businessId, code: '1060', name: 'Inventory Asset', type: 'asset', isSystem: true, isActive: true };
+        memoryStore.accounts.push(invAcct);
+        if (client) await upsertAccountRel(client, invAcct);
+      }
+      let adjAcct = memoryStore.accounts.find((a) => a.businessId === item.businessId && a.code === '5070');
+      if (!adjAcct) {
+        adjAcct = { id: crypto.randomUUID(), businessId: item.businessId, code: '5070', name: 'Inventory Adjustment / Shrinkage', type: 'expense', isSystem: true, isActive: true };
+        memoryStore.accounts.push(adjAcct);
+        if (client) await upsertAccountRel(client, adjAcct);
+      }
+
+      const jeLines = delta > 0
+        ? [
+            { accountId: invAcct.id, debit: adjValuePaise, credit: 0 },
+            { accountId: adjAcct.id, debit: 0, credit: adjValuePaise },
+          ]
+        : [
+            { accountId: adjAcct.id, debit: adjValuePaise, credit: 0 },
+            { accountId: invAcct.id, debit: 0, credit: adjValuePaise },
+          ];
+
+      adjustmentJournal = memoryStore.createJournalEntry({
+        businessId: item.businessId,
+        entryDate: movementDate,
+        narration: `Stock Adjustment (${item.name}: ${delta > 0 ? '+' : ''}${delta} ${item.unit || 'PCS'}) - ${notes}`,
+        sourceType: 'manual',
+        sourceId: mv.id,
+        createdBy: user.id,
+        lines: jeLines,
+      });
+    }
+
     if (client) {
       await upsertWarehouseRel(client, targetWh);
-      await upsertItemRel(client, item);
+      await upsertItemRel(client, item, lockedItemVersion);
       await upsertItemWarehouseStockRel(client, iws);
       await insertStockMovementRel(client, mv);
+      if (adjustmentJournal) await insertJournalEntryRel(client, adjustmentJournal);
     }
     memoryStore.stockMovements.push(mv);
 
@@ -695,12 +775,12 @@ itemsRoute.post('/:id/adjust-stock', requirePermission('items', 'edit'), async (
       action: 'ADJUST_STOCK',
       entity: 'items',
       entityId: item.id,
-      details: { qtyDelta: delta, balanceAfter: nextQty, warehouseId: targetWh.id, notes },
+      details: { qtyDelta: delta, balanceAfter: nextQty, warehouseId: targetWh.id, journalValue: adjValuePaise, notes },
       client,
     });
   });
 
-  return c.json({ success: true, item, movement: mv }, 201);
+  return c.json({ success: true, item, movement: mv, journalEntry: adjustmentJournal }, 201);
 });
 
 // PUT /items/:id - Edit item details (including unit and enable/disable isActive)

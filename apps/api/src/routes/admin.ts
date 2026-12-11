@@ -36,23 +36,23 @@ admin.get('/businesses', (c) => {
   const businessesWithStats = memoryStore.businesses
     .filter((b) => b.id !== '00000000-0000-0000-0000-000000000000') // Filter out platform admin from tenant list
     .map((b) => {
-    const userCount = memoryStore.users.filter((u) => u.businessId === b.id).length;
-    const customerCount = memoryStore.parties.filter((p) => p.businessId === b.id && (p.kind === 'customer' || p.kind === 'both')).length;
-    const vendorCount = memoryStore.parties.filter((p) => p.businessId === b.id && (p.kind === 'vendor' || p.kind === 'both')).length;
-    const invoiceCount = memoryStore.documents.filter((d) => d.businessId === b.id && d.docType === 'sales_invoice').length;
-    const chequeCount = memoryStore.cheques.filter((ch) => ch.businessId === b.id).length;
+      const userCount = memoryStore.users.filter((u) => u.businessId === b.id).length;
+      const customerCount = memoryStore.parties.filter((p) => p.businessId === b.id && (p.kind === 'customer' || p.kind === 'both')).length;
+      const vendorCount = memoryStore.parties.filter((p) => p.businessId === b.id && (p.kind === 'vendor' || p.kind === 'both')).length;
+      const invoiceCount = memoryStore.documents.filter((d) => d.businessId === b.id && d.docType === 'sales_invoice').length;
+      const chequeCount = memoryStore.cheques.filter((ch) => ch.businessId === b.id).length;
 
-    return {
-      ...b,
-      stats: {
-        users: userCount,
-        customers: customerCount,
-        vendors: vendorCount,
-        invoices: invoiceCount,
-        cheques: chequeCount,
-      },
-    };
-  });
+      return {
+        ...b,
+        stats: {
+          users: userCount,
+          customers: customerCount,
+          vendors: vendorCount,
+          invoices: invoiceCount,
+          cheques: chequeCount,
+        },
+      };
+    });
 
   return c.json({ businesses: businessesWithStats, availableMenus: MENU_KEYS });
 });
@@ -653,12 +653,12 @@ admin.get('/transactions', (c) => {
   // Filter by search string if provided
   const filtered = search
     ? allTx.filter(
-        (tx) =>
-          tx.refNo.toLowerCase().includes(search) ||
-          tx.partyName.toLowerCase().includes(search) ||
-          tx.businessName.toLowerCase().includes(search) ||
-          tx.narration.toLowerCase().includes(search)
-      )
+      (tx) =>
+        tx.refNo.toLowerCase().includes(search) ||
+        tx.partyName.toLowerCase().includes(search) ||
+        tx.businessName.toLowerCase().includes(search) ||
+        tx.narration.toLowerCase().includes(search)
+    )
     : allTx;
 
   return c.json({ transactions: filtered });

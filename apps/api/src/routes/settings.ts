@@ -224,7 +224,7 @@ settingsRoute.post(
   }
 );
 
-// Audit Log Viewer (Full DB-backed history with pagination, no 500 cap)
+// Audit Log Viewer (Full DB-backed detailed audit trail with date/user/module/search filtering & high-limit export support)
 export const auditRoute = new Hono<AppContext>();
 auditRoute.use('/*', authMiddleware);
 
@@ -233,10 +233,32 @@ auditRoute.get('/', requirePermission('audit_log', 'view'), async (c) => {
   const user = c.get('user');
   const isSuperAdmin = user.role === 'super_admin';
   const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
-  const limit = Math.max(1, Math.min(500, Number(c.req.query('limit')) || 100));
+  const limit = Math.max(1, Math.min(2000, Number(c.req.query('limit')) || 100));
   const offset = Math.max(0, Number(c.req.query('offset')) || 0);
   const actionFilter = (c.req.query('action') || '').trim();
   const entityFilter = (c.req.query('entity') || '').trim();
+  const userIdFilter = (c.req.query('userId') || '').trim();
+  const fromDate = (c.req.query('fromDate') || '').trim();
+  const toDate = (c.req.query('toDate') || '').trim();
+  const search = (c.req.query('search') || '').trim();
+
+  const resolveMeta = (row: { businessId?: string; userId?: string | null }) => {
+    const u = row.userId ? memoryStore.users.find((x) => x.id === row.userId) : null;
+    const b = row.businessId && row.businessId !== 'all'
+      ? memoryStore.businesses.find((x) => x.id === row.businessId)
+      : null;
+    return {
+      userName: u?.name || (row.userId ? 'System User' : 'System'),
+      username: u?.username || '-',
+      userRole: u?.role || '-',
+      businessName: b?.name || (row.businessId === 'all' ? 'All Distributors' : '-'),
+    };
+  };
+
+  const scopedUsers = (isAll
+    ? memoryStore.users
+    : memoryStore.users.filter((u) => u.businessId === businessId || u.role === 'super_admin')
+  ).map((u) => ({ id: u.id, name: u.name, username: u.username, role: u.role }));
 
   const pool = memoryStore.getPool();
   if (pool) {
@@ -255,6 +277,24 @@ auditRoute.get('/', requirePermission('audit_log', 'view'), async (c) => {
         params.push(entityFilter);
         conditions.push(`entity = $${params.length}`);
       }
+      if (userIdFilter) {
+        params.push(userIdFilter);
+        conditions.push(`user_id = $${params.length}`);
+      }
+      if (fromDate && /^\d{4}-\d{2}-\d{2}$/.test(fromDate)) {
+        params.push(fromDate);
+        conditions.push(`(created_at AT TIME ZONE 'Asia/Kolkata')::date >= $${params.length}::date`);
+      }
+      if (toDate && /^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
+        params.push(toDate);
+        conditions.push(`(created_at AT TIME ZONE 'Asia/Kolkata')::date <= $${params.length}::date`);
+      }
+      if (search) {
+        params.push(`%${search}%`);
+        conditions.push(
+          `(action ILIKE $${params.length} OR COALESCE(entity,'') ILIKE $${params.length} OR COALESCE(entity_id::text,'') ILIKE $${params.length} OR COALESCE(details::text,'') ILIKE $${params.length})`
+        );
+      }
       const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
       const countRes = await pool.query(`SELECT COUNT(*)::int AS total FROM audit_log ${whereClause}`, params);
       const total = countRes.rows[0]?.total || 0;
@@ -267,18 +307,23 @@ auditRoute.get('/', requirePermission('audit_log', 'view'), async (c) => {
          LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
         listParams
       );
-      const logs = rowsRes.rows.map((r: any) => ({
-        id: Number(r.id),
-        businessId: r.business_id || 'all',
-        userId: r.user_id,
-        action: r.action,
-        entity: r.entity,
-        entityId: r.entity_id,
-        details: r.details,
-        ip: r.ip,
-        createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
-      }));
-      return c.json({ logs, total, limit, offset });
+      const logs = rowsRes.rows.map((r: any) => {
+        const bId = r.business_id || 'all';
+        const meta = resolveMeta({ businessId: bId, userId: r.user_id });
+        return {
+          id: Number(r.id),
+          businessId: bId,
+          ...meta,
+          userId: r.user_id,
+          action: r.action,
+          entity: r.entity,
+          entityId: r.entity_id,
+          details: r.details,
+          ip: r.ip,
+          createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+        };
+      });
+      return c.json({ logs, total, limit, offset, users: scopedUsers });
     } catch (err: any) {
       console.warn('[audit] DB query fallback to memory:', err?.message);
     }
@@ -287,9 +332,25 @@ auditRoute.get('/', requirePermission('audit_log', 'view'), async (c) => {
   let list = isAll ? memoryStore.auditLogs : memoryStore.auditLogs.filter((l) => l.businessId === businessId);
   if (actionFilter) list = list.filter((l) => l.action.toLowerCase().includes(actionFilter.toLowerCase()));
   if (entityFilter) list = list.filter((l) => l.entity === entityFilter);
+  if (userIdFilter) list = list.filter((l) => l.userId === userIdFilter);
+  if (fromDate) list = list.filter((l) => (l.createdAt || '').slice(0, 10) >= fromDate);
+  if (toDate) list = list.filter((l) => (l.createdAt || '').slice(0, 10) <= toDate);
+  if (search) {
+    const q = search.toLowerCase();
+    list = list.filter(
+      (l) =>
+        l.action.toLowerCase().includes(q) ||
+        (l.entity || '').toLowerCase().includes(q) ||
+        (l.entityId || '').toLowerCase().includes(q) ||
+        JSON.stringify(l.details || {}).toLowerCase().includes(q)
+    );
+  }
   const total = list.length;
-  const logs = list.slice(offset, offset + limit);
-  return c.json({ logs, total, limit, offset });
+  const logs = list.slice(offset, offset + limit).map((l) => ({
+    ...l,
+    ...resolveMeta(l),
+  }));
+  return c.json({ logs, total, limit, offset, users: scopedUsers });
 });
 
 // Backup & Restore

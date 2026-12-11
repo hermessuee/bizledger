@@ -16,6 +16,7 @@ import { importRoutes } from './routes/imports';
 import { bankingRoutes } from './routes/banking';
 import { idempotencyMiddleware } from './middleware/idempotency';
 import { memoryStore } from './store';
+import { upsertChequeRel } from './db-relational';
 import { formatPaise } from '@bizledger/shared';
 
 const app = new Hono<AppContext>();
@@ -142,38 +143,55 @@ export default {
     console.log('[Cron] Daily Cheque Reminder & Stale Processing triggered');
     const today = new Date().toISOString().split('T')[0];
 
-    // 1. Process Stale Cheques (older than 90 days)
+    // 1. Process Stale Cheques (older than 90 days) atomically
     const ninetyDaysAgo = new Date();
     ninetyDaysAgo.setDate(ninetyDaysAgo.getDate() - 90);
     const cutoff = ninetyDaysAgo.toISOString().split('T')[0];
 
-    let staleCount = 0;
-    for (const chq of memoryStore.cheques) {
-      if (chq.status === 'pending' && chq.chequeDate < cutoff) {
-        chq.status = 'stale';
-        staleCount++;
-      }
+    const staleCheques = memoryStore.cheques.filter(
+      (chq) => chq.status === 'pending' && chq.chequeDate < cutoff
+    );
+    if (staleCheques.length > 0) {
+      await memoryStore.runAtomic(async (client) => {
+        for (const chq of staleCheques) {
+          chq.status = 'stale';
+          chq.version = Number(chq.version ?? 1) + 1;
+          if (client) await upsertChequeRel(client, chq);
+        }
+      });
     }
-    console.log(`[Cron] Marked ${staleCount} cheques as stale`);
+    console.log(`[Cron] Marked ${staleCheques.length} cheques as stale`);
 
-    // 2. Identify due soon & overdue cheques for email digest
+    // 2. Identify due soon & overdue cheques PER TENANT (strict tenant isolation — never mix companies!)
     const dueSoonCutoffDate = new Date();
     dueSoonCutoffDate.setDate(dueSoonCutoffDate.getDate() + 7);
     const dueSoonCutoff = dueSoonCutoffDate.toISOString().split('T')[0];
 
-    const urgentCheques = memoryStore.cheques.filter(
-      (c) => (c.status === 'pending' || c.status === 'deposited') && c.chequeDate <= dueSoonCutoff
-    );
+    const urgentByBusiness = new Map<string, typeof memoryStore.cheques>();
+    for (const chq of memoryStore.cheques) {
+      if ((chq.status === 'pending' || chq.status === 'deposited') && chq.chequeDate <= dueSoonCutoff) {
+        const list = urgentByBusiness.get(chq.businessId) || [];
+        list.push(chq);
+        urgentByBusiness.set(chq.businessId, list);
+      }
+    }
 
-    if (urgentCheques.length > 0 && env.RESEND_API_KEY) {
-      // Find active owner/accountant users
+    if (urgentByBusiness.size > 0 && env.RESEND_API_KEY) {
       const recipients = memoryStore.users.filter(
-        (u) => u.isActive && (u.role === 'owner' || u.role === 'accountant')
+        (u) =>
+          u.isActive &&
+          u.businessId &&
+          u.businessId !== '00000000-0000-0000-0000-000000000000' &&
+          (u.role === 'owner' || u.role === 'accountant')
       );
 
       for (const recipient of recipients) {
+        const firmUrgentCheques = urgentByBusiness.get(recipient.businessId) || [];
+        if (firmUrgentCheques.length === 0) continue;
+
         try {
-          const listHtml = urgentCheques
+          const firmName = memoryStore.businesses.find((b) => b.id === recipient.businessId)?.name || 'Your Firm';
+          const listHtml = firmUrgentCheques
             .map(
               (c) => `<li>[${c.direction.toUpperCase()}] Cheque #${c.chequeNo} | Date: ${c.chequeDate} | Amount: ${formatPaise(c.amount, { showSymbol: true })}</li>`
             )
@@ -186,18 +204,17 @@ export default {
               'Content-Type': 'application/json',
             },
             body: JSON.stringify({
-              from: env.EMAIL_FROM || 'BizLedger <notifications@bizledger.local>',
+              from: env.EMAIL_FROM || 'Hermes ERP <notifications@hermes.local>',
               to: [recipient.email],
-              subject: `BizLedger Daily Cheque Digest: ${urgentCheques.length} Cheque(s) Due or Overdue`,
+              subject: `${firmName} Daily Cheque Digest: ${firmUrgentCheques.length} Cheque(s) Due or Overdue`,
               html: `<p>Hello ${recipient.name},</p>
-                     <p>Here is your daily cheque digest for ${today}:</p>
+                     <p>Here is your daily cheque digest for <strong>${firmName}</strong> (${today}):</p>
                      <ul>${listHtml}</ul>
-                     <p>Please log in to BizLedger to take action.</p>`,
+                     <p>Please log in to Hermes ERP to take action.</p>`,
             }),
           });
 
-          // Log in reminderLog
-          for (const chq of urgentCheques) {
+          for (const chq of firmUrgentCheques) {
             memoryStore.reminderLogs.push({
               chequeId: chq.id,
               userId: recipient.id,

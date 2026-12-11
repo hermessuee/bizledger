@@ -131,9 +131,9 @@ export default function ItemsPage() {
           if (list.length > 0 && !targetBusinessId) {
             setTargetBusinessId(list[0].id);
           }
-        } catch {}
+        } catch { }
       }
-    } catch {}
+    } catch { }
     finally {
       setLoading(false);
     }

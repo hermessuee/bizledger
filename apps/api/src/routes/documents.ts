@@ -9,7 +9,7 @@ import {
 } from '@bizledger/shared';
 import { AppContext } from '../types';
 import { authMiddleware } from '../middleware/auth';
-import { requireAnyPermission, requirePermission } from '../middleware/permissions';
+import { requireAnyPermission, hasMenuPermission } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
 import {
@@ -18,12 +18,28 @@ import {
   upsertItemRel,
   insertStockMovementRel,
   upsertDocCounterRel,
+  allocateNextDocNoRel,
   upsertWarehouseRel,
   upsertItemWarehouseStockRel,
 } from '../db-relational';
 
 const documents = new Hono<AppContext>();
 documents.use('/*', authMiddleware);
+
+function resolveDocMenuKey(docType?: string): 'sales_invoices' | 'purchase_bills' | 'returns' {
+  if (docType === 'purchase_bill') return 'purchase_bills';
+  if (docType === 'credit_note' || docType === 'debit_note') return 'returns';
+  return 'sales_invoices';
+}
+
+function hasExactDocPermission(
+  user: any,
+  docType: string | undefined,
+  action: 'view' | 'create' | 'edit' | 'delete'
+): boolean {
+  if (hasMenuPermission(user, 'master_governance', action)) return true;
+  return hasMenuPermission(user, resolveDocMenuKey(docType), action);
+}
 
 function resolveDocMenuPerms(docType?: string): Array<[any, any]> {
   if (docType === 'purchase_bill') return [['purchase_bills', 'view'], ['master_governance', 'view'], ['reports', 'view']];
@@ -99,12 +115,19 @@ documents.post(
     }
 
     const data = parsed.data;
-    const currentFy = `${new Date().getFullYear()}-${String(new Date().getFullYear() + 1).slice(-2)}`;
+    if (!hasExactDocPermission(user, data.docType, 'create')) {
+      return c.json(
+        { error: { code: 'FORBIDDEN', message: `Permission denied to create ${data.docType} documents.` } },
+        403
+      );
+    }
 
     // Target distributor resolution
     const targetBusinessId = (isSuperAdmin && (body.businessId || body.targetBusinessId))
       ? (body.businessId || body.targetBusinessId)
       : (businessId !== 'all' ? businessId : (memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111'));
+    const targetBiz = memoryStore.businesses.find((b) => b.id === targetBusinessId);
+    const currentFy = memoryStore.getFinancialYear(data.docDate, targetBiz?.fyStartMonth || 4);
 
     // Period Lock enforcement
     const lockedUntil = memoryStore.isDateLocked(targetBusinessId, data.docDate);
@@ -137,7 +160,10 @@ documents.post(
       }
     }
 
-    const docNo = data.docNo || memoryStore.getNextDocNo(data.docType, currentFy);
+    const isManualDocNo = Boolean(data.docNo && data.docNo.trim());
+    const docNo = isManualDocNo
+      ? data.docNo!.trim()
+      : memoryStore.getNextDocNo(data.docType, currentFy, targetBusinessId);
     const warehouseId = data.warehouseId || memoryStore.getDefaultWarehouse(targetBusinessId).id;
     if (data.warehouseId && !memoryStore.warehouses.some((w) => w.id === data.warehouseId && w.businessId === targetBusinessId)) {
       return c.json({ error: { code: 'FORBIDDEN', message: 'Selected warehouse does not belong to target business.' } }, 403);
@@ -177,6 +203,11 @@ documents.post(
 
     try {
       await memoryStore.runAtomic(async (client) => {
+        if (client && !isManualDocNo) {
+          const seqNo = await allocateNextDocNoRel(client, targetBusinessId, data.docType, currentFy);
+          newDoc.docNo = memoryStore.formatDocNo(data.docType, currentFy, seqNo);
+          memoryStore.docCounters[`${targetBusinessId}_${data.docType}_${currentFy}`] = seqNo;
+        }
         memoryStore.documents.push(newDoc);
 
         let stockRes: { movements: any[]; updatedItems: any[] } = { movements: [], updatedItems: [] };
@@ -195,8 +226,10 @@ documents.post(
         if (client) {
           const wh = memoryStore.warehouses.find((w) => w.id === warehouseId);
           if (wh) await upsertWarehouseRel(client, wh);
-          const counterKey = `${data.docType}_${currentFy}`;
-          await upsertDocCounterRel(client, targetBusinessId, data.docType, currentFy, memoryStore.docCounters[counterKey] || 1);
+          if (isManualDocNo) {
+            const counterKey = `${targetBusinessId}_${data.docType}_${currentFy}`;
+            await upsertDocCounterRel(client, targetBusinessId, data.docType, currentFy, memoryStore.docCounters[counterKey] || 1);
+          }
           await upsertDocumentRel(client, newDoc);
           for (const it of stockRes.updatedItems) await upsertItemRel(client, it);
           for (const mv of stockRes.movements) {
@@ -249,15 +282,20 @@ documents.post(
     }
 
     const createdDocs: any[] = [];
-    const currentFy = `${new Date().getFullYear()}-${String(new Date().getFullYear() + 1).slice(-2)}`;
 
-    // Pre-validate all rows before touching state or DB
+    // Pre-validate all rows (permissions, dates, tenant isolation) before touching state or DB
     for (const item of docsList) {
       const parsed = createDocumentSchema.safeParse(item);
       if (!parsed.success) {
         return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid document in batch', details: parsed.error.format() } }, 400);
       }
       const data = parsed.data;
+      if (!hasExactDocPermission(user, data.docType, 'create')) {
+        return c.json(
+          { error: { code: 'FORBIDDEN', message: `Permission denied to create ${data.docType} documents.` } },
+          403
+        );
+      }
       const targetBusinessId = (isSuperAdmin && (item.businessId || body.businessId))
         ? (item.businessId || body.businessId)
         : (businessId !== 'all' ? businessId : (memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111'));
@@ -292,7 +330,17 @@ documents.post(
           const targetBusinessId = (isSuperAdmin && (item.businessId || body.businessId))
             ? (item.businessId || body.businessId)
             : (businessId !== 'all' ? businessId : (memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111'));
-          const docNo = data.docNo || memoryStore.getNextDocNo(data.docType, currentFy);
+          const targetBiz = memoryStore.businesses.find((b) => b.id === targetBusinessId);
+          const docFy = memoryStore.getFinancialYear(data.docDate, targetBiz?.fyStartMonth || 4);
+          const isManualNo = Boolean(data.docNo && data.docNo.trim());
+          let docNo = isManualNo
+            ? data.docNo!.trim()
+            : memoryStore.getNextDocNo(data.docType, docFy, targetBusinessId);
+          if (client && !isManualNo) {
+            const seqNo = await allocateNextDocNoRel(client, targetBusinessId, data.docType, docFy);
+            docNo = memoryStore.formatDocNo(data.docType, docFy, seqNo);
+            memoryStore.docCounters[`${targetBusinessId}_${data.docType}_${docFy}`] = seqNo;
+          }
 
           const warehouseId = data.warehouseId || memoryStore.getDefaultWarehouse(targetBusinessId).id;
           const newDoc: any = {
@@ -331,8 +379,10 @@ documents.post(
           }
 
           if (client) {
-            const counterKey = `${data.docType}_${currentFy}`;
-            await upsertDocCounterRel(client, targetBusinessId, data.docType, currentFy, memoryStore.docCounters[counterKey] || 1);
+            if (isManualNo) {
+              const counterKey = `${targetBusinessId}_${data.docType}_${docFy}`;
+              await upsertDocCounterRel(client, targetBusinessId, data.docType, docFy, memoryStore.docCounters[counterKey] || 1);
+            }
             await upsertDocumentRel(client, newDoc);
           }
 
@@ -388,6 +438,12 @@ documents.put(
     const doc = memoryStore.documents.find((d) => d.id === id && (isSuperAdmin || d.businessId === businessId));
     if (!doc) {
       return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
+    }
+    if (!hasExactDocPermission(user, doc.docType, 'edit')) {
+      return c.json(
+        { error: { code: 'FORBIDDEN', message: `Permission denied to edit ${doc.docType} documents.` } },
+        403
+      );
     }
 
     // Posted financial documents are immutable for firm users; Super Admin may update metadata/dates or re-post cleanly
@@ -578,6 +634,12 @@ documents.post(
 
     for (const doc of memoryStore.documents) {
       if (!idSet.has(doc.id) || (!isSuperAdmin && doc.businessId !== businessId)) continue;
+      if (!hasExactDocPermission(user, doc.docType, 'delete')) {
+        return c.json(
+          { error: { code: 'FORBIDDEN', message: `Permission denied to delete ${doc.docType} document #${doc.docNo}.` } },
+          403
+        );
+      }
       if (doc.status === 'posted') {
         skippedLockedDocNos.push(doc.docNo);
         continue;
@@ -656,6 +718,12 @@ documents.delete(
     }
 
     const doc = memoryStore.documents[docIdx];
+    if (!hasExactDocPermission(user, doc.docType, 'delete')) {
+      return c.json(
+        { error: { code: 'FORBIDDEN', message: `Permission denied to delete ${doc.docType} documents.` } },
+        403
+      );
+    }
     if (doc.status === 'posted') {
       return c.json(
         {
@@ -709,6 +777,12 @@ documents.post(
     const doc = memoryStore.documents.find((d) => d.id === id && (isSuperAdmin || d.businessId === businessId));
     if (!doc) {
       return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
+    }
+    if (!hasExactDocPermission(user, doc.docType, 'edit')) {
+      return c.json(
+        { error: { code: 'FORBIDDEN', message: `Permission denied to post ${doc.docType} documents.` } },
+        403
+      );
     }
     if (doc.status !== 'draft') {
       return c.json({ error: { code: 'BAD_REQUEST', message: `Document is already ${doc.status}` } }, 400);
@@ -797,6 +871,12 @@ documents.post(
     const doc = memoryStore.documents.find((d) => d.id === id && (isSuperAdmin || d.businessId === businessId));
     if (!doc) {
       return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
+    }
+    if (!hasExactDocPermission(user, doc.docType, 'delete')) {
+      return c.json(
+        { error: { code: 'FORBIDDEN', message: `Permission denied to void ${doc.docType} documents.` } },
+        403
+      );
     }
     if (doc.status === 'void') {
       return c.json({ error: { code: 'BAD_REQUEST', message: 'Document is already void' } }, 400);

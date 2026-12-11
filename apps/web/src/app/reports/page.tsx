@@ -221,7 +221,7 @@ export default function ReportsPage() {
         setSelectedPartyId(list[0].id);
         fetchPartyStatementReport(list[0].id);
       }
-    } catch {}
+    } catch { }
   };
 
   const fetchPartyStatementReport = async (partyIdOverride?: string, override?: { fromDate?: string; toDate?: string }) => {
@@ -2175,110 +2175,100 @@ export default function ReportsPage() {
         <div className="flex border-b border-slate-200 dark:border-slate-800 space-x-6 text-xs font-semibold overflow-x-auto pb-px">
           <button
             onClick={() => setActiveTab('detailed')}
-            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${
-              activeTab === 'detailed'
-                ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
-                : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${activeTab === 'detailed'
+              ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
+              : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
           >
             <FileText className="w-4 h-4" />
             <span>Detailed Trading & Entries (Item-Wise P&L)</span>
           </button>
           <button
             onClick={() => setActiveTab('psr')}
-            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${
-              activeTab === 'psr'
-                ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
-                : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${activeTab === 'psr'
+              ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
+              : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
           >
             <Package className="w-4 h-4" />
             <span>Product Sale Report (PSR)</span>
           </button>
           <button
             onClick={() => setActiveTab('pnl')}
-            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${
-              activeTab === 'pnl'
-                ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
-                : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${activeTab === 'pnl'
+              ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
+              : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
           >
             <TrendingUp className="w-4 h-4" />
             <span>Profit & Loss Summary</span>
           </button>
           <button
             onClick={() => setActiveTab('tb')}
-            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${
-              activeTab === 'tb'
-                ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
-                : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${activeTab === 'tb'
+              ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
+              : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
           >
             <Scale className="w-4 h-4" />
             <span>Trial Balance</span>
           </button>
           <button
             onClick={() => setActiveTab('bs')}
-            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${
-              activeTab === 'bs'
-                ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
-                : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${activeTab === 'bs'
+              ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
+              : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
           >
             <BarChart3 className="w-4 h-4" />
             <span>Balance Sheet</span>
           </button>
           <button
             onClick={() => setActiveTab('gst')}
-            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${
-              activeTab === 'gst'
-                ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
-                : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${activeTab === 'gst'
+              ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
+              : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
           >
             <FileSpreadsheet className="w-4 h-4" />
             <span>GST Summary & Registers</span>
           </button>
           <button
             onClick={() => setActiveTab('cashflow')}
-            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${
-              activeTab === 'cashflow'
-                ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
-                : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${activeTab === 'cashflow'
+              ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
+              : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
           >
             <Wallet className="w-4 h-4" />
             <span>Cash Flow</span>
           </button>
           <button
             onClick={() => setActiveTab('ageing')}
-            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${
-              activeTab === 'ageing'
-                ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
-                : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${activeTab === 'ageing'
+              ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
+              : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
           >
             <Clock className="w-4 h-4" />
             <span>Receivable / Payable Ageing</span>
           </button>
           <button
             onClick={() => setActiveTab('stockval')}
-            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${
-              activeTab === 'stockval'
-                ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
-                : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${activeTab === 'stockval'
+              ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
+              : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
           >
             <Boxes className="w-4 h-4" />
             <span>Stock Valuation & COGS</span>
           </button>
           <button
             onClick={() => setActiveTab('partystmt')}
-            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${
-              activeTab === 'partystmt'
-                ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
-                : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${activeTab === 'partystmt'
+              ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
+              : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
           >
             <UserCheck className="w-4 h-4" />
             <span>Party Statement</span>
@@ -2533,11 +2523,10 @@ export default function ReportsPage() {
                   </div>
                 </div>
                 <p
-                  className={`text-2xl font-black mt-2 font-mono ${
-                    computedSummary.netProfit >= 0
-                      ? 'text-blue-900 dark:text-blue-100'
-                      : 'text-red-700 dark:text-red-300'
-                  }`}
+                  className={`text-2xl font-black mt-2 font-mono ${computedSummary.netProfit >= 0
+                    ? 'text-blue-900 dark:text-blue-100'
+                    : 'text-red-700 dark:text-red-300'
+                    }`}
                 >
                   ₹ {formatPaise(Math.abs(computedSummary.netProfit))}
                   {computedSummary.netProfit < 0 && (
@@ -2879,12 +2868,12 @@ export default function ReportsPage() {
                     {preset === 'today'
                       ? 'Today'
                       : preset === 'month'
-                      ? 'This Month'
-                      : preset === '30days'
-                      ? 'Last 30 Days'
-                      : preset === 'fy'
-                      ? 'Current FY'
-                      : 'All Time'}
+                        ? 'This Month'
+                        : preset === '30days'
+                          ? 'Last 30 Days'
+                          : preset === 'fy'
+                            ? 'Current FY'
+                            : 'All Time'}
                   </button>
                 ))}
               </div>
@@ -3688,11 +3677,10 @@ export default function ReportsPage() {
                           <td className="py-2 px-3 text-right font-mono">{it.soldQtyPeriod}</td>
                           <td className="py-2 px-3 text-right font-mono">₹ {formatPaise(it.cogsPeriod)}</td>
                           <td className="py-2 px-3 text-center">
-                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                              it.velocity === 'Fast Moving' ? 'bg-emerald-100 text-emerald-800' :
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${it.velocity === 'Fast Moving' ? 'bg-emerald-100 text-emerald-800' :
                               it.velocity === 'Normal' ? 'bg-blue-100 text-blue-800' :
-                              'bg-slate-100 text-slate-500'
-                            }`}>
+                                'bg-slate-100 text-slate-500'
+                              }`}>
                               {it.velocity}
                             </span>
                           </td>

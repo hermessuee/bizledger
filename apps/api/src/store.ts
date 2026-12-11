@@ -348,6 +348,7 @@ export class MemoryStore {
       { id: 'e0000001-0000-0000-0000-000000000004', businessId: this.business.id, code: '5040', name: 'Bank Charges', type: 'expense', isSystem: true, isActive: true },
       { id: 'e0000001-0000-0000-0000-000000000005', businessId: this.business.id, code: '5050', name: 'Round Off Expense / Adjustment', type: 'expense', isSystem: true, isActive: true },
       { id: 'e0000001-0000-0000-0000-000000000006', businessId: this.business.id, code: '5060', name: 'Cost of Goods Sold (COGS)', type: 'expense', isSystem: true, isActive: true },
+      { id: 'e0000001-0000-0000-0000-000000000007', businessId: this.business.id, code: '5070', name: 'Inventory Adjustment / Shrinkage', type: 'expense', isSystem: true, isActive: true },
     ];
 
     // Seed default warehouses for initial businesses
@@ -513,11 +514,19 @@ export class MemoryStore {
     ];
   }
 
-  // Next Doc Number Sequence (e.g. INV/2026-27/0001)
-  getNextDocNo(docType: DocumentType, fy: string): string {
-    const key = `${docType}_${fy}`;
-    const nextNo = (this.docCounters[key] || 0) + 1;
-    this.docCounters[key] = nextNo;
+  // Derive Indian/configured Financial Year from transaction date (e.g. '2027-02-15' -> '2026-27' for April start)
+  getFinancialYear(dateStr?: string | null, fyStartMonth = 4): string {
+    const clean = (dateStr || '').trim();
+    const match = /^(\d{4})-(\d{2})/.exec(clean);
+    const now = new Date();
+    const year = match ? parseInt(match[1], 10) : now.getFullYear();
+    const month = match ? parseInt(match[2], 10) : (now.getMonth() + 1);
+    const startYear = month >= fyStartMonth ? year : year - 1;
+    return `${startYear}-${String(startYear + 1).slice(-2)}`;
+  }
+
+  // Tenant-isolated Doc Number Sequence (e.g. INV/2026-27/0001)
+  formatDocNo(docType: DocumentType, fy: string, seqNo: number): string {
     const prefixMap: Record<DocumentType, string> = {
       sales_invoice: 'INV',
       purchase_bill: 'BILL',
@@ -525,7 +534,14 @@ export class MemoryStore {
       debit_note: 'DN',
     };
     const prefix = prefixMap[docType] || 'DOC';
-    return `${prefix}/${fy}/${String(nextNo).padStart(4, '0')}`;
+    return `${prefix}/${fy}/${String(seqNo).padStart(4, '0')}`;
+  }
+
+  getNextDocNo(docType: DocumentType, fy: string, businessId = 'default'): string {
+    const key = `${businessId}_${docType}_${fy}`;
+    const nextNo = (this.docCounters[key] || 0) + 1;
+    this.docCounters[key] = nextNo;
+    return this.formatDocNo(docType, fy, nextNo);
   }
 
   // Double-entry validation & journal creation
@@ -1035,6 +1051,7 @@ export class MemoryStore {
       { businessId, code: '5040', name: 'Bank Charges', type: 'expense', isSystem: true, isActive: true },
       { businessId, code: '5050', name: 'Round Off Expense / Adjustment', type: 'expense', isSystem: true, isActive: true },
       { businessId, code: '5060', name: 'Cost of Goods Sold (COGS)', type: 'expense', isSystem: true, isActive: true },
+      { businessId, code: '5070', name: 'Inventory Adjustment / Shrinkage', type: 'expense', isSystem: true, isActive: true },
     ];
 
     for (const acc of defaultAccounts) {
@@ -1143,8 +1160,15 @@ export class MemoryStore {
   }
 
   public async runAtomic<T>(fn: (client: PoolClient | null) => Promise<T>): Promise<T> {
+    const configuredDbUrl = this.databaseUrl || (typeof process !== 'undefined' ? process.env?.DATABASE_URL : null);
     const pool = this.getPool();
     if (!pool) {
+      if (configuredDbUrl) {
+        const err: any = new Error('Database connection unavailable. Write rejected to protect ledger integrity.');
+        err.status = 503;
+        err.code = 'DATABASE_UNAVAILABLE';
+        throw err;
+      }
       return await fn(null);
     }
     const result = await withTransaction(pool, fn);
