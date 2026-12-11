@@ -144,6 +144,7 @@ export default function SuperAdminPage() {
   const [editNarration, setEditNarration] = useState<string>('');
   const [editRefNo, setEditRefNo] = useState<string>('');
   const [editSubmitting, setEditSubmitting] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
 
   // Transaction Delete Modal
   const [deleteTx, setDeleteTx] = useState<MasterTransaction | null>(null);
@@ -152,12 +153,12 @@ export default function SuperAdminPage() {
   // Create Transaction Modal
   const [createTxOpen, setCreateTxOpen] = useState(false);
   const [newTxBusinessId, setNewTxBusinessId] = useState('');
-  const [newTxType, setNewTxType] = useState<'sales_invoice' | 'purchase_bill' | 'receipt' | 'payment' | 'cheque' | 'journal'>('sales_invoice');
+  const [newTxType, setNewTxType] = useState<'sales_invoice' | 'purchase_bill' | 'receipt' | 'payment' | 'cheque'>('sales_invoice');
   const [newTxRefNo, setNewTxRefNo] = useState('');
   const [newTxDate, setNewTxDate] = useState(new Date().toISOString().split('T')[0]);
   const [newTxPartyName, setNewTxPartyName] = useState('');
   const [newTxAmount, setNewTxAmount] = useState<string>('');
-  const [newTxStatus, setNewTxStatus] = useState('unpaid');
+  const [newTxStatus, setNewTxStatus] = useState('posted');
   const [newTxNarration, setNewTxNarration] = useState('');
   const [createTxSubmitting, setCreateTxSubmitting] = useState(false);
   const [createTxError, setCreateTxError] = useState<string | null>(null);
@@ -382,8 +383,9 @@ export default function SuperAdminPage() {
 
   // Open Edit Modal
   const handleOpenEdit = (tx: MasterTransaction) => {
+    setEditError(null);
     setEditTx(tx);
-    setEditAmount(tx.amount);
+    setEditAmount(Number(((tx.amount || 0) / 100).toFixed(2)));
     setEditDate(tx.date);
     setEditPartyName(tx.partyName);
     setEditStatus(tx.status);
@@ -395,22 +397,23 @@ export default function SuperAdminPage() {
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editTx) return;
+    setEditError(null);
     try {
       setEditSubmitting(true);
       await api.put(`/api/v1/admin/transactions/${editTx.type}/${editTx.id}`, {
-        amount: Number(editAmount),
+        amount: Math.round((Number(editAmount) || 0) * 100),
         date: editDate,
         partyName: editPartyName,
         status: editStatus,
         narration: editNarration,
         refNo: editRefNo,
       });
-      setSuccessMessage(`Transaction ${editTx.refNo} updated successfully`);
+      setSuccessMessage(`Transaction ${editRefNo || editTx.refNo} updated successfully`);
       setEditTx(null);
       fetchTransactions();
       fetchDistributors();
     } catch (err: any) {
-      setError(err.message || 'Failed to update transaction');
+      setEditError(err.message || 'Failed to update transaction');
     } finally {
       setEditSubmitting(false);
     }
@@ -459,7 +462,7 @@ export default function SuperAdminPage() {
         refNo: newTxRefNo.trim() || undefined,
         date: newTxDate,
         partyName: newTxPartyName.trim(),
-        amount: numAmount,
+        amount: Math.round(numAmount * 100),
         status: newTxStatus,
         narration: newTxNarration.trim(),
       });
@@ -697,7 +700,7 @@ export default function SuperAdminPage() {
     return true;
   });
 
-  const totalPlatformVolume = filteredTransactions.reduce((sum, tx) => sum + (tx.amount || 0), 0);
+  const totalPlatformVolume = filteredTransactions.reduce((sum, tx) => sum + ((tx.amount || 0) / 100), 0);
 
   // Type badge styling helper
   const getTypeBadge = (type: string) => {
@@ -1379,7 +1382,7 @@ export default function SuperAdminPage() {
                             {tx.partyName}
                           </td>
                           <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
-                            ₹{tx.amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                            ₹{((tx.amount || 0) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                           </td>
                           <td className="py-3.5 px-4 text-center whitespace-nowrap">
                             {getStatusBadge(tx.status)}
@@ -1767,7 +1770,7 @@ export default function SuperAdminPage() {
                   <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Total Amount</span>
                     <p className="text-base font-mono font-extrabold text-emerald-600 mt-0.5">
-                      ₹{viewTx.amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                      ₹{((viewTx.amount || 0) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                     </p>
                   </div>
                 </div>
@@ -1863,6 +1866,12 @@ export default function SuperAdminPage() {
               </div>
 
               <form onSubmit={handleSaveEdit} className="p-6 space-y-4 overflow-y-auto">
+                {editError && (
+                  <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs flex items-start space-x-2">
+                    <AlertTriangle className="w-4 h-4 text-red-500 flex-shrink-0 mt-0.5" />
+                    <span>{editError}</span>
+                  </div>
+                )}
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-700 mb-1">
@@ -1928,13 +1937,27 @@ export default function SuperAdminPage() {
                       onChange={(e) => setEditStatus(e.target.value)}
                       className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-400"
                     >
-                      <option value="paid">paid</option>
-                      <option value="unpaid">unpaid</option>
-                      <option value="pending">pending</option>
-                      <option value="cleared">cleared</option>
-                      <option value="bounced">bounced</option>
-                      <option value="cancelled">cancelled</option>
-                      <option value="draft">draft</option>
+                      {editTx.type === 'cheque' ? (
+                        <>
+                          <option value="pending">pending</option>
+                          <option value="deposited">deposited</option>
+                          <option value="cleared">cleared</option>
+                          <option value="bounced">bounced</option>
+                          <option value="cancelled">cancelled</option>
+                        </>
+                      ) : editTx.type === 'receipt' || editTx.type === 'payment' || editTx.type === 'journal' ? (
+                        <>
+                          <option value="posted">posted</option>
+                          <option value="void">void</option>
+                        </>
+                      ) : (
+                        <>
+                          <option value="posted">posted</option>
+                          <option value="draft">draft</option>
+                          <option value="void">void</option>
+                          <option value="cancelled">cancelled</option>
+                        </>
+                      )}
                     </select>
                   </div>
                 </div>
@@ -2005,7 +2028,7 @@ export default function SuperAdminPage() {
                   <strong className="text-slate-900 font-mono font-bold">#{deleteTx.refNo}</strong> (
                   {deleteTx.businessName}) of amount{' '}
                   <strong className="text-emerald-700 font-mono font-bold">
-                    ₹{deleteTx.amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                    ₹{((deleteTx.amount || 0) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                   </strong>
                   ?
                 </p>
@@ -2102,7 +2125,6 @@ export default function SuperAdminPage() {
                       <option value="receipt">Customer Receipt</option>
                       <option value="payment">Vendor Payment</option>
                       <option value="cheque">Cheque / PDC</option>
-                      <option value="journal">Journal Entry</option>
                     </select>
                   </div>
 
@@ -2173,10 +2195,10 @@ export default function SuperAdminPage() {
                     onChange={(e) => setNewTxStatus(e.target.value)}
                     className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-400"
                   >
-                    <option value="unpaid">unpaid</option>
-                    <option value="paid">paid</option>
-                    <option value="pending">pending</option>
-                    <option value="cleared">cleared</option>
+                    <option value="posted">posted</option>
+                    <option value="draft">draft</option>
+                    <option value="pending">pending (cheque)</option>
+                    <option value="cleared">cleared (cheque)</option>
                   </select>
                 </div>
 

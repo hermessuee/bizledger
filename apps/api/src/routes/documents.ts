@@ -390,8 +390,9 @@ documents.put(
       return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
     }
 
-    // Posted or voided financial documents are immutable (use Void / Reversal instead)
-    if (doc.status === 'posted') {
+    // Posted financial documents are immutable for firm users; Super Admin may update metadata/dates or re-post cleanly
+    const wasPosted = doc.status === 'posted';
+    if (wasPosted && !isSuperAdmin) {
       return c.json(
         {
           error: {
@@ -431,7 +432,53 @@ documents.put(
       return c.json({ error: { code: 'FORBIDDEN', message: 'Party does not belong to this business.' } }, 403);
     }
 
+    const linesUnchanged =
+      !Array.isArray(body.lines) ||
+      (body.lines.length === doc.lines.length &&
+        body.total === doc.total &&
+        (!body.partyId || body.partyId === doc.partyId) &&
+        body.lines.every((nl: any, idx: number) => {
+          const ol = doc.lines[idx];
+          return (
+            ol &&
+            (nl.itemId || null) === (ol.itemId || null) &&
+            Number(nl.qty) === Number(ol.qty) &&
+            Number(nl.rate) === Number(ol.rate) &&
+            Number(nl.lineTotal) === Number(ol.lineTotal)
+          );
+        }));
+
+    if (wasPosted && !linesUnchanged && (doc.paidAmount || 0) > 0) {
+      return c.json(
+        {
+          error: {
+            code: 'DOCUMENT_PAID',
+            message: 'This posted document has payment allocations. Void the linked payments before altering amounts or line items.',
+          },
+        },
+        400
+      );
+    }
+
     await memoryStore.runAtomic(async (client) => {
+      if (wasPosted && !linesUnchanged) {
+        // Reverse previous journal entry & stock movements cleanly before updating and re-posting
+        const origEntryId = doc.entryId;
+        const voidRes = memoryStore.voidDocument(doc.id, user.id);
+        doc.status = 'draft';
+        doc.entryId = undefined;
+        if (client) {
+          if (voidRes.reversalEntry) await insertJournalEntryRel(client, voidRes.reversalEntry);
+          if (origEntryId) {
+            await client.query(`UPDATE journal_entries SET is_void = true WHERE id = $1`, [origEntryId]);
+          }
+          for (const it of voidRes.updatedItems || []) await upsertItemRel(client, it);
+          for (const mv of voidRes.stockReversals || []) {
+            await insertStockMovementRel(client, mv);
+          }
+        }
+      }
+
       if (body.docDate) doc.docDate = body.docDate;
       if (body.dueDate !== undefined) doc.dueDate = body.dueDate;
       if (body.partyId) doc.partyId = body.partyId;
@@ -450,6 +497,38 @@ documents.put(
         }));
       }
 
+      if (wasPosted && !linesUnchanged) {
+        const postedDoc = memoryStore.postDocument(doc.id, user.id, { overrideCreditLimit: true });
+        const je = postedDoc?.entryId
+          ? memoryStore.journalEntries.find((j) => j.id === postedDoc.entryId)
+          : null;
+        if (client) {
+          if (je) await insertJournalEntryRel(client, je);
+          const newMvs = memoryStore.stockMovements.filter((m) => m.documentId === doc.id);
+          const itemIds = new Set(newMvs.map((m) => m.itemId));
+          for (const it of memoryStore.items.filter((i) => itemIds.has(i.id))) {
+            await upsertItemRel(client, it);
+          }
+          for (const mv of newMvs) {
+            await insertStockMovementRel(client, mv);
+            if (mv.warehouseId) {
+              const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === mv.warehouseId);
+              if (iws) await upsertItemWarehouseStockRel(client, iws);
+            }
+          }
+        }
+      } else if (wasPosted && linesUnchanged && body.docDate) {
+        if (doc.entryId) {
+          const je = memoryStore.journalEntries.find((j) => j.id === doc.entryId);
+          if (je) je.entryDate = doc.docDate;
+          if (client) await client.query(`UPDATE journal_entries SET entry_date = $1 WHERE id = $2`, [doc.docDate, doc.entryId]);
+        }
+        for (const mv of memoryStore.stockMovements) {
+          if (mv.documentId === doc.id) mv.movementDate = doc.docDate;
+        }
+        if (client) await client.query(`UPDATE stock_movements SET movement_date = $1 WHERE document_id = $2`, [doc.docDate, doc.id]);
+      }
+
       if (client) {
         await upsertDocumentRel(client, doc, expectedVersion);
       } else {
@@ -462,7 +541,7 @@ documents.put(
         action: isSuperAdmin ? 'SUPER_ADMIN_UPDATE_DOCUMENT' : 'UPDATE_DOCUMENT',
         entity: 'documents',
         entityId: doc.id,
-        details: { docNo: doc.docNo, total: doc.total, status: doc.status, version: doc.version },
+        details: { docNo: doc.docNo, docDate: doc.docDate, total: doc.total, status: doc.status, version: doc.version },
         client,
       });
     });

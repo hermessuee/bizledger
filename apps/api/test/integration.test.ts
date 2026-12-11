@@ -1018,4 +1018,66 @@ describe('Phase 2 Complete Accounting & Inventory Workflows', () => {
     })).json();
     expect(bsAfterClose.isBalanced).toBe(true);
   });
+
+  it('allows Super Admin to edit dates/refs on posted purchase bills with ledger sync while blocking non-super-admin edits', async () => {
+    // Clear period lock from previous test cleanly first
+    await app.request('/api/v1/settings/period-lock', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ lockedUntilDate: null }),
+    });
+
+    const saLoginRes = await app.request('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usernameOrEmail: 'anoopsue', password: 'hermes1*' }),
+    });
+    expect(saLoginRes.status).toBe(200);
+    const { accessToken: saToken } = await saLoginRes.json();
+
+    const { memoryStore } = await import('../src/store');
+    const bill = memoryStore.documents.find((d) => d.docType === 'purchase_bill' && d.status === 'posted')!;
+    expect(bill).toBeDefined();
+
+    // Regular owner cannot edit posted document via PUT /documents/:id (403 DOCUMENT_LOCKED)
+    const ownerEditRes = await app.request(`/api/v1/documents/${bill.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ docDate: '2026-12-01' }),
+    });
+    expect(ownerEditRes.status).toBe(403);
+
+    // Super Admin Master Edit updates date via { date, refNo, amount, status } cleanly
+    const saAdminEditRes = await app.request(`/api/v1/admin/transactions/purchase_bill/${bill.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${saToken}` },
+      body: JSON.stringify({
+        date: '2026-12-01',
+        refNo: bill.docNo,
+        amount: bill.total,
+        status: 'posted',
+        narration: 'Corrected purchase date',
+      }),
+    });
+    expect(saAdminEditRes.status).toBe(200);
+    const updatedTx = (await saAdminEditRes.json()).transaction;
+    expect(updatedTx.docDate).toBe('2026-12-01');
+
+    // Verify linked journal entry & stock movement dates synchronized cleanly
+    const linkedJe = memoryStore.journalEntries.find((j) => j.id === bill.entryId);
+    expect(linkedJe?.entryDate).toBe('2026-12-01');
+    const linkedMvs = memoryStore.stockMovements.filter((m) => m.documentId === bill.id);
+    expect(linkedMvs.length).toBeGreaterThan(0);
+    expect(linkedMvs.every((m) => m.movementDate === '2026-12-01')).toBe(true);
+
+    // Super Admin can also edit posted document directly via PUT /documents/:id
+    const saDocPutRes = await app.request(`/api/v1/documents/${bill.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${saToken}` },
+      body: JSON.stringify({ docDate: '2026-12-02', dueDate: '2026-12-15' }),
+    });
+    expect(saDocPutRes.status).toBe(200);
+    expect((await saDocPutRes.json()).document.docDate).toBe('2026-12-02');
+    expect(memoryStore.journalEntries.find((j) => j.id === bill.entryId)?.entryDate).toBe('2026-12-02');
+  });
 });

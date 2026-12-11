@@ -12,6 +12,9 @@ import {
   upsertDocumentRel,
   insertPaymentRel,
   upsertChequeRel,
+  insertJournalEntryRel,
+  insertStockMovementRel,
+  upsertPartyRel,
 } from '../db-relational';
 
 const admin = new Hono<AppContext>();
@@ -664,7 +667,7 @@ admin.get('/transactions', (c) => {
 // POST /api/v1/admin/transactions - Super Admin directly adds a transaction for any firm
 admin.post('/transactions', async (c) => {
   const body = await c.req.json();
-  const { businessId, type, date, amount, partyId, refNo, narration, mode, bankName } = body;
+  const { businessId, type, date, amount, partyId, partyName, refNo, narration, mode, bankName, status } = body;
 
   if (!businessId || !type || amount === undefined) {
     return c.json({ error: { code: 'VALIDATION_ERROR', message: 'businessId, type, and amount are required' } }, 400);
@@ -672,156 +675,297 @@ admin.post('/transactions', async (c) => {
 
   const currentUser = c.get('user');
   const txDate = date || new Date().toISOString().split('T')[0];
+  const amountPaise = Math.max(0, Math.round(Number(amount)));
+  if (!Number.isFinite(amountPaise) || amountPaise <= 0) {
+    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Amount must be greater than 0' } }, 400);
+  }
 
-  if (type === 'sales_invoice' || type === 'purchase_bill') {
-    const docNo = refNo || memoryStore.getNextDocNo(type, '2026-27');
-    const newDoc = {
-      id: crypto.randomUUID(),
-      businessId,
-      docType: type,
-      docNo,
-      docDate: txDate,
-      partyId: partyId || (memoryStore.parties.find((p) => p.businessId === businessId)?.id || ''),
-      placeOfSupply: '32',
-      subtotal: Math.round(amount * 0.82),
-      taxTotal: Math.round(amount * 0.18),
-      roundOff: 0,
-      total: amount,
-      paidAmount: 0,
-      status: 'posted' as const,
-      lines: [
-        {
-          id: crypto.randomUUID(),
-          description: narration || 'Super Admin provisioned transaction',
-          qty: 1,
-          rate: Math.round(amount * 0.82),
-          discount: 0,
-          gstRate: 18,
-          cgst: Math.round(amount * 0.09),
-          sgst: Math.round(amount * 0.09),
-          igst: 0,
-          lineTotal: amount,
-        },
-      ],
-      version: 1,
-    };
+  const resolvePartyForBusiness = async (client: any): Promise<string> => {
+    if (partyId && memoryStore.parties.some((p) => p.id === partyId && p.businessId === businessId)) {
+      return partyId;
+    }
+    const cleanName = (partyName || '').trim();
+    if (cleanName) {
+      const existing = memoryStore.parties.find(
+        (p) => p.businessId === businessId && p.name.toLowerCase() === cleanName.toLowerCase()
+      );
+      if (existing) return existing.id;
+      const newParty = {
+        id: crypto.randomUUID(),
+        businessId,
+        kind: (type === 'purchase_bill' || type === 'payment' || type === 'debit_note' ? 'vendor' : 'customer') as 'customer' | 'vendor',
+        name: cleanName,
+        creditDays: 30,
+        openingBalance: 0,
+        currentBalance: 0,
+        isActive: true,
+        version: 1,
+      };
+      if (client) await upsertPartyRel(client, newParty as any);
+      memoryStore.parties.push(newParty as any);
+      return newParty.id;
+    }
+    const fallback = memoryStore.parties.find((p) => p.businessId === businessId);
+    if (!fallback) {
+      throw new Error('No customer/vendor party exists for this business. Enter a party name or add a party first.');
+    }
+    return fallback.id;
+  };
+
+  if (type === 'sales_invoice' || type === 'purchase_bill' || type === 'credit_note' || type === 'debit_note') {
+    const docNo = refNo?.trim() || memoryStore.getNextDocNo(type, '2026-27');
+    let createdDoc!: any;
+
     await memoryStore.runAtomic(async (client) => {
-      if (client) await upsertDocumentRel(client, newDoc as any);
-      memoryStore.documents.push(newDoc);
+      const resolvedPartyId = await resolvePartyForBusiness(client);
+      const shouldPost = status === 'posted' || status === 'paid' || status === 'unpaid' || !status;
+      createdDoc = {
+        id: crypto.randomUUID(),
+        businessId,
+        docType: type,
+        docNo,
+        docDate: txDate,
+        partyId: resolvedPartyId,
+        placeOfSupply: '32',
+        subtotal: amountPaise,
+        taxTotal: 0,
+        roundOff: 0,
+        total: amountPaise,
+        paidAmount: 0,
+        returnReason: narration || undefined,
+        status: 'draft' as const,
+        lines: [
+          {
+            id: crypto.randomUUID(),
+            description: narration || 'Super Admin provisioned transaction',
+            unit: 'PCS',
+            qty: 1,
+            rate: amountPaise,
+            discount: 0,
+            gstRate: 0,
+            cgst: 0,
+            sgst: 0,
+            igst: 0,
+            lineTotal: amountPaise,
+          },
+        ],
+        version: 1,
+      };
+      memoryStore.documents.push(createdDoc);
+      if (shouldPost) {
+        const postedDoc = memoryStore.postDocument(createdDoc.id, currentUser.id, { overrideCreditLimit: true });
+        const je = postedDoc?.entryId
+          ? memoryStore.journalEntries.find((j) => j.id === postedDoc.entryId)
+          : null;
+        if (client && je) await insertJournalEntryRel(client, je);
+      }
+      if (client) await upsertDocumentRel(client, createdDoc);
       recordAuditLog({
         businessId,
         userId: currentUser.id,
         action: 'SUPER_ADMIN_CREATE_DOCUMENT',
         entity: 'documents',
-        entityId: newDoc.id,
-        details: { docNo: newDoc.docNo, type, amount },
+        entityId: createdDoc.id,
+        details: { docNo: createdDoc.docNo, type, amount: amountPaise },
         client,
       });
     });
-    return c.json({ success: true, transaction: newDoc }, 201);
+    return c.json({ success: true, transaction: createdDoc }, 201);
   }
 
   if (type === 'receipt' || type === 'payment') {
-    const newPay = {
-      id: crypto.randomUUID(),
-      businessId,
-      kind: type as 'receipt' | 'payment',
-      partyId: partyId || '',
-      payDate: txDate,
-      mode: (mode as any) || 'bank',
-      amount,
-      reference: refNo || `SA-${Date.now().toString().slice(-4)}`,
-      allocations: [],
-      status: 'posted' as const,
-    };
+    let createdPay!: any;
     await memoryStore.runAtomic(async (client) => {
-      if (client) await insertPaymentRel(client, newPay);
-      memoryStore.payments.push(newPay);
+      const resolvedPartyId = await resolvePartyForBusiness(client);
+      createdPay = {
+        id: crypto.randomUUID(),
+        businessId,
+        kind: type as 'receipt' | 'payment',
+        partyId: resolvedPartyId,
+        payDate: txDate,
+        mode: (mode as any) || 'bank',
+        amount: amountPaise,
+        reference: refNo?.trim() || `SA-${Date.now().toString().slice(-4)}`,
+        allocations: [],
+        status: 'posted' as const,
+      };
+      if (client) await insertPaymentRel(client, createdPay);
+      memoryStore.payments.push(createdPay);
       recordAuditLog({
         businessId,
         userId: currentUser.id,
         action: `SUPER_ADMIN_CREATE_${type.toUpperCase()}`,
         entity: 'payments',
-        entityId: newPay.id,
-        details: { amount, mode: newPay.mode },
+        entityId: createdPay.id,
+        details: { amount: amountPaise, mode: createdPay.mode },
         client,
       });
     });
-    return c.json({ success: true, transaction: newPay }, 201);
+    return c.json({ success: true, transaction: createdPay }, 201);
   }
 
   if (type === 'cheque') {
-    const newCheque: ChequeItem = {
-      id: crypto.randomUUID(),
-      businessId,
-      chequeNo: refNo || String(Math.floor(100000 + Math.random() * 900000)),
-      chequeDate: txDate,
-      txnDate: txDate,
-      amount,
-      bankName: bankName || 'State Bank of India',
-      partyId: partyId || '',
-      direction: 'received',
-      status: 'pending',
-      remarks: narration || 'Super Admin Cheque Entry',
-      createdAt: new Date().toISOString(),
-      version: 1,
-    };
+    let createdCheque!: ChequeItem;
     await memoryStore.runAtomic(async (client) => {
-      if (client) await upsertChequeRel(client, newCheque);
-      memoryStore.cheques.push(newCheque);
+      const resolvedPartyId = await resolvePartyForBusiness(client);
+      createdCheque = {
+        id: crypto.randomUUID(),
+        businessId,
+        chequeNo: refNo?.trim() || String(Math.floor(100000 + Math.random() * 900000)),
+        chequeDate: txDate,
+        txnDate: txDate,
+        amount: amountPaise,
+        bankName: bankName || 'State Bank of India',
+        partyId: resolvedPartyId,
+        direction: 'received',
+        status: 'pending',
+        remarks: narration || 'Super Admin Cheque Entry',
+        createdAt: new Date().toISOString(),
+        version: 1,
+      };
+      if (client) await upsertChequeRel(client, createdCheque);
+      memoryStore.cheques.push(createdCheque);
       recordAuditLog({
         businessId,
         userId: currentUser.id,
         action: 'SUPER_ADMIN_CREATE_CHEQUE',
         entity: 'cheques',
-        entityId: newCheque.id,
-        details: { chequeNo: newCheque.chequeNo, amount },
+        entityId: createdCheque.id,
+        details: { chequeNo: createdCheque.chequeNo, amount: amountPaise },
         client,
       });
     });
-    return c.json({ success: true, transaction: newCheque }, 201);
+    return c.json({ success: true, transaction: createdCheque }, 201);
   }
 
   return c.json({ error: { code: 'INVALID_TYPE', message: `Unsupported transaction type: ${type}` } }, 400);
 });
 
-// PUT /api/v1/admin/transactions/:type/:id - Super Admin edits transaction (drafts/cheques only; posted documents/journals use Void)
+// PUT /api/v1/admin/transactions/:type/:id - Super Admin updates transactions safely with PostgreSQL & ledger sync
 admin.put('/transactions/:type/:id', async (c) => {
   const type = c.req.param('type');
   const id = c.req.param('id');
   const body = await c.req.json();
   const currentUser = c.get('user');
 
-  if (type === 'sales_invoice' || type === 'purchase_bill' || type === 'document') {
+  const nextDate = body.docDate || body.payDate || body.chequeDate || body.date;
+  const nextRefNo = body.docNo || body.chequeNumber || body.chequeNo || body.reference || body.refNo;
+
+  if (type === 'sales_invoice' || type === 'purchase_bill' || type === 'credit_note' || type === 'debit_note' || type === 'document') {
     const doc = memoryStore.documents.find((d) => d.id === id);
     if (!doc) return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
-    if (doc.status === 'posted' && body.status !== 'void') {
+
+    if (doc.status === 'void' && body.status !== 'void') {
+      return c.json({ error: { code: 'DOCUMENT_VOID', message: 'Voided documents cannot be edited.' } }, 400);
+    }
+
+    // Void request on a posted document executes full ledger + stock reversal
+    if (doc.status === 'posted' && body.status === 'void') {
+      const origEntryId = doc.entryId;
+      let voidRes: any;
+      await memoryStore.runAtomic(async (client) => {
+        voidRes = memoryStore.voidDocument(doc.id, currentUser.id);
+        if (client) {
+          await upsertDocumentRel(client, voidRes.doc as any);
+          if (voidRes.reversalEntry) await insertJournalEntryRel(client, voidRes.reversalEntry);
+          if (origEntryId) {
+            await client.query(`UPDATE journal_entries SET is_void = true WHERE id = $1`, [origEntryId]);
+          }
+          for (const mv of voidRes.stockReversals || []) {
+            await insertStockMovementRel(client, mv);
+          }
+        }
+        recordAuditLog({
+          businessId: doc.businessId,
+          userId: currentUser.id,
+          action: 'SUPER_ADMIN_VOID_DOCUMENT',
+          entity: 'documents',
+          entityId: doc.id,
+          details: { docNo: doc.docNo, reason: body.narration },
+          client,
+        });
+      });
+      return c.json({ success: true, transaction: voidRes.doc });
+    }
+
+    if (doc.status === 'posted' && body.amount !== undefined && Math.abs(Math.round(Number(body.amount)) - doc.total) > 1) {
       return c.json(
-        { error: { code: 'IMMUTABLE_DOCUMENT', message: 'Posted documents are immutable. Use Void / Reversal instead.' } },
-        403
+        {
+          error: {
+            code: 'AMOUNT_LOCKED_POSTED',
+            message: 'Date, Reference #, Party, and Void status can be updated on posted entries. To change item quantities, GST, or total amount, Void this entry or edit from Purchase Bills / Sales Invoices.',
+          },
+        },
+        400
+      );
+    }
+
+    const allowedDocStatuses = new Set(['draft', 'posted', 'void', 'cancelled']);
+    if (body.status && !allowedDocStatuses.has(body.status)) {
+      return c.json(
+        { error: { code: 'INVALID_STATUS', message: `Invalid document status "${body.status}". Use draft, posted, void, or cancelled.` } },
+        400
       );
     }
 
     await memoryStore.runAtomic(async (client) => {
-      if (body.docDate) doc.docDate = body.docDate;
-      if (body.dueDate !== undefined) doc.dueDate = body.dueDate;
-      if (body.docNo) doc.docNo = body.docNo;
-      if (body.partyId) doc.partyId = body.partyId;
-      if (body.status) doc.status = body.status;
-      if (body.amount !== undefined) {
-        doc.total = body.amount;
-        doc.subtotal = Math.round(body.amount * 0.82);
-        doc.taxTotal = Math.round(body.amount * 0.18);
+      if (nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))) {
+        doc.docDate = String(nextDate);
+      }
+      if (body.dueDate !== undefined) doc.dueDate = body.dueDate || undefined;
+      if (nextRefNo && String(nextRefNo).trim()) doc.docNo = String(nextRefNo).trim();
+      if (body.partyId && memoryStore.parties.some((p) => p.id === body.partyId && p.businessId === doc.businessId)) {
+        doc.partyId = body.partyId;
+      } else if (body.partyName && String(body.partyName).trim()) {
+        const cleanParty = String(body.partyName).trim().toLowerCase();
+        const matched = memoryStore.parties.find(
+          (p) => p.businessId === doc.businessId && p.name.toLowerCase() === cleanParty
+        );
+        if (matched) doc.partyId = matched.id;
+      }
+      if (doc.status === 'draft') {
+        if (body.status) doc.status = body.status;
+        if (body.amount !== undefined) {
+          const newTotal = Math.max(0, Math.round(Number(body.amount)));
+          doc.total = newTotal;
+          if (doc.lines && doc.lines.length === 1 && (doc.taxTotal || 0) === 0) {
+            doc.subtotal = newTotal;
+            doc.lines[0].rate = Math.round(newTotal / (doc.lines[0].qty || 1));
+            doc.lines[0].lineTotal = newTotal;
+          } else {
+            doc.subtotal = Math.max(0, newTotal - (doc.taxTotal || 0));
+          }
+        }
       }
       doc.version = Number(doc.version ?? 1) + 1;
-      if (client) await upsertDocumentRel(client, doc as any);
+
+      if (doc.status === 'posted' && nextDate) {
+        if (doc.entryId) {
+          const je = memoryStore.journalEntries.find((j) => j.id === doc.entryId);
+          if (je) je.entryDate = doc.docDate;
+        }
+        for (const mv of memoryStore.stockMovements) {
+          if (mv.documentId === doc.id) mv.movementDate = doc.docDate;
+        }
+      }
+
+      if (client) {
+        await upsertDocumentRel(client, doc as any);
+        if (doc.status === 'posted' && nextDate) {
+          if (doc.entryId) {
+            await client.query(`UPDATE journal_entries SET entry_date = $1 WHERE id = $2`, [doc.docDate, doc.entryId]);
+          }
+          await client.query(`UPDATE stock_movements SET movement_date = $1 WHERE document_id = $2`, [doc.docDate, doc.id]);
+        }
+      }
+
       recordAuditLog({
         businessId: doc.businessId,
         userId: currentUser.id,
         action: 'SUPER_ADMIN_UPDATE_DOCUMENT',
         entity: 'documents',
         entityId: doc.id,
-        details: { id: doc.id, docNo: doc.docNo, updates: body },
+        details: { id: doc.id, docNo: doc.docNo, docDate: doc.docDate, status: doc.status },
         client,
       });
     });
@@ -833,12 +977,21 @@ admin.put('/transactions/:type/:id', async (c) => {
     if (!pay) return c.json({ error: { code: 'NOT_FOUND', message: 'Payment not found' } }, 404);
 
     await memoryStore.runAtomic(async (client) => {
-      if (body.payDate) pay.payDate = body.payDate;
-      if (body.amount !== undefined) pay.amount = body.amount;
+      if (nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))) pay.payDate = String(nextDate);
+      if (body.amount !== undefined) pay.amount = Math.max(0, Math.round(Number(body.amount)));
       if (body.partyId) pay.partyId = body.partyId;
-      if (body.reference !== undefined) pay.reference = body.reference;
+      if (nextRefNo !== undefined) pay.reference = String(nextRefNo).trim();
       if (body.mode) pay.mode = body.mode;
-      if (client) await insertPaymentRel(client, pay);
+      if (client) {
+        await insertPaymentRel(client, pay);
+        if (nextDate && pay.entryId) {
+          await client.query(`UPDATE journal_entries SET entry_date = $1 WHERE id = $2`, [pay.payDate, pay.entryId]);
+        }
+      }
+      if (nextDate && pay.entryId) {
+        const je = memoryStore.journalEntries.find((j) => j.id === pay.entryId);
+        if (je) je.entryDate = pay.payDate;
+      }
 
       recordAuditLog({
         businessId: pay.businessId,
@@ -846,7 +999,7 @@ admin.put('/transactions/:type/:id', async (c) => {
         action: 'SUPER_ADMIN_UPDATE_PAYMENT',
         entity: 'payments',
         entityId: pay.id,
-        details: { id: pay.id, updates: body },
+        details: { id: pay.id, payDate: pay.payDate, updates: body },
         client,
       });
     });
@@ -858,14 +1011,14 @@ admin.put('/transactions/:type/:id', async (c) => {
     if (!ch) return c.json({ error: { code: 'NOT_FOUND', message: 'Cheque not found' } }, 404);
 
     await memoryStore.runAtomic(async (client) => {
-      if (body.chequeNumber) ch.chequeNo = body.chequeNumber;
-      if (body.chequeNo) ch.chequeNo = body.chequeNo;
-      if (body.chequeDate) ch.chequeDate = body.chequeDate;
-      if (body.amount !== undefined) ch.amount = body.amount;
+      if (nextRefNo && String(nextRefNo).trim()) ch.chequeNo = String(nextRefNo).trim();
+      if (nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))) ch.chequeDate = String(nextDate);
+      if (body.amount !== undefined) ch.amount = Math.max(0, Math.round(Number(body.amount)));
       if (body.status) ch.status = body.status;
       if (body.bankName) ch.bankName = body.bankName;
       if (body.notes !== undefined) ch.remarks = body.notes;
       if (body.remarks !== undefined) ch.remarks = body.remarks;
+      if (body.narration !== undefined && body.remarks === undefined && body.notes === undefined) ch.remarks = body.narration;
       ch.version = Number(ch.version ?? 1) + 1;
       if (client) await upsertChequeRel(client, ch);
 
@@ -875,7 +1028,7 @@ admin.put('/transactions/:type/:id', async (c) => {
         action: 'SUPER_ADMIN_UPDATE_CHEQUE',
         entity: 'cheques',
         entityId: ch.id,
-        details: { id: ch.id, updates: body },
+        details: { id: ch.id, chequeDate: ch.chequeDate, status: ch.status },
         client,
       });
     });
@@ -885,10 +1038,32 @@ admin.put('/transactions/:type/:id', async (c) => {
   if (type === 'journal') {
     const j = memoryStore.journalEntries.find((item) => item.id === id);
     if (!j) return c.json({ error: { code: 'NOT_FOUND', message: 'Journal entry not found' } }, 404);
-    return c.json(
-      { error: { code: 'IMMUTABLE_JOURNAL', message: 'Posted journal entries cannot be edited directly. Use /api/v1/journal/:id/void instead.' } },
-      403
-    );
+    if (body.status === 'void' && !j.isVoid) {
+      return c.json(
+        { error: { code: 'IMMUTABLE_JOURNAL', message: 'To reverse a journal entry, use Void / Reversal in Journal Entries.' } },
+        403
+      );
+    }
+    await memoryStore.runAtomic(async (client) => {
+      if (nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))) j.entryDate = String(nextDate);
+      if (body.narration !== undefined) j.narration = String(body.narration).trim();
+      if (client) {
+        await client.query(
+          `UPDATE journal_entries SET entry_date = $1, narration = $2 WHERE id = $3`,
+          [j.entryDate, j.narration || null, j.id]
+        );
+      }
+      recordAuditLog({
+        businessId: j.businessId,
+        userId: currentUser.id,
+        action: 'SUPER_ADMIN_UPDATE_JOURNAL',
+        entity: 'journal_entries',
+        entityId: j.id,
+        details: { entryNo: j.entryNo, entryDate: j.entryDate },
+        client,
+      });
+    });
+    return c.json({ success: true, transaction: j });
   }
 
   return c.json({ error: { code: 'INVALID_TYPE', message: `Unknown transaction type: ${type}` } }, 400);
@@ -900,7 +1075,7 @@ admin.delete('/transactions/:type/:id', async (c) => {
   const id = c.req.param('id');
   const currentUser = c.get('user');
 
-  if (type === 'sales_invoice' || type === 'purchase_bill' || type === 'document') {
+  if (type === 'sales_invoice' || type === 'purchase_bill' || type === 'credit_note' || type === 'debit_note' || type === 'document') {
     const idx = memoryStore.documents.findIndex((d) => d.id === id);
     if (idx === -1) return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
     const doc = memoryStore.documents[idx];

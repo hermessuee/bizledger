@@ -58,6 +58,7 @@ export default function BillsPage() {
   // Purchase Bill Modal state
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [editingDocId, setEditingDocId] = useState<string | null>(null);
+  const [editingDocStatus, setEditingDocStatus] = useState<string>('draft');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -324,6 +325,7 @@ export default function BillsPage() {
 
   const resetForm = () => {
     setEditingDocId(null);
+    setEditingDocStatus('draft');
     setIsFixedRate(false);
     setAutoFillVendor(true);
     setAutoFillDate(true);
@@ -357,6 +359,7 @@ export default function BillsPage() {
       return;
     }
     setEditingDocId(doc.id);
+    setEditingDocStatus(doc.status || 'draft');
     setTargetBusinessId(doc.businessId || '');
     setPlaceOfSupply(doc.placeOfSupply || business?.stateCode || '32');
     setDueDate(doc.dueDate || '');
@@ -484,7 +487,7 @@ export default function BillsPage() {
         };
 
         await api.put(`/api/v1/documents/${editingDocId}`, payload);
-        if (finalizeAndLock) {
+        if (finalizeAndLock && editingDocStatus !== 'posted') {
           await api.post(`/api/v1/documents/${editingDocId}/post`);
         }
       } else {

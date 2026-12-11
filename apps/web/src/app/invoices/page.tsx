@@ -62,6 +62,7 @@ export default function InvoicesPage() {
   // Invoice Modal
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [editingDocId, setEditingDocId] = useState<string | null>(null);
+  const [editingDocStatus, setEditingDocStatus] = useState<string>('draft');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -397,6 +398,7 @@ export default function InvoicesPage() {
 
   const resetForm = () => {
     setEditingDocId(null);
+    setEditingDocStatus('draft');
     setIsFixedRate(false);
     setAutoFillParty(true);
     setAutoFillDate(true);
@@ -433,6 +435,7 @@ export default function InvoicesPage() {
       return;
     }
     setEditingDocId(doc.id);
+    setEditingDocStatus(doc.status || 'draft');
     setTargetBusinessId(doc.businessId || '');
     setPlaceOfSupply(doc.placeOfSupply || business?.stateCode || '32');
     setDueDate(doc.dueDate || '');
@@ -568,7 +571,7 @@ export default function InvoicesPage() {
         };
 
         await api.put(`/api/v1/documents/${editingDocId}`, payload);
-        if (finalizeAndLock) {
+        if (finalizeAndLock && editingDocStatus !== 'posted') {
           await api.post(`/api/v1/documents/${editingDocId}/post`);
         }
       } else {
