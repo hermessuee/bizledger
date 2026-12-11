@@ -154,22 +154,44 @@ export async function loadRelationalSnapshot(pool: Pool) {
     createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
   }));
 
-  const users = userRes.rows.map((r: any) => ({
-    id: r.id,
-    businessId: r.business_id || 'all',
-    name: r.name,
-    email: r.email,
-    username: r.username,
-    passwordHash: r.password_hash,
-    role: r.role as Role,
-    isActive: r.is_active !== false,
-    mustChangePassword: Boolean(r.must_change_password),
-    failedAttempts: Number(r.failed_attempts || 0),
-    lockedUntil: r.locked_until ? new Date(r.locked_until) : null,
-    lastLoginAt: r.last_login_at ? new Date(r.last_login_at).toISOString() : null,
-    createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
-    permissions: r.permissions && Object.keys(r.permissions).length > 0 ? r.permissions : allPerms,
-  }));
+  const users = userRes.rows.map((r: any) => {
+    const rawPerms = r.permissions && Object.keys(r.permissions).length > 0 ? { ...r.permissions } : { ...allPerms };
+    const parentFallbacks: Record<string, string> = {
+      sales_orders: 'sales_invoices',
+      purchase_orders: 'purchase_bills',
+      inventory_ops: 'items',
+      fixed_assets: 'journal',
+      gst_compliance: 'gst',
+      distribution: 'sales_invoices',
+      enterprise_admin: 'settings',
+      hr_crm_mfg: 'customers',
+    };
+    for (const [childKey, parentKey] of Object.entries(parentFallbacks)) {
+      if (!rawPerms[childKey] && rawPerms[parentKey]) {
+        rawPerms[childKey] = { ...rawPerms[parentKey] };
+      }
+    }
+    return {
+      id: r.id,
+      businessId: r.business_id || 'all',
+      branchId: r.branch_id || null,
+      name: r.name,
+      email: r.email,
+      username: r.username,
+      passwordHash: r.password_hash,
+      role: r.role as Role,
+      isActive: r.is_active !== false,
+      mustChangePassword: Boolean(r.must_change_password),
+      failedAttempts: Number(r.failed_attempts || 0),
+      lockedUntil: r.locked_until ? new Date(r.locked_until) : null,
+      lastLoginAt: r.last_login_at ? new Date(r.last_login_at).toISOString() : null,
+      createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+      totpSecret: r.totp_secret || null,
+      totpEnabled: Boolean(r.totp_enabled),
+      recoveryCodes: Array.isArray(r.recovery_codes) ? r.recovery_codes : [],
+      permissions: rawPerms,
+    };
+  });
 
   const accounts: Account[] = acctRes.rows.map((r: any) => ({
     id: r.id,

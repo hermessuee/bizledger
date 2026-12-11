@@ -30,6 +30,11 @@ import {
   upsertAccountRel,
   upsertUserRel,
 } from './db-relational';
+import {
+  EnterpriseSnapshot,
+  createEmptyEnterpriseState,
+  loadEnterpriseSnapshot,
+} from './db-enterprise';
 
 // In-memory data store backed by relational Neon PostgreSQL persistence
 export class MemoryStore {
@@ -108,6 +113,7 @@ export class MemoryStore {
   users: Array<{
     id: string;
     businessId: string;
+    branchId?: string | null;
     name: string;
     email: string;
     username: string;
@@ -119,6 +125,9 @@ export class MemoryStore {
     lockedUntil: Date | null;
     lastLoginAt: string | null;
     createdAt: string;
+    totpSecret?: string | null;
+    totpEnabled?: boolean;
+    recoveryCodes?: string[];
     permissions: Record<MenuKey, {
       canView: boolean;
       canCreate: boolean;
@@ -228,6 +237,7 @@ export class MemoryStore {
   bankStatementLines: BankStatementLine[] = [];
   warehouses: Warehouse[] = [];
   itemWarehouseStock: ItemWarehouseStock[] = [];
+  enterprise: EnterpriseSnapshot = createEmptyEnterpriseState();
 
   docCounters: Record<string, number> = {};
 
@@ -327,6 +337,8 @@ export class MemoryStore {
       { id: 'a0000001-0000-0000-0000-000000000006', businessId: this.business.id, code: '1051', name: 'Input SGST', type: 'asset', isSystem: true, isActive: true },
       { id: 'a0000001-0000-0000-0000-000000000007', businessId: this.business.id, code: '1052', name: 'Input IGST', type: 'asset', isSystem: true, isActive: true },
       { id: 'a0000001-0000-0000-0000-000000000008', businessId: this.business.id, code: '1060', name: 'Inventory', type: 'asset', isSystem: true, isActive: true },
+      { id: 'a0000001-0000-0000-0000-000000000009', businessId: this.business.id, code: '1070', name: 'Fixed Assets', type: 'asset', isSystem: true, isActive: true },
+      { id: 'a0000001-0000-0000-0000-000000000010', businessId: this.business.id, code: '1080', name: 'Accumulated Depreciation', type: 'asset', isSystem: true, isActive: true },
 
       { id: 'b0000001-0000-0000-0000-000000000001', businessId: this.business.id, code: '2010', name: 'Accounts Payable (Sundry Creditors)', type: 'liability', isSystem: true, isActive: true },
       { id: 'b0000001-0000-0000-0000-000000000002', businessId: this.business.id, code: '2020', name: 'Cheques Issued Clearing Account', type: 'liability', isSystem: true, isActive: true },
@@ -334,6 +346,8 @@ export class MemoryStore {
       { id: 'b0000001-0000-0000-0000-000000000004', businessId: this.business.id, code: '2031', name: 'Output SGST', type: 'liability', isSystem: true, isActive: true },
       { id: 'b0000001-0000-0000-0000-000000000005', businessId: this.business.id, code: '2032', name: 'Output IGST', type: 'liability', isSystem: true, isActive: true },
       { id: 'b0000001-0000-0000-0000-000000000006', businessId: this.business.id, code: '2040', name: 'TDS Payable', type: 'liability', isSystem: true, isActive: true },
+      { id: 'b0000001-0000-0000-0000-000000000007', businessId: this.business.id, code: '1090', name: 'Unbilled GRN Accrual', type: 'liability', isSystem: true, isActive: true },
+      { id: 'b0000001-0000-0000-0000-000000000008', businessId: this.business.id, code: '2050', name: 'TCS / RCM Payable', type: 'liability', isSystem: true, isActive: true },
 
       { id: 'c0000001-0000-0000-0000-000000000001', businessId: this.business.id, code: '3010', name: 'Owner Capital', type: 'equity', isSystem: true, isActive: true },
       { id: 'c0000001-0000-0000-0000-000000000002', businessId: this.business.id, code: '3020', name: 'Retained Earnings', type: 'equity', isSystem: true, isActive: true },
@@ -349,6 +363,8 @@ export class MemoryStore {
       { id: 'e0000001-0000-0000-0000-000000000005', businessId: this.business.id, code: '5050', name: 'Round Off Expense / Adjustment', type: 'expense', isSystem: true, isActive: true },
       { id: 'e0000001-0000-0000-0000-000000000006', businessId: this.business.id, code: '5060', name: 'Cost of Goods Sold (COGS)', type: 'expense', isSystem: true, isActive: true },
       { id: 'e0000001-0000-0000-0000-000000000007', businessId: this.business.id, code: '5070', name: 'Inventory Adjustment / Shrinkage', type: 'expense', isSystem: true, isActive: true },
+      { id: 'e0000001-0000-0000-0000-000000000008', businessId: this.business.id, code: '5080', name: 'Depreciation Expense', type: 'expense', isSystem: true, isActive: true },
+      { id: 'e0000001-0000-0000-0000-000000000009', businessId: this.business.id, code: '5090', name: 'Payroll & Benefits Expense', type: 'expense', isSystem: true, isActive: true },
     ];
 
     // Seed default warehouses for initial businesses
@@ -1030,6 +1046,8 @@ export class MemoryStore {
       { businessId, code: '1051', name: 'Input SGST', type: 'asset', isSystem: true, isActive: true },
       { businessId, code: '1052', name: 'Input IGST', type: 'asset', isSystem: true, isActive: true },
       { businessId, code: '1060', name: 'Inventory Asset', type: 'asset', isSystem: true, isActive: true },
+      { businessId, code: '1070', name: 'Fixed Assets', type: 'asset', isSystem: true, isActive: true },
+      { businessId, code: '1080', name: 'Accumulated Depreciation', type: 'asset', isSystem: true, isActive: true },
 
       { businessId, code: '2010', name: 'Accounts Payable (Sundry Creditors)', type: 'liability', isSystem: true, isActive: true },
       { businessId, code: '2020', name: 'Cheques Issued Clearing Account', type: 'liability', isSystem: true, isActive: true },
@@ -1037,6 +1055,8 @@ export class MemoryStore {
       { businessId, code: '2031', name: 'Output SGST', type: 'liability', isSystem: true, isActive: true },
       { businessId, code: '2032', name: 'Output IGST', type: 'liability', isSystem: true, isActive: true },
       { businessId, code: '2040', name: 'TDS Payable', type: 'liability', isSystem: true, isActive: true },
+      { businessId, code: '1090', name: 'Unbilled GRN Accrual', type: 'liability', isSystem: true, isActive: true },
+      { businessId, code: '2050', name: 'TCS / RCM Payable', type: 'liability', isSystem: true, isActive: true },
 
       { businessId, code: '3010', name: 'Owner Capital', type: 'equity', isSystem: true, isActive: true },
       { businessId, code: '3020', name: 'Retained Earnings', type: 'equity', isSystem: true, isActive: true },
@@ -1052,6 +1072,8 @@ export class MemoryStore {
       { businessId, code: '5050', name: 'Round Off Expense / Adjustment', type: 'expense', isSystem: true, isActive: true },
       { businessId, code: '5060', name: 'Cost of Goods Sold (COGS)', type: 'expense', isSystem: true, isActive: true },
       { businessId, code: '5070', name: 'Inventory Adjustment / Shrinkage', type: 'expense', isSystem: true, isActive: true },
+      { businessId, code: '5080', name: 'Depreciation Expense', type: 'expense', isSystem: true, isActive: true },
+      { businessId, code: '5090', name: 'Payroll & Benefits Expense', type: 'expense', isSystem: true, isActive: true },
     ];
 
     for (const acc of defaultAccounts) {
@@ -1201,6 +1223,10 @@ export class MemoryStore {
         this.itemWarehouseStock = rel.itemWarehouseStock || [];
         this.docCounters = rel.docCounters;
         this.auditLogs = rel.auditLogs;
+        const ent = await loadEnterpriseSnapshot(pool);
+        if (ent) {
+          this.enterprise = ent;
+        }
         this.isHydrated = true;
         console.log(
           `[MemoryStore] Hydrated from relational PostgreSQL (rev ${this.lastRevision}): ${this.businesses.length} businesses, ${this.parties.length} parties, ${this.items.length} items, ${this.documents.length} documents.`

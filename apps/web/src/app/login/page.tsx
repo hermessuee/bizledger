@@ -21,6 +21,8 @@ export default function LoginPage() {
 
   const [usernameOrEmail, setUsernameOrEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [totpCode, setTotpCode] = useState('');
+  const [needs2fa, setNeeds2fa] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -91,7 +93,12 @@ export default function LoginPage() {
     setLoading(true);
 
     try {
-      await login(usernameOrEmail, password);
+      const res = await login(usernameOrEmail, password, needs2fa ? totpCode : undefined);
+      if (res?.requires2fa) {
+        setNeeds2fa(true);
+        setLoading(false);
+        return;
+      }
       if (
         usernameOrEmail.toLowerCase().includes('anoopsue') ||
         usernameOrEmail.toLowerCase().includes('superadmin')
@@ -231,6 +238,22 @@ export default function LoginPage() {
                     </button>
                   </div>
                 </div>
+
+                {needs2fa && (
+                  <div>
+                    <label className="block text-[11px] font-semibold text-amber-300/90 uppercase tracking-wider mb-1">
+                      2FA Authenticator / Recovery Code
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={totpCode}
+                      onChange={(e) => setTotpCode(e.target.value)}
+                      placeholder="6-digit code or recovery code"
+                      className="block w-full px-3 py-2 glass-input rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 focus:ring-1 focus:ring-amber-400"
+                    />
+                  </div>
+                )}
 
                 {/* Submit Button with smooth animation */}
                 <button

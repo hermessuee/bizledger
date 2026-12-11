@@ -98,11 +98,39 @@ describe.runIf(Boolean(DEV_DB_URL))('Live Neon PostgreSQL (dev-phase1) Relationa
     expect(Array.isArray(whData.warehouses)).toBe(true);
     expect(whData.warehouses.length).toBeGreaterThanOrEqual(1);
 
-    // 8. Clean up the smoke-test item cleanly from Postgres & memory
+    // 8. Verify Enterprise Phases 2–7 relational persistence on dev-phase1 + reload cleanly
+    const brRes = await app.request('/api/v1/enterprise/branches', {
+      method: 'POST',
+      headers: bizHeaders,
+      body: JSON.stringify({ code: `BR-LIVE-${Date.now().toString().slice(-4)}`, name: 'Live Smoke Branch' }),
+    });
+    expect(brRes.status).toBe(201);
+    const createdBranchId = (await brRes.json()).branch.id;
+
+    const ccRes = await app.request('/api/v1/finance-gst/cost-centres', {
+      method: 'POST',
+      headers: bizHeaders,
+      body: JSON.stringify({ code: `CC-LIVE-${Date.now().toString().slice(-4)}`, name: 'Live Cost Centre' }),
+    });
+    expect(ccRes.status).toBe(201);
+    const createdCcId = (await ccRes.json()).costCentre.id;
+
+    const freshStore3 = new MemoryStore();
+    await freshStore3.hydrateFromDatabase(DEV_DB_URL);
+    expect(freshStore3.enterprise.branches.some((b) => b.id === createdBranchId)).toBe(true);
+    expect(freshStore3.enterprise.costCentres.some((c) => c.id === createdCcId)).toBe(true);
+
+    // 9. Clean up the smoke-test branch, cost centre, and item cleanly from Postgres & memory
+    await memoryStore.runAtomic(async (client) => {
+      if (client) {
+        await client.query(`DELETE FROM branches WHERE id = $1`, [createdBranchId]);
+        await client.query(`DELETE FROM cost_centres WHERE id = $1`, [createdCcId]);
+      }
+    });
     const delItemRes = await app.request(`/api/v1/items/${createdItem.id}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${saToken}`, 'X-Business-Id': targetBiz.id },
     });
     expect(delItemRes.status).toBe(200);
-  }, 30000);
+  }, 120000);
 });

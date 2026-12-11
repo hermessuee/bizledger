@@ -19,6 +19,7 @@ export interface Business {
 export interface UserSession {
   id: string;
   businessId: string;
+  branchId?: string | null;
   businessName: string;
   name: string;
   email: string;
@@ -26,6 +27,7 @@ export interface UserSession {
   role: Role;
   isActive: boolean;
   mustChangePassword: boolean;
+  totpEnabled?: boolean;
   permissions: Record<MenuKey, {
     canView: boolean;
     canCreate: boolean;
@@ -187,4 +189,457 @@ export interface ChequeAlertsResponse {
   dueToday: ChequeItem[];
   upcoming: ChequeItem[];
   totalCount: number;
+}
+
+// =========================================================================
+// PHASES 2–7 ENTERPRISE ERP DOMAIN INTERFACES
+// =========================================================================
+
+export interface Branch {
+  id: string;
+  businessId: string;
+  code: string;
+  name: string;
+  gstin?: string | null;
+  address?: string | null;
+  warehouseId?: string | null;
+  isHeadOffice: boolean;
+  isActive: boolean;
+}
+
+export interface OrderLineItem {
+  id: string;
+  itemId?: string | null;
+  description: string;
+  hsnSac?: string | null;
+  unit: string;
+  qty: number;
+  fulfilledQty?: number;
+  freeQty?: number;
+  rate: number; // paise
+  discount?: number;
+  discountPercent?: number;
+  gstRate: number;
+  lineTotal: number;
+  batchId?: string | null;
+}
+
+export type SalesDocKind = 'quotation' | 'proforma' | 'sales_order' | 'pick_list' | 'delivery_challan';
+
+export interface SalesDocument {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  docKind: SalesDocKind;
+  docNo: string;
+  docDate: string;
+  validUntil?: string | null;
+  partyId: string;
+  warehouseId?: string | null;
+  priceListId?: string | null;
+  sourceDocId?: string | null;
+  dseId?: string | null;
+  status: string;
+  approvalStatus: 'pending' | 'approved' | 'rejected';
+  approvedBy?: string | null;
+  subtotal: number;
+  taxTotal: number;
+  total: number;
+  lines: OrderLineItem[];
+  notes?: string | null;
+  createdBy?: string | null;
+  version: number;
+}
+
+export interface StockReservation {
+  id: string;
+  businessId: string;
+  orderId: string;
+  itemId: string;
+  warehouseId?: string | null;
+  batchId?: string | null;
+  qty: number;
+  status: 'active' | 'released' | 'fulfilled';
+  createdAt?: string;
+}
+
+export interface PriceList {
+  id: string;
+  businessId: string;
+  name: string;
+  channel: string;
+  partyId?: string | null;
+  effectiveFrom?: string | null;
+  effectiveTo?: string | null;
+  isActive: boolean;
+  items: Array<{ itemId: string; rate: number; minQty?: number }>;
+}
+
+export interface PromoScheme {
+  id: string;
+  businessId: string;
+  name: string;
+  schemeType: 'slab' | 'free_qty' | 'percent';
+  itemId?: string | null;
+  partyId?: string | null;
+  minQty: number;
+  freeQty: number;
+  discountPercent: number;
+  effectiveFrom?: string | null;
+  effectiveTo?: string | null;
+  isActive: boolean;
+}
+
+export type PurchaseDocKind = 'requisition' | 'rfq' | 'purchase_order' | 'grn';
+
+export interface PurchaseDocument {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  docKind: PurchaseDocKind;
+  docNo: string;
+  docDate: string;
+  expectedDate?: string | null;
+  partyId?: string | null;
+  warehouseId?: string | null;
+  sourceDocId?: string | null;
+  landedCostTotal: number;
+  status: string;
+  approvalStatus: 'pending' | 'approved' | 'rejected';
+  approvedBy?: string | null;
+  subtotal: number;
+  taxTotal: number;
+  total: number;
+  lines: OrderLineItem[];
+  quotes?: Array<{ vendorId: string; vendorName: string; quotedTotal: number; leadDays: number; notes?: string; selected?: boolean }>;
+  notes?: string | null;
+  createdBy?: string | null;
+  version: number;
+}
+
+export interface ItemBatch {
+  id: string;
+  businessId: string;
+  itemId: string;
+  warehouseId: string;
+  batchNo: string;
+  expiryDate?: string | null;
+  mrp: number;
+  purchaseCost: number;
+  salePrice: number;
+  qty: number;
+  reservedQty: number;
+  isQuarantined: boolean;
+  receivedDate: string;
+}
+
+export interface UomConversion {
+  id: string;
+  businessId: string;
+  itemId: string;
+  fromUnit: string;
+  toUnit: string;
+  multiplier: number;
+}
+
+export interface StockCount {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  warehouseId: string;
+  countDate: string;
+  status: 'draft' | 'approved' | 'posted';
+  notes?: string | null;
+  lines: Array<{
+    itemId: string;
+    itemName?: string;
+    batchId?: string | null;
+    systemQty: number;
+    countedQty: number;
+    varianceQty: number;
+    unitCost?: number;
+    varianceValue?: number;
+  }>;
+  varianceJournalId?: string | null;
+}
+
+export interface QuarantineLog {
+  id: string;
+  businessId: string;
+  itemId: string;
+  batchId?: string | null;
+  warehouseId: string;
+  qty: number;
+  action: 'quarantine' | 'write_off' | 'release';
+  reason?: string | null;
+  journalId?: string | null;
+  createdAt: string;
+}
+
+export interface CostCentre {
+  id: string;
+  businessId: string;
+  code: string;
+  name: string;
+  isActive: boolean;
+}
+
+export interface FixedAsset {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  code: string;
+  name: string;
+  category?: string | null;
+  purchaseDate: string;
+  cost: number;
+  salvageValue: number;
+  usefulLifeMonths: number;
+  accumulatedDep: number;
+  lastDepYm?: string | null;
+  location?: string | null;
+  status: 'active' | 'disposed';
+}
+
+export interface BudgetItem {
+  id: string;
+  businessId: string;
+  accountId: string;
+  costCentreId?: string | null;
+  periodYm: string;
+  amount: number;
+}
+
+export interface RecurringTemplate {
+  id: string;
+  businessId: string;
+  name: string;
+  templateType: 'sales_invoice' | 'purchase_bill' | 'journal';
+  frequency: 'monthly' | 'quarterly' | 'yearly';
+  nextRunDate: string;
+  lastRunPeriod?: string | null;
+  partyId?: string | null;
+  payload: any;
+  isActive: boolean;
+}
+
+export interface ExpenseClaim {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  userId: string;
+  claimDate: string;
+  category: string;
+  description: string;
+  amount: number;
+  attachmentRef?: string | null;
+  status: 'pending' | 'approved' | 'rejected' | 'paid';
+  approvedBy?: string | null;
+  journalId?: string | null;
+  paymentId?: string | null;
+}
+
+export interface GstComplianceRecord {
+  id: string;
+  businessId: string;
+  documentId?: string | null;
+  recordType: 'einvoice' | 'ewaybill' | 'gstr2b' | 'tds' | 'tcs' | 'rcm';
+  refNo?: string | null;
+  ackNo?: string | null;
+  irn?: string | null;
+  ewbNo?: string | null;
+  sectionCode?: string | null;
+  ratePercent?: number;
+  taxAmount?: number;
+  status: string;
+  meta?: any;
+  createdAt: string;
+}
+
+export interface ApprovalRule {
+  id: string;
+  businessId: string;
+  module: string;
+  minAmount: number;
+  requiredRole: Role;
+  level: number;
+  isActive: boolean;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  entityType: string;
+  entityId: string;
+  amount: number;
+  requestedBy: string;
+  currentLevel: number;
+  status: 'pending' | 'approved' | 'rejected';
+  decisions: Array<{ level: number; userId: string; decision: 'approved' | 'rejected'; note?: string; decidedAt: string }>;
+}
+
+export interface SalesPerson {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  code: string;
+  name: string;
+  phone?: string | null;
+  territory?: string | null;
+  monthlyTarget: number;
+  isActive: boolean;
+}
+
+export interface RouteItem {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  code: string;
+  name: string;
+  dseId?: string | null;
+  visitDays: string;
+  frequency: string;
+  isActive: boolean;
+}
+
+export interface RetailerRoute {
+  id: string;
+  businessId: string;
+  partyId: string;
+  routeId: string;
+  effectiveFrom: string;
+  effectiveTo?: string | null;
+  sequenceNo: number;
+  isActive: boolean;
+}
+
+export interface DrcpPlan {
+  id: string;
+  businessId: string;
+  planDate: string;
+  routeId: string;
+  dseId?: string | null;
+  maxShops: number;
+  stops: Array<{ partyId: string; partyName: string; sequenceNo: number; latitude?: string | null; longitude?: string | null }>;
+  status: string;
+}
+
+export interface Vehicle {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  regNo: string;
+  driverName?: string | null;
+  capacityKg: number;
+  isActive: boolean;
+}
+
+export interface VanLoad {
+  id: string;
+  businessId: string;
+  loadNo: string;
+  loadDate: string;
+  vehicleId: string;
+  routeId?: string | null;
+  dseId?: string | null;
+  status: 'loaded' | 'dispatched' | 'settled';
+  items: Array<{ itemId: string; itemName: string; loadedQty: number; returnedQty?: number }>;
+  documentIds: string[];
+}
+
+export interface DeliveryRecord {
+  id: string;
+  businessId: string;
+  documentId: string;
+  vanLoadId?: string | null;
+  vehicleId?: string | null;
+  status: 'out_for_delivery' | 'delivered' | 'partial' | 'failed' | 'returned';
+  collectedCash: number;
+  collectedCheque: number;
+  collectedUpi: number;
+  podNote?: string | null;
+  failureReason?: string | null;
+}
+
+export interface CrmLead {
+  id: string;
+  businessId: string;
+  name: string;
+  company?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  stage: 'new' | 'qualified' | 'proposal' | 'won' | 'lost';
+  estimatedValue: number;
+  nextFollowUp?: string | null;
+  notes?: string | null;
+  convertedPartyId?: string | null;
+}
+
+export interface Employee {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  empCode: string;
+  name: string;
+  department?: string | null;
+  designation?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  basicSalary: number;
+  hra: number;
+  deductions: number;
+  leaveBalance: number;
+  isActive: boolean;
+  joinedDate?: string | null;
+}
+
+export interface AttendanceLeave {
+  id: string;
+  businessId: string;
+  employeeId: string;
+  recordType: 'attendance' | 'leave';
+  fromDate: string;
+  toDate: string;
+  days: number;
+  status: string;
+  reason?: string | null;
+  approvedBy?: string | null;
+}
+
+export interface PayrollRun {
+  id: string;
+  businessId: string;
+  periodYm: string;
+  runDate: string;
+  totalGross: number;
+  totalDeductions: number;
+  totalNet: number;
+  payslips: Array<{ employeeId: string; empCode: string; name: string; gross: number; deductions: number; net: number }>;
+  journalId?: string | null;
+  paymentId?: string | null;
+  status: string;
+}
+
+export interface ManufacturingBom {
+  id: string;
+  businessId: string;
+  finishedItemId: string;
+  versionName: string;
+  outputQty: number;
+  components: Array<{ itemId: string; qty: number }>;
+  isActive: boolean;
+}
+
+export interface ProductionOrder {
+  id: string;
+  businessId: string;
+  orderNo: string;
+  bomId: string;
+  warehouseId: string;
+  plannedQty: number;
+  producedQty: number;
+  plannedDate: string;
+  status: 'planned' | 'in_progress' | 'completed' | 'cancelled';
+  journalId?: string | null;
 }

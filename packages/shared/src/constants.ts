@@ -25,6 +25,14 @@ export const MENU_KEYS = [
   'settings',
   'users',
   'audit_log',
+  'sales_orders',
+  'purchase_orders',
+  'inventory_ops',
+  'fixed_assets',
+  'gst_compliance',
+  'distribution',
+  'enterprise_admin',
+  'hr_crm_mfg',
 ] as const;
 export type MenuKey = typeof MENU_KEYS[number];
 
@@ -52,6 +60,14 @@ export const MENU_LABELS: Record<MenuKey, string> = {
   settings: 'Company Settings',
   users: 'User Management',
   audit_log: 'Audit Log',
+  sales_orders: 'Sales Orders & Quotes',
+  purchase_orders: 'Purchase Orders & GRN',
+  inventory_ops: 'Batches, UOM & Counts',
+  fixed_assets: 'Assets, Budgets & Claims',
+  gst_compliance: 'GST E-Invoice, 3B & TDS',
+  distribution: 'DSE, Routes & Delivery',
+  enterprise_admin: 'Branches, Approvals & 2FA',
+  hr_crm_mfg: 'CRM, HR, Payroll & BOM',
 };
 
 export const ITEM_UNITS = [

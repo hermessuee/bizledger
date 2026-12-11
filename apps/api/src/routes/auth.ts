@@ -7,6 +7,8 @@ import { memoryStore } from '../store';
 import { authMiddleware } from '../middleware/auth';
 import { recordAuditLog } from '../audit';
 import { upsertBusinessRel, upsertAccountRel, upsertUserRel } from '../db-relational';
+import { verifyTotpCode } from '../enterprise-utils';
+import { updateUserEnterpriseRel } from '../db-enterprise';
 
 const auth = new Hono<AppContext>();
 const ACCESS_TOKEN_EXPIRY = 15 * 60; // 15 minutes
@@ -76,9 +78,34 @@ auth.post('/login', async (c) => {
     return c.json({ error: { code: 'INVALID_CREDENTIALS', message: 'Invalid username/email or password' } }, 401);
   }
 
-  // Reset failed attempts on success
+  // Reset failed attempts on password success
   user.failedAttempts = 0;
   user.lockedUntil = null;
+
+  // Enforce TOTP 2FA if enabled for this user
+  if (user.totpEnabled && user.totpSecret) {
+    const providedCode = String(body?.totpCode || '').trim();
+    if (!providedCode) {
+      return c.json({
+        requires2fa: true,
+        message: 'Two-factor authentication code required',
+      });
+    }
+    const totpOk = await verifyTotpCode(user.totpSecret, providedCode);
+    if (!totpOk) {
+      const recoveryList = Array.isArray(user.recoveryCodes) ? user.recoveryCodes : [];
+      const recoveryIdx = recoveryList.indexOf(providedCode.toUpperCase());
+      if (recoveryIdx === -1) {
+        return c.json({ error: { code: 'INVALID_2FA_CODE', message: 'Invalid authenticator or recovery code' } }, 401);
+      }
+      recoveryList.splice(recoveryIdx, 1);
+      user.recoveryCodes = recoveryList;
+      await memoryStore.runAtomic(async (client) => {
+        if (client) await updateUserEnterpriseRel(client, user);
+      });
+    }
+  }
+
   user.lastLoginAt = new Date().toISOString();
 
   // Create JWT access token
@@ -144,6 +171,7 @@ auth.post('/login', async (c) => {
     user: {
       id: user.id,
       businessId: user.businessId,
+      branchId: user.branchId || null,
       businessName: business.name,
       name: user.name,
       email: user.email,
@@ -151,6 +179,7 @@ auth.post('/login', async (c) => {
       role: user.role,
       isActive: user.isActive,
       mustChangePassword: user.mustChangePassword,
+      totpEnabled: Boolean(user.totpEnabled),
       permissions: user.permissions,
     },
     business,

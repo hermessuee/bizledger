@@ -8,7 +8,7 @@ interface AuthContextType {
   user: UserSession | null;
   business: any | null;
   loading: boolean;
-  login: (usernameOrEmail: string, password: string) => Promise<void>;
+  login: (usernameOrEmail: string, password: string, totpCode?: string) => Promise<{ requires2fa?: boolean }>;
   logout: () => Promise<void>;
   hasPermission: (menuKey: MenuKey, action?: 'view' | 'create' | 'edit' | 'delete' | 'export') => boolean;
   refreshUser: () => Promise<void>;
@@ -91,13 +91,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     fetchSession();
   }, []);
 
-  const login = async (usernameOrEmail: string, password: string) => {
+  const login = async (usernameOrEmail: string, password: string, totpCode?: string) => {
     // Clear any previous switched context before fresh login
     if (typeof window !== 'undefined') {
       localStorage.removeItem('hermes_active_business_id');
     }
     api.clearCache();
-    const data = await api.post('/api/v1/auth/login', { usernameOrEmail, password });
+    const data = await api.post('/api/v1/auth/login', { usernameOrEmail, password, ...(totpCode ? { totpCode } : {}) });
+    if (data.requires2fa) {
+      return { requires2fa: true };
+    }
     api.setToken(data.accessToken);
     if (typeof window !== 'undefined') {
       localStorage.setItem('bizledger_refresh_token', data.refreshToken);
@@ -110,6 +113,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(data.user);
     setBusiness(data.business);
     setLoading(false);
+    return { requires2fa: false };
   };
 
   const logout = async () => {

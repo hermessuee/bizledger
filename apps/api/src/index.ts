@@ -14,6 +14,13 @@ import { settingsRoute, auditRoute, backupRoute } from './routes/settings';
 import { adminRoutes } from './routes/admin';
 import { importRoutes } from './routes/imports';
 import { bankingRoutes } from './routes/banking';
+import { salesOpsRoutes } from './routes/sales-ops';
+import { purchaseOpsRoutes } from './routes/purchase-ops';
+import { inventoryOpsRoutes } from './routes/inventory-ops';
+import { financeGstRoutes } from './routes/finance-gst';
+import { enterpriseRoutes } from './routes/enterprise';
+import { distributionRoutes } from './routes/distribution';
+import { hrCrmMfgRoutes } from './routes/hr-crm-mfg';
 import { idempotencyMiddleware } from './middleware/idempotency';
 import { memoryStore } from './store';
 import { upsertChequeRel } from './db-relational';
@@ -131,6 +138,13 @@ app.route('/api/v1/backup', backupRoute);
 app.route('/api/v1/admin', adminRoutes);
 app.route('/api/v1/imports', importRoutes);
 app.route('/api/v1/banking', bankingRoutes);
+app.route('/api/v1/sales-ops', salesOpsRoutes);
+app.route('/api/v1/purchase-ops', purchaseOpsRoutes);
+app.route('/api/v1/inventory-ops', inventoryOpsRoutes);
+app.route('/api/v1/finance-gst', financeGstRoutes);
+app.route('/api/v1/enterprise', enterpriseRoutes);
+app.route('/api/v1/distribution', distributionRoutes);
+app.route('/api/v1/hr-crm-mfg', hrCrmMfgRoutes);
 
 export { app };
 
