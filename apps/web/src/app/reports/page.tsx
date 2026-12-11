@@ -35,13 +35,17 @@ import {
   ShoppingBag,
   Tag,
   Percent,
+  Wallet,
+  Clock,
+  Boxes,
+  UserCheck,
 } from 'lucide-react';
 
 export default function ReportsPage() {
   const { business, user } = useAuth();
   const isSuperAdmin = user?.role === 'super_admin';
 
-  const [activeTab, setActiveTab] = useState<'detailed' | 'psr' | 'pnl' | 'tb' | 'bs' | 'gst'>('detailed');
+  const [activeTab, setActiveTab] = useState<'detailed' | 'psr' | 'pnl' | 'tb' | 'bs' | 'gst' | 'cashflow' | 'ageing' | 'stockval' | 'partystmt'>('detailed');
   const [tbData, setTbData] = useState<any>(null);
   const [pnlData, setPnlData] = useState<any>(null);
   const [bsData, setBsData] = useState<any>(null);
@@ -139,10 +143,114 @@ export default function ReportsPage() {
     }
   };
 
+  // Phase 2 Reports State
+  const [cashFlowData, setCashFlowData] = useState<any>(null);
+  const [loadingCashFlow, setLoadingCashFlow] = useState(false);
+  const [ageingKind, setAgeingKind] = useState<'receivable' | 'payable'>('receivable');
+  const [ageingAsOfDate, setAgeingAsOfDate] = useState(new Date().toISOString().split('T')[0]);
+  const [ageingData, setAgeingData] = useState<any>(null);
+  const [loadingAgeing, setLoadingAgeing] = useState(false);
+  const [stockValData, setStockValData] = useState<any>(null);
+  const [loadingStockVal, setLoadingStockVal] = useState(false);
+  const [partiesList, setPartiesList] = useState<any[]>([]);
+  const [selectedPartyId, setSelectedPartyId] = useState('');
+  const [partyStmtData, setPartyStmtData] = useState<any>(null);
+  const [loadingPartyStmt, setLoadingPartyStmt] = useState(false);
+
+  const fetchCashFlowReport = async (override?: { fromDate?: string; toDate?: string; businessId?: string }) => {
+    try {
+      setLoadingCashFlow(true);
+      const params = new URLSearchParams();
+      const fFrom = override?.fromDate !== undefined ? override.fromDate : detailedFilters.fromDate;
+      const fTo = override?.toDate !== undefined ? override.toDate : detailedFilters.toDate;
+      const fBiz = override?.businessId !== undefined ? override.businessId : detailedFilters.businessId;
+      if (fFrom) params.set('fromDate', fFrom);
+      if (fTo) params.set('toDate', fTo);
+      if (fBiz && fBiz !== 'all') params.set('businessId', fBiz);
+      const res = await api.get(`/api/v1/reports/cash-flow?${params.toString()}`);
+      setCashFlowData(res);
+    } catch (err) {
+      console.error('Failed to load cash flow:', err);
+    } finally {
+      setLoadingCashFlow(false);
+    }
+  };
+
+  const fetchAgeingReport = async (override?: { kind?: 'receivable' | 'payable'; asOfDate?: string; businessId?: string }) => {
+    try {
+      setLoadingAgeing(true);
+      const params = new URLSearchParams();
+      params.set('kind', override?.kind || ageingKind);
+      params.set('asOfDate', override?.asOfDate || ageingAsOfDate);
+      const fBiz = override?.businessId !== undefined ? override.businessId : detailedFilters.businessId;
+      if (fBiz && fBiz !== 'all') params.set('businessId', fBiz);
+      const res = await api.get(`/api/v1/reports/ageing?${params.toString()}`);
+      setAgeingData(res);
+    } catch (err) {
+      console.error('Failed to load ageing:', err);
+    } finally {
+      setLoadingAgeing(false);
+    }
+  };
+
+  const fetchStockValuationReport = async (override?: { fromDate?: string; toDate?: string; businessId?: string }) => {
+    try {
+      setLoadingStockVal(true);
+      const params = new URLSearchParams();
+      const fFrom = override?.fromDate !== undefined ? override.fromDate : detailedFilters.fromDate;
+      const fTo = override?.toDate !== undefined ? override.toDate : detailedFilters.toDate;
+      const fBiz = override?.businessId !== undefined ? override.businessId : detailedFilters.businessId;
+      if (fFrom) params.set('fromDate', fFrom);
+      if (fTo) params.set('toDate', fTo);
+      if (fBiz && fBiz !== 'all') params.set('businessId', fBiz);
+      const res = await api.get(`/api/v1/reports/stock-valuation?${params.toString()}`);
+      setStockValData(res);
+    } catch (err) {
+      console.error('Failed to load stock valuation:', err);
+    } finally {
+      setLoadingStockVal(false);
+    }
+  };
+
+  const fetchPartiesForStatement = async () => {
+    try {
+      const res = await api.get('/api/v1/parties');
+      const list = res.parties || [];
+      setPartiesList(list);
+      if (list.length > 0 && !selectedPartyId) {
+        setSelectedPartyId(list[0].id);
+        fetchPartyStatementReport(list[0].id);
+      }
+    } catch {}
+  };
+
+  const fetchPartyStatementReport = async (partyIdOverride?: string, override?: { fromDate?: string; toDate?: string }) => {
+    const pid = partyIdOverride || selectedPartyId;
+    if (!pid) return;
+    try {
+      setLoadingPartyStmt(true);
+      const params = new URLSearchParams();
+      const fFrom = override?.fromDate !== undefined ? override.fromDate : detailedFilters.fromDate;
+      const fTo = override?.toDate !== undefined ? override.toDate : detailedFilters.toDate;
+      if (fFrom) params.set('fromDate', fFrom);
+      if (fTo) params.set('toDate', fTo);
+      const res = await api.get(`/api/v1/reports/party-statement/${encodeURIComponent(pid)}?${params.toString()}`);
+      setPartyStmtData(res);
+    } catch (err) {
+      console.error('Failed to load party statement:', err);
+    } finally {
+      setLoadingPartyStmt(false);
+    }
+  };
+
   useEffect(() => {
     fetchSummaryReports();
     fetchDetailedReport();
     fetchPsrReport();
+    fetchCashFlowReport();
+    fetchAgeingReport();
+    fetchStockValuationReport();
+    fetchPartiesForStatement();
   }, []);
 
   // Update businessId filter when active business in context changes
@@ -151,6 +259,9 @@ export default function ReportsPage() {
       setDetailedFilters((prev) => ({ ...prev, businessId: business.id }));
       fetchDetailedReport({ businessId: business.id });
       fetchPsrReport({ businessId: business.id });
+      fetchCashFlowReport({ businessId: business.id });
+      fetchAgeingReport({ businessId: business.id });
+      fetchStockValuationReport({ businessId: business.id });
     }
   }, [business?.id]);
 
@@ -1691,6 +1802,156 @@ export default function ReportsPage() {
     URL.revokeObjectURL(url);
   };
 
+  const downloadExcelWorkbook = async (sheetName: string, filename: string, headers: string[], rows: (string | number)[][], title: string, subtitle: string) => {
+    const ExcelJSModule = await import('exceljs');
+    const ExcelJS = ExcelJSModule.default || ExcelJSModule;
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet(sheetName, { views: [{ showGridLines: true }] });
+    const lastCol = String.fromCharCode(64 + Math.min(26, headers.length));
+
+    ws.mergeCells(`A1:${lastCol}1`);
+    ws.getCell('A1').value = title;
+    ws.getCell('A1').font = { name: 'Calibri', size: 14, bold: true, color: { argb: 'FFFFFFFF' } };
+    ws.getCell('A1').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
+    ws.getCell('A1').alignment = { horizontal: 'center', vertical: 'middle' };
+    ws.getRow(1).height = 26;
+
+    ws.mergeCells(`A2:${lastCol}2`);
+    ws.getCell('A2').value = subtitle;
+    ws.getCell('A2').font = { name: 'Calibri', size: 10, italic: true };
+    ws.getCell('A2').alignment = { horizontal: 'center', vertical: 'middle' };
+    ws.getRow(2).height = 18;
+
+    const headerRow = ws.addRow(headers);
+    headerRow.height = 22;
+    headerRow.eachCell((cell) => {
+      cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF334155' } };
+      cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    });
+
+    for (const r of rows) {
+      const row = ws.addRow(r);
+      row.eachCell((cell, colIdx) => {
+        cell.font = { name: 'Calibri', size: 10 };
+        if (typeof r[colIdx - 1] === 'number') {
+          cell.numFmt = '#,##0.00';
+          cell.alignment = { horizontal: 'right', vertical: 'middle' };
+        }
+      });
+    }
+
+    headers.forEach((h, i) => {
+      ws.getColumn(i + 1).width = Math.max(14, Math.min(34, h.length + 6));
+    });
+
+    const buffer = await wb.xlsx.writeBuffer();
+    const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.setAttribute('href', url);
+    link.setAttribute('download', filename);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportCashFlowExcel = async () => {
+    if (!cashFlowData) return;
+    const dist = (business?.name || 'Distributor').replace(/[^a-zA-Z0-9]/g, '_');
+    const rows: (string | number)[][] = [
+      ['Opening Cash & Bank Balance', '', cashFlowData.openingBalance / 100],
+      ...cashFlowData.operatingRows.map((r: any) => ['Operating', r.label, r.amount / 100]),
+      ['Net Cash from Operating Activities', '', cashFlowData.netOperating / 100],
+      ...cashFlowData.investingRows.map((r: any) => ['Investing', r.label, r.amount / 100]),
+      ['Net Cash from Investing Activities', '', cashFlowData.netInvesting / 100],
+      ...cashFlowData.financingRows.map((r: any) => ['Financing', r.label, r.amount / 100]),
+      ['Net Cash from Financing Activities', '', cashFlowData.netFinancing / 100],
+      ['Net Increase / (Decrease) in Cash', '', cashFlowData.netCashFlow / 100],
+      ['Closing Cash & Bank Balance', '', cashFlowData.closingBalance / 100],
+    ];
+    await downloadExcelWorkbook(
+      'Cash Flow',
+      `Cash_Flow_Statement_${dist}.xlsx`,
+      ['Section', 'Particulars', 'Amount (INR)'],
+      rows,
+      `${(business?.name || 'HERMES ERP').toUpperCase()} - CASH FLOW STATEMENT`,
+      `Period: ${cashFlowData.period?.fromDate || 'Beginning'} to ${cashFlowData.period?.toDate || 'Present'}`
+    );
+  };
+
+  const handleExportAgeingExcel = async () => {
+    if (!ageingData) return;
+    const dist = (business?.name || 'Distributor').replace(/[^a-zA-Z0-9]/g, '_');
+    const rows: (string | number)[][] = (ageingData.partyRows || []).map((r: any) => [
+      r.partyName,
+      r.current / 100,
+      r.days1to30 / 100,
+      r.days31to60 / 100,
+      r.days61to90 / 100,
+      r.days90plus / 100,
+      r.totalOutstanding / 100,
+    ]);
+    await downloadExcelWorkbook(
+      'Ageing Analysis',
+      `Ageing_${ageingData.kind}_${dist}.xlsx`,
+      ['Party Name', 'Current (INR)', '1-30 Days (INR)', '31-60 Days (INR)', '61-90 Days (INR)', '90+ Days (INR)', 'Total Outstanding (INR)'],
+      rows,
+      `${(business?.name || 'HERMES ERP').toUpperCase()} - ${ageingData.kind.toUpperCase()} AGEING`,
+      `As of Date: ${ageingData.asOfDate}`
+    );
+  };
+
+  const handleExportStockValExcel = async () => {
+    if (!stockValData) return;
+    const dist = (business?.name || 'Distributor').replace(/[^a-zA-Z0-9]/g, '_');
+    const rows: (string | number)[][] = (stockValData.items || []).map((i: any) => [
+      i.skuCode || '-',
+      i.name,
+      i.unit,
+      i.closingQty,
+      i.avgCost / 100,
+      i.closingValue / 100,
+      i.soldQtyPeriod,
+      i.cogsPeriod / 100,
+      i.velocity,
+    ]);
+    await downloadExcelWorkbook(
+      'Stock Valuation',
+      `Stock_Valuation_COGS_${dist}.xlsx`,
+      ['SKU Code', 'Item Name', 'Unit', 'On-Hand Qty', 'Avg Cost (INR)', 'Stock Value (INR)', 'Sold Qty', 'COGS (INR)', 'Velocity'],
+      rows,
+      `${(business?.name || 'HERMES ERP').toUpperCase()} - STOCK VALUATION & COGS`,
+      `Period: ${stockValData.period?.fromDate || 'Beginning'} to ${stockValData.period?.toDate || 'Present'}`
+    );
+  };
+
+  const handleExportPartyStmtExcel = async () => {
+    if (!partyStmtData) return;
+    const safeParty = (partyStmtData.party?.name || 'Party').replace(/[^a-zA-Z0-9]/g, '_');
+    const rows: (string | number)[][] = [
+      ['', 'Opening Balance', '', '', 0, 0, partyStmtData.openingBalance / 100],
+      ...(partyStmtData.rows || []).map((r: any) => [
+        r.date,
+        r.voucherNo,
+        r.docType,
+        r.narration,
+        r.debit / 100,
+        r.credit / 100,
+        r.runningBalance / 100,
+      ]),
+    ];
+    await downloadExcelWorkbook(
+      'Party Statement',
+      `Party_Statement_${safeParty}.xlsx`,
+      ['Date', 'Voucher #', 'Type', 'Narration', 'Debit (INR)', 'Credit (INR)', 'Running Balance (INR)'],
+      rows,
+      `${(business?.name || 'HERMES ERP').toUpperCase()} - STATEMENT OF ACCOUNT (${partyStmtData.party?.name})`,
+      `Closing Balance: Rs. ${(partyStmtData.closingBalance / 100).toFixed(2)}`
+    );
+  };
+
   const currentDistributor = detailedData?.distributor || business;
 
   return (
@@ -1867,6 +2128,46 @@ export default function ReportsPage() {
                 </button>
               </>
             )}
+
+            {activeTab === 'cashflow' && (
+              <button
+                onClick={handleExportCashFlowExcel}
+                className="inline-flex items-center px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs transition"
+              >
+                <FileSpreadsheet className="w-4 h-4 mr-1.5" />
+                <span>Export Cash Flow (.xlsx)</span>
+              </button>
+            )}
+
+            {activeTab === 'ageing' && (
+              <button
+                onClick={handleExportAgeingExcel}
+                className="inline-flex items-center px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs transition"
+              >
+                <FileSpreadsheet className="w-4 h-4 mr-1.5" />
+                <span>Export Ageing (.xlsx)</span>
+              </button>
+            )}
+
+            {activeTab === 'stockval' && (
+              <button
+                onClick={handleExportStockValExcel}
+                className="inline-flex items-center px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs transition"
+              >
+                <FileSpreadsheet className="w-4 h-4 mr-1.5" />
+                <span>Export Stock Valuation (.xlsx)</span>
+              </button>
+            )}
+
+            {activeTab === 'partystmt' && (
+              <button
+                onClick={handleExportPartyStmtExcel}
+                className="inline-flex items-center px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs transition"
+              >
+                <FileSpreadsheet className="w-4 h-4 mr-1.5" />
+                <span>Export Statement (.xlsx)</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -1937,6 +2238,50 @@ export default function ReportsPage() {
           >
             <FileSpreadsheet className="w-4 h-4" />
             <span>GST Summary & Registers</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('cashflow')}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${
+              activeTab === 'cashflow'
+                ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
+                : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Wallet className="w-4 h-4" />
+            <span>Cash Flow</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('ageing')}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${
+              activeTab === 'ageing'
+                ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
+                : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Clock className="w-4 h-4" />
+            <span>Receivable / Payable Ageing</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('stockval')}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${
+              activeTab === 'stockval'
+                ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
+                : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Boxes className="w-4 h-4" />
+            <span>Stock Valuation & COGS</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('partystmt')}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${
+              activeTab === 'partystmt'
+                ? 'border-b-2 border-blue-600 text-blue-600 font-bold'
+                : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <UserCheck className="w-4 h-4" />
+            <span>Party Statement</span>
           </button>
         </div>
 
@@ -3045,6 +3390,430 @@ export default function ReportsPage() {
                 </table>
               </div>
             </div>
+          </div>
+        )}
+
+        {/* TAB 7: CASH FLOW STATEMENT */}
+        {activeTab === 'cashflow' && (
+          <div className="space-y-5">
+            <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-wrap items-end gap-3 text-xs">
+              <div>
+                <label className="block font-semibold mb-1 text-slate-600">From Date</label>
+                <input
+                  type="date"
+                  value={detailedFilters.fromDate}
+                  onChange={(e) => setDetailedFilters((p) => ({ ...p, fromDate: e.target.value }))}
+                  className="px-3 py-1.5 border rounded-lg bg-white dark:bg-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1 text-slate-600">To Date</label>
+                <input
+                  type="date"
+                  value={detailedFilters.toDate}
+                  onChange={(e) => setDetailedFilters((p) => ({ ...p, toDate: e.target.value }))}
+                  className="px-3 py-1.5 border rounded-lg bg-white dark:bg-slate-800"
+                />
+              </div>
+              <button
+                onClick={() => fetchCashFlowReport()}
+                className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold"
+              >
+                {loadingCashFlow ? 'Loading...' : 'Refresh Cash Flow'}
+              </button>
+            </div>
+
+            {cashFlowData && (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                  <div className="p-4 rounded-xl border bg-white dark:bg-slate-900">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Opening Cash & Bank</div>
+                    <div className="text-lg font-bold font-mono text-slate-800 dark:text-slate-100 mt-1">
+                      ₹ {formatPaise(cashFlowData.openingBalance)}
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-xl border bg-white dark:bg-slate-900">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Net Operating</div>
+                    <div className={`text-lg font-bold font-mono mt-1 ${cashFlowData.netOperating >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                      ₹ {formatPaise(cashFlowData.netOperating)}
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-xl border bg-white dark:bg-slate-900">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Net Investing</div>
+                    <div className={`text-lg font-bold font-mono mt-1 ${cashFlowData.netInvesting >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                      ₹ {formatPaise(cashFlowData.netInvesting)}
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-xl border bg-white dark:bg-slate-900">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Net Financing</div>
+                    <div className={`text-lg font-bold font-mono mt-1 ${cashFlowData.netFinancing >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                      ₹ {formatPaise(cashFlowData.netFinancing)}
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-xl border-2 border-blue-500 bg-blue-50/50 dark:bg-blue-950/30">
+                    <div className="text-[10px] font-bold uppercase text-blue-700 dark:text-blue-300">Closing Cash & Bank</div>
+                    <div className="text-lg font-bold font-mono text-blue-900 dark:text-blue-100 mt-1">
+                      ₹ {formatPaise(cashFlowData.closingBalance)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-800 text-[10px] uppercase font-bold text-slate-500 border-b">
+                      <tr>
+                        <th className="py-2.5 px-4">Activity Section</th>
+                        <th className="py-2.5 px-4">Counterparty / Account</th>
+                        <th className="py-2.5 px-4 text-right">Net Cash Inflow / (Outflow)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {[
+                        { title: 'Operating Activities', rows: cashFlowData.operatingRows, net: cashFlowData.netOperating },
+                        { title: 'Investing Activities', rows: cashFlowData.investingRows, net: cashFlowData.netInvesting },
+                        { title: 'Financing Activities', rows: cashFlowData.financingRows, net: cashFlowData.netFinancing },
+                      ].map((sec) => (
+                        <React.Fragment key={sec.title}>
+                          <tr className="bg-slate-50/70 dark:bg-slate-800/40 font-bold text-slate-700 dark:text-slate-200">
+                            <td className="py-2 px-4" colSpan={2}>{sec.title}</td>
+                            <td className="py-2 px-4 text-right font-mono">₹ {formatPaise(sec.net)}</td>
+                          </tr>
+                          {sec.rows.length === 0 ? (
+                            <tr>
+                              <td className="py-2 px-4 text-slate-400 italic" colSpan={3}>No cash movements in {sec.title}</td>
+                            </tr>
+                          ) : (
+                            sec.rows.map((r: any) => (
+                              <tr key={r.code}>
+                                <td className="py-2 px-4 font-mono text-slate-400">{r.code}</td>
+                                <td className="py-2 px-4">{r.label}</td>
+                                <td className={`py-2 px-4 text-right font-mono font-semibold ${r.amount >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                                  ₹ {formatPaise(r.amount)}
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </React.Fragment>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* TAB 8: OUTSTANDING AGEING */}
+        {activeTab === 'ageing' && (
+          <div className="space-y-5">
+            <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-wrap items-end justify-between gap-3 text-xs">
+              <div className="flex flex-wrap items-end gap-3">
+                <div>
+                  <label className="block font-semibold mb-1 text-slate-600">Ledger Side</label>
+                  <select
+                    value={ageingKind}
+                    onChange={(e) => {
+                      const nextKind = e.target.value as 'receivable' | 'payable';
+                      setAgeingKind(nextKind);
+                      fetchAgeingReport({ kind: nextKind });
+                    }}
+                    className="px-3 py-1.5 border rounded-lg bg-white dark:bg-slate-800 font-bold"
+                  >
+                    <option value="receivable">Accounts Receivable (Customers)</option>
+                    <option value="payable">Accounts Payable (Vendors)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1 text-slate-600">As Of Date</label>
+                  <input
+                    type="date"
+                    value={ageingAsOfDate}
+                    onChange={(e) => setAgeingAsOfDate(e.target.value)}
+                    className="px-3 py-1.5 border rounded-lg bg-white dark:bg-slate-800"
+                  />
+                </div>
+                <button
+                  onClick={() => fetchAgeingReport()}
+                  className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold"
+                >
+                  {loadingAgeing ? 'Computing...' : 'Compute Ageing'}
+                </button>
+              </div>
+              {ageingData && (
+                <div className="font-mono font-bold text-sm text-slate-800 dark:text-slate-100">
+                  Total Outstanding: ₹ {formatPaise(ageingData.totals?.totalOutstanding || 0)}
+                </div>
+              )}
+            </div>
+
+            {ageingData && (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 text-xs">
+                  {[
+                    { label: 'Not Due (Current)', val: ageingData.totals?.current || 0, cls: 'text-emerald-600' },
+                    { label: '1 - 30 Days', val: ageingData.totals?.days1to30 || 0, cls: 'text-blue-600' },
+                    { label: '31 - 60 Days', val: ageingData.totals?.days31to60 || 0, cls: 'text-amber-600' },
+                    { label: '61 - 90 Days', val: ageingData.totals?.days61to90 || 0, cls: 'text-orange-600' },
+                    { label: '90+ Days', val: ageingData.totals?.days90plus || 0, cls: 'text-rose-600' },
+                    { label: 'Total Unpaid', val: ageingData.totals?.totalOutstanding || 0, cls: 'text-slate-900 dark:text-slate-100' },
+                  ].map((b) => (
+                    <div key={b.label} className="p-3.5 rounded-xl border bg-white dark:bg-slate-900">
+                      <div className="text-[10px] font-bold uppercase text-slate-400">{b.label}</div>
+                      <div className={`text-base font-bold font-mono mt-1 ${b.cls}`}>₹ {formatPaise(b.val)}</div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-800 text-[10px] uppercase font-bold text-slate-500 border-b">
+                      <tr>
+                        <th className="py-2.5 px-4">Party Name</th>
+                        <th className="py-2.5 px-3 text-right">Current</th>
+                        <th className="py-2.5 px-3 text-right">1-30 d</th>
+                        <th className="py-2.5 px-3 text-right">31-60 d</th>
+                        <th className="py-2.5 px-3 text-right">61-90 d</th>
+                        <th className="py-2.5 px-3 text-right">90+ d</th>
+                        <th className="py-2.5 px-4 text-right">Total Balance</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {(ageingData.partyRows || []).length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="py-8 text-center text-slate-400">No open unpaid invoices or bills as of {ageingData.asOfDate}.</td>
+                        </tr>
+                      ) : (
+                        ageingData.partyRows.map((p: any) => (
+                          <tr key={p.partyId} className="hover:bg-slate-50/70">
+                            <td className="py-2.5 px-4 font-semibold">{p.partyName}</td>
+                            <td className="py-2.5 px-3 text-right font-mono">₹ {formatPaise(p.current)}</td>
+                            <td className="py-2.5 px-3 text-right font-mono">₹ {formatPaise(p.days1to30)}</td>
+                            <td className="py-2.5 px-3 text-right font-mono">₹ {formatPaise(p.days31to60)}</td>
+                            <td className="py-2.5 px-3 text-right font-mono">₹ {formatPaise(p.days61to90)}</td>
+                            <td className="py-2.5 px-3 text-right font-mono text-rose-600 font-bold">₹ {formatPaise(p.days90plus)}</td>
+                            <td className="py-2.5 px-4 text-right font-mono font-bold">₹ {formatPaise(p.totalOutstanding)}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* TAB 9: STOCK VALUATION & COGS */}
+        {activeTab === 'stockval' && (
+          <div className="space-y-5">
+            <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-wrap items-end gap-3 text-xs">
+              <div>
+                <label className="block font-semibold mb-1 text-slate-600">COGS Period From</label>
+                <input
+                  type="date"
+                  value={detailedFilters.fromDate}
+                  onChange={(e) => setDetailedFilters((p) => ({ ...p, fromDate: e.target.value }))}
+                  className="px-3 py-1.5 border rounded-lg bg-white dark:bg-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1 text-slate-600">COGS Period To</label>
+                <input
+                  type="date"
+                  value={detailedFilters.toDate}
+                  onChange={(e) => setDetailedFilters((p) => ({ ...p, toDate: e.target.value }))}
+                  className="px-3 py-1.5 border rounded-lg bg-white dark:bg-slate-800"
+                />
+              </div>
+              <button
+                onClick={() => fetchStockValuationReport()}
+                className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold"
+              >
+                {loadingStockVal ? 'Loading...' : 'Refresh Valuation'}
+              </button>
+            </div>
+
+            {stockValData && (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 text-xs">
+                  <div className="p-3.5 rounded-xl border bg-white dark:bg-slate-900">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Tracked SKUs</div>
+                    <div className="text-lg font-bold font-mono mt-1">{stockValData.summary?.totalSkus || 0}</div>
+                  </div>
+                  <div className="p-3.5 rounded-xl border bg-white dark:bg-slate-900">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Total Units</div>
+                    <div className="text-lg font-bold font-mono mt-1">{(stockValData.summary?.totalUnits || 0).toLocaleString('en-IN')}</div>
+                  </div>
+                  <div className="p-3.5 rounded-xl border bg-white dark:bg-slate-900">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Closing Stock Value</div>
+                    <div className="text-lg font-bold font-mono text-blue-600 mt-1">₹ {formatPaise(stockValData.summary?.totalStockValue || 0)}</div>
+                  </div>
+                  <div className="p-3.5 rounded-xl border bg-white dark:bg-slate-900">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Period COGS</div>
+                    <div className="text-lg font-bold font-mono text-amber-600 mt-1">₹ {formatPaise(stockValData.summary?.totalCogsPeriod || 0)}</div>
+                  </div>
+                  <div className="p-3.5 rounded-xl border bg-white dark:bg-slate-900">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Low Stock SKUs</div>
+                    <div className="text-lg font-bold font-mono text-rose-600 mt-1">{stockValData.summary?.lowStockCount || 0}</div>
+                  </div>
+                  <div className="p-3.5 rounded-xl border bg-white dark:bg-slate-900">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Expiring (&le;30d)</div>
+                    <div className="text-lg font-bold font-mono text-orange-600 mt-1">{stockValData.summary?.expiringSoonCount || 0}</div>
+                  </div>
+                </div>
+
+                <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-800 text-[10px] uppercase font-bold text-slate-500 border-b">
+                      <tr>
+                        <th className="py-2.5 px-3">SKU</th>
+                        <th className="py-2.5 px-3">Item Name</th>
+                        <th className="py-2.5 px-3 text-right">Stock Qty</th>
+                        <th className="py-2.5 px-3 text-right">Avg Cost (₹)</th>
+                        <th className="py-2.5 px-3 text-right">Stock Value (₹)</th>
+                        <th className="py-2.5 px-3 text-right">Sold Qty</th>
+                        <th className="py-2.5 px-3 text-right">Period COGS (₹)</th>
+                        <th className="py-2.5 px-3 text-center">Velocity</th>
+                        <th className="py-2.5 px-3">Alerts</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {(stockValData.items || []).map((it: any) => (
+                        <tr key={it.id} className="hover:bg-slate-50/70">
+                          <td className="py-2 px-3 font-mono text-[11px]">{it.skuCode || '-'}</td>
+                          <td className="py-2 px-3 font-semibold">{it.name} <span className="text-[10px] text-slate-400">({it.unit})</span></td>
+                          <td className="py-2 px-3 text-right font-mono font-bold">{it.closingQty}</td>
+                          <td className="py-2 px-3 text-right font-mono">₹ {formatPaise(it.avgCost)}</td>
+                          <td className="py-2 px-3 text-right font-mono font-bold text-blue-700 dark:text-blue-300">₹ {formatPaise(it.closingValue)}</td>
+                          <td className="py-2 px-3 text-right font-mono">{it.soldQtyPeriod}</td>
+                          <td className="py-2 px-3 text-right font-mono">₹ {formatPaise(it.cogsPeriod)}</td>
+                          <td className="py-2 px-3 text-center">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                              it.velocity === 'Fast Moving' ? 'bg-emerald-100 text-emerald-800' :
+                              it.velocity === 'Normal' ? 'bg-blue-100 text-blue-800' :
+                              'bg-slate-100 text-slate-500'
+                            }`}>
+                              {it.velocity}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 space-x-1">
+                            {it.isLowStock && <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-bold">Low Stock</span>}
+                            {it.isExpiringSoon && <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">Expiry</span>}
+                            {!it.isLowStock && !it.isExpiringSoon && <span className="text-slate-400 text-[10px]">OK</span>}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* TAB 10: PARTY STATEMENT OF ACCOUNT */}
+        {activeTab === 'partystmt' && (
+          <div className="space-y-5">
+            <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-wrap items-end gap-3 text-xs">
+              <div className="min-w-[240px]">
+                <label className="block font-semibold mb-1 text-slate-600">Select Customer / Vendor</label>
+                <select
+                  value={selectedPartyId}
+                  onChange={(e) => {
+                    setSelectedPartyId(e.target.value);
+                    fetchPartyStatementReport(e.target.value);
+                  }}
+                  className="w-full px-3 py-1.5 border rounded-lg bg-white dark:bg-slate-800 font-semibold"
+                >
+                  <option value="">-- Select Party --</option>
+                  {partiesList.map((p: any) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.kind})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1 text-slate-600">From Date</label>
+                <input
+                  type="date"
+                  value={detailedFilters.fromDate}
+                  onChange={(e) => setDetailedFilters((p) => ({ ...p, fromDate: e.target.value }))}
+                  className="px-3 py-1.5 border rounded-lg bg-white dark:bg-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1 text-slate-600">To Date</label>
+                <input
+                  type="date"
+                  value={detailedFilters.toDate}
+                  onChange={(e) => setDetailedFilters((p) => ({ ...p, toDate: e.target.value }))}
+                  className="px-3 py-1.5 border rounded-lg bg-white dark:bg-slate-800"
+                />
+              </div>
+              <button
+                onClick={() => fetchPartyStatementReport()}
+                className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold"
+              >
+                {loadingPartyStmt ? 'Loading...' : 'Generate Statement'}
+              </button>
+            </div>
+
+            {partyStmtData && (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+                  <div className="p-3.5 rounded-xl border bg-white dark:bg-slate-900">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Opening Balance</div>
+                    <div className="text-lg font-bold font-mono mt-1">₹ {formatPaise(partyStmtData.openingBalance)}</div>
+                  </div>
+                  <div className="p-3.5 rounded-xl border bg-white dark:bg-slate-900">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Total Debit</div>
+                    <div className="text-lg font-bold font-mono text-emerald-700 mt-1">₹ {formatPaise(partyStmtData.totalDebit)}</div>
+                  </div>
+                  <div className="p-3.5 rounded-xl border bg-white dark:bg-slate-900">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Total Credit</div>
+                    <div className="text-lg font-bold font-mono text-rose-700 mt-1">₹ {formatPaise(partyStmtData.totalCredit)}</div>
+                  </div>
+                  <div className="p-3.5 rounded-xl border-2 border-blue-500 bg-blue-50/40 dark:bg-blue-950/30">
+                    <div className="text-[10px] font-bold uppercase text-blue-700 dark:text-blue-300">Closing Balance</div>
+                    <div className="text-lg font-bold font-mono text-blue-900 dark:text-blue-100 mt-1">₹ {formatPaise(partyStmtData.closingBalance)}</div>
+                  </div>
+                </div>
+
+                <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-800 text-[10px] uppercase font-bold text-slate-500 border-b">
+                      <tr>
+                        <th className="py-2.5 px-3">Date</th>
+                        <th className="py-2.5 px-3">Voucher #</th>
+                        <th className="py-2.5 px-3">Type</th>
+                        <th className="py-2.5 px-3">Narration</th>
+                        <th className="py-2.5 px-3 text-right">Debit (₹)</th>
+                        <th className="py-2.5 px-3 text-right">Credit (₹)</th>
+                        <th className="py-2.5 px-4 text-right">Running Balance</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      <tr className="bg-slate-50/60 dark:bg-slate-800/30 font-semibold">
+                        <td className="py-2 px-3" colSpan={6}>Opening Balance</td>
+                        <td className="py-2 px-4 text-right font-mono">₹ {formatPaise(partyStmtData.openingBalance)}</td>
+                      </tr>
+                      {(partyStmtData.rows || []).map((r: any, idx: number) => (
+                        <tr key={idx} className="hover:bg-slate-50/70">
+                          <td className="py-2 px-3 font-mono">{r.date}</td>
+                          <td className="py-2 px-3 font-mono font-semibold text-blue-700 dark:text-blue-300">{r.voucherNo}</td>
+                          <td className="py-2 px-3">{r.docType}</td>
+                          <td className="py-2 px-3 text-slate-600 dark:text-slate-300">{r.narration}</td>
+                          <td className="py-2 px-3 text-right font-mono">{r.debit > 0 ? `₹ ${formatPaise(r.debit)}` : '-'}</td>
+                          <td className="py-2 px-3 text-right font-mono">{r.credit > 0 ? `₹ ${formatPaise(r.credit)}` : '-'}</td>
+                          <td className="py-2 px-4 text-right font-mono font-bold">₹ {formatPaise(r.runningBalance)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
           </div>
         )}
       </div>

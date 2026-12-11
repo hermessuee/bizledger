@@ -18,6 +18,8 @@ import {
   upsertItemRel,
   insertStockMovementRel,
   upsertDocCounterRel,
+  upsertWarehouseRel,
+  upsertItemWarehouseStockRel,
 } from '../db-relational';
 
 const documents = new Hono<AppContext>();
@@ -136,6 +138,10 @@ documents.post(
     }
 
     const docNo = data.docNo || memoryStore.getNextDocNo(data.docType, currentFy);
+    const warehouseId = data.warehouseId || memoryStore.getDefaultWarehouse(targetBusinessId).id;
+    if (data.warehouseId && !memoryStore.warehouses.some((w) => w.id === data.warehouseId && w.businessId === targetBusinessId)) {
+      return c.json({ error: { code: 'FORBIDDEN', message: 'Selected warehouse does not belong to target business.' } }, 403);
+    }
 
     const newDoc: any = {
       id: crypto.randomUUID(),
@@ -145,6 +151,7 @@ documents.post(
       docDate: data.docDate,
       dueDate: data.dueDate,
       partyId: data.partyId,
+      warehouseId,
       placeOfSupply: data.placeOfSupply,
       originalDocId: body.originalDocId || null,
       originalDocNo: body.originalDocNo || null,
@@ -166,6 +173,7 @@ documents.post(
     const prevDocsLen = memoryStore.documents.length;
     const prevJeLen = memoryStore.journalEntries.length;
     const prevStockLen = memoryStore.stockMovements.length;
+    const overrideCreditLimit = Boolean(body.overrideCreditLimit) && (user.role === 'owner' || isSuperAdmin);
 
     try {
       await memoryStore.runAtomic(async (client) => {
@@ -173,7 +181,7 @@ documents.post(
 
         let stockRes: { movements: any[]; updatedItems: any[] } = { movements: [], updatedItems: [] };
         if (body.autoPost) {
-          const postResult = memoryStore.postDocument(newDoc.id, user.id);
+          const postResult = memoryStore.postDocument(newDoc.id, user.id, { overrideCreditLimit });
           // Collect newly created movements linked to this doc
           stockRes.movements = memoryStore.stockMovements.filter((m) => m.documentId === newDoc.id);
           const itemIdSet = new Set(stockRes.movements.map((m) => m.itemId));
@@ -185,11 +193,17 @@ documents.post(
         }
 
         if (client) {
+          const wh = memoryStore.warehouses.find((w) => w.id === warehouseId);
+          if (wh) await upsertWarehouseRel(client, wh);
           const counterKey = `${data.docType}_${currentFy}`;
           await upsertDocCounterRel(client, targetBusinessId, data.docType, currentFy, memoryStore.docCounters[counterKey] || 1);
           await upsertDocumentRel(client, newDoc);
           for (const it of stockRes.updatedItems) await upsertItemRel(client, it);
-          for (const mv of stockRes.movements) await insertStockMovementRel(client, mv);
+          for (const mv of stockRes.movements) {
+            await insertStockMovementRel(client, mv);
+            const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === (mv.warehouseId || warehouseId));
+            if (iws) await upsertItemWarehouseStockRel(client, iws);
+          }
         }
 
         recordAuditLog({
@@ -280,6 +294,7 @@ documents.post(
             : (businessId !== 'all' ? businessId : (memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111'));
           const docNo = data.docNo || memoryStore.getNextDocNo(data.docType, currentFy);
 
+          const warehouseId = data.warehouseId || memoryStore.getDefaultWarehouse(targetBusinessId).id;
           const newDoc: any = {
             id: crypto.randomUUID(),
             businessId: targetBusinessId,
@@ -288,6 +303,7 @@ documents.post(
             docDate: data.docDate,
             dueDate: data.dueDate,
             partyId: data.partyId,
+            warehouseId,
             placeOfSupply: data.placeOfSupply || '32',
             subtotal: data.subtotal,
             taxTotal: data.taxTotal,
@@ -631,16 +647,21 @@ documents.post(
 
     const prevJeLen = memoryStore.journalEntries.length;
     const prevStockLen = memoryStore.stockMovements.length;
+    const overrideCreditLimit = Boolean(body.overrideCreditLimit) && (user.role === 'owner' || isSuperAdmin);
 
     let journalEntry: any = null;
     try {
       await memoryStore.runAtomic(async (client) => {
-        const updatedDoc = memoryStore.postDocument(doc.id, user.id);
+        const updatedDoc = memoryStore.postDocument(doc.id, user.id, { overrideCreditLimit });
         journalEntry = updatedDoc?.entryId
           ? memoryStore.journalEntries.find((j) => j.id === updatedDoc.entryId)
           : null;
 
         if (client) {
+          if (doc.warehouseId) {
+            const wh = memoryStore.warehouses.find((w) => w.id === doc.warehouseId);
+            if (wh) await upsertWarehouseRel(client, wh);
+          }
           if (journalEntry) await insertJournalEntryRel(client, journalEntry);
           await upsertDocumentRel(client, doc, expectedVersion);
           const newMvs = memoryStore.stockMovements.filter((m) => m.documentId === doc.id);
@@ -650,6 +671,10 @@ documents.post(
           }
           for (const mv of newMvs) {
             await insertStockMovementRel(client, mv);
+            if (mv.warehouseId) {
+              const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === mv.warehouseId);
+              if (iws) await upsertItemWarehouseStockRel(client, iws);
+            }
           }
         }
 
@@ -723,7 +748,13 @@ documents.post(
           }
           await upsertDocumentRel(client, doc);
           for (const it of res.updatedItems) await upsertItemRel(client, it);
-          for (const mv of res.stockReversals) await insertStockMovementRel(client, mv);
+          for (const mv of res.stockReversals) {
+            await insertStockMovementRel(client, mv);
+            if (mv.warehouseId) {
+              const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === mv.warehouseId);
+              if (iws) await upsertItemWarehouseStockRel(client, iws);
+            }
+          }
         }
 
         recordAuditLog({

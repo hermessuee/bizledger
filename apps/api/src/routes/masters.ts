@@ -15,6 +15,8 @@ import {
   upsertItemRel,
   upsertAccountRel,
   insertStockMovementRel,
+  upsertWarehouseRel,
+  upsertItemWarehouseStockRel,
 } from '../db-relational';
 
 export const partiesRoute = new Hono<AppContext>();
@@ -114,6 +116,8 @@ partiesRoute.post(
     latitude: body.latitude !== undefined && body.latitude !== null ? String(body.latitude) : null,
     longitude: body.longitude !== undefined && body.longitude !== null ? String(body.longitude) : null,
     discountPercentage: body.discount_percentage !== undefined ? Number(body.discount_percentage) : (body.discountPercentage !== undefined ? Number(body.discountPercentage) : 0),
+    creditLimit: body.creditLimit !== undefined && body.creditLimit !== null ? Math.round(Number(body.creditLimit)) : 0,
+    blockOnCreditLimit: Boolean(body.blockOnCreditLimit),
   };
 
   const parsed = createPartySchema.safeParse(normalizedBody);
@@ -222,6 +226,8 @@ partiesRoute.put(
     if (body.email !== undefined) updatedParty.email = body.email ? body.email.trim() : null;
     if (body.address !== undefined) updatedParty.address = body.address ? body.address.trim() : null;
     if (body.creditDays !== undefined) updatedParty.creditDays = Number(body.creditDays) || 30;
+    if (body.creditLimit !== undefined) updatedParty.creditLimit = Math.max(0, Math.round(Number(body.creditLimit) || 0));
+    if (body.blockOnCreditLimit !== undefined) updatedParty.blockOnCreditLimit = Boolean(body.blockOnCreditLimit);
     if (body.isActive !== undefined) updatedParty.isActive = Boolean(body.isActive);
     if (isSuperAdmin && body.businessId) updatedParty.businessId = body.businessId;
     updatedParty.version = Number(party.version ?? 1) + 1;
@@ -452,6 +458,36 @@ itemsRoute.get('/', requirePermission('items', 'view'), (c) => {
   return c.json({ items: enriched, total, limit: limit ?? total, offset });
 });
 
+itemsRoute.get('/alerts', requirePermission('items', 'view'), (c) => {
+  const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
+
+  const list = isAll ? memoryStore.items : memoryStore.items.filter((i) => i.businessId === businessId);
+  const today = new Date().toISOString().split('T')[0];
+  const soonDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+
+  const lowStockItems = list
+    .filter((i) => i.isActive !== false && Number(i.reorderLevel || 0) > 0 && Number(i.stockQty || 0) <= Number(i.reorderLevel || 0))
+    .map((i) => ({ id: i.id, name: i.name, skuCode: i.skuCode, stockQty: i.stockQty, reorderLevel: i.reorderLevel, unit: i.unit }));
+
+  const expiredItems = list
+    .filter((i) => i.isActive !== false && i.expiryDate && /^\d{4}-\d{2}-\d{2}$/.test(i.expiryDate) && i.expiryDate < today)
+    .map((i) => ({ id: i.id, name: i.name, skuCode: i.skuCode, expiryDate: i.expiryDate, stockQty: i.stockQty, unit: i.unit }));
+
+  const expiringItems = list
+    .filter((i) => i.isActive !== false && i.expiryDate && /^\d{4}-\d{2}-\d{2}$/.test(i.expiryDate) && i.expiryDate >= today && i.expiryDate <= soonDate)
+    .map((i) => ({ id: i.id, name: i.name, skuCode: i.skuCode, expiryDate: i.expiryDate, stockQty: i.stockQty, unit: i.unit }));
+
+  return c.json({
+    lowStockItems,
+    expiredItems,
+    expiringItems,
+    totalAlerts: lowStockItems.length + expiredItems.length + expiringItems.length,
+  });
+});
+
 itemsRoute.get('/stock-ledger', requirePermission('items', 'view'), (c) => {
   const businessId = c.get('businessId');
   const user = c.get('user');
@@ -499,6 +535,7 @@ itemsRoute.post('/', requirePermission('items', 'create'), async (c) => {
     ? Math.round(Number(body.rlp))
     : (body.salePrice !== undefined && body.salePrice !== null ? Math.round(Number(body.salePrice)) : 0);
 
+  const purchasePaise = body.purchasePrice !== undefined && body.purchasePrice !== null ? Math.round(Number(body.purchasePrice)) : 0;
   const normalizedBody = {
     ...body,
     name: (body.sku_name || body.skuName || body.name || '').trim(),
@@ -516,7 +553,10 @@ itemsRoute.post('/', requirePermission('items', 'create'), async (c) => {
     eanCode: body.ean_code || body.eanCode || null,
     unit: (body.Unit || body.unit || 'PCS').trim().toUpperCase(),
     salePrice: salePaise,
-    purchasePrice: body.purchasePrice !== undefined && body.purchasePrice !== null ? Math.round(Number(body.purchasePrice)) : 0,
+    purchasePrice: purchasePaise,
+    avgCost: body.avgCost !== undefined && body.avgCost !== null ? Math.round(Number(body.avgCost)) : purchasePaise,
+    reorderLevel: body.reorderLevel !== undefined && body.reorderLevel !== null ? Number(body.reorderLevel) : 0,
+    trackStock: body.trackStock !== undefined ? Boolean(body.trackStock) : true,
     gstRate: Number(body.GSTRatePercent ?? body.gstRate ?? 0),
     discountPercentage: body.discount_percentage !== undefined ? Number(body.discount_percentage) : (body.discountPercentage !== undefined ? Number(body.discountPercentage) : 0),
     stockQty: Number(body.OpeningStockQty ?? body.stockQty ?? 0),
@@ -535,12 +575,23 @@ itemsRoute.post('/', requirePermission('items', 'create'), async (c) => {
     id: crypto.randomUUID(),
     businessId: targetBusinessId,
     ...parsed.data,
+    avgCost: normalizedBody.avgCost,
+    reorderLevel: normalizedBody.reorderLevel,
     version: 1,
   };
 
+  const defWh = memoryStore.getDefaultWarehouse(targetBusinessId);
+
   await memoryStore.runAtomic(async (client) => {
-    if (client) await upsertItemRel(client, newItem as any);
     memoryStore.items.push(newItem);
+    const iws = memoryStore.adjustWarehouseStock(targetBusinessId, newItem.id, defWh.id, 0);
+    iws.qty = Number(newItem.stockQty || 0);
+
+    if (client) {
+      await upsertWarehouseRel(client, defWh);
+      await upsertItemRel(client, newItem as any);
+      await upsertItemWarehouseStockRel(client, iws);
+    }
 
     if (Number(newItem.stockQty || 0) !== 0) {
       const openingMove: StockMovement = {
@@ -548,10 +599,11 @@ itemsRoute.post('/', requirePermission('items', 'create'), async (c) => {
         businessId: targetBusinessId,
         itemId: newItem.id,
         itemName: newItem.name,
+        warehouseId: defWh.id,
         movementDate: new Date().toISOString().split('T')[0],
         movementType: 'opening',
         qtyDelta: Number(newItem.stockQty),
-        unitCost: Number(newItem.purchasePrice || 0),
+        unitCost: Number(newItem.avgCost ?? newItem.purchasePrice ?? 0),
         balanceAfter: Number(newItem.stockQty),
         reference: 'Opening stock balance',
         createdBy: user.id,
@@ -599,6 +651,13 @@ itemsRoute.post('/:id/adjust-stock', requirePermission('items', 'edit'), async (
     return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}` } }, 403);
   }
 
+  const targetWh = body.warehouseId
+    ? memoryStore.warehouses.find((w) => w.id === body.warehouseId && w.businessId === item.businessId)
+    : memoryStore.getDefaultWarehouse(item.businessId);
+  if (!targetWh) {
+    return c.json({ error: { code: 'FORBIDDEN', message: 'Selected warehouse does not belong to item business' } }, 403);
+  }
+
   const notes = (body.notes || 'Manual stock adjustment').trim();
   const nextQty = Number(item.stockQty || 0) + delta;
 
@@ -607,10 +666,11 @@ itemsRoute.post('/:id/adjust-stock', requirePermission('items', 'edit'), async (
     businessId: item.businessId,
     itemId: item.id,
     itemName: item.name,
+    warehouseId: targetWh.id,
     movementDate,
     movementType: 'adjustment',
     qtyDelta: delta,
-    unitCost: Number(item.purchasePrice || 0),
+    unitCost: Number(item.avgCost ?? item.purchasePrice ?? 0),
     balanceAfter: nextQty,
     reference: notes,
     createdBy: user.id,
@@ -620,8 +680,11 @@ itemsRoute.post('/:id/adjust-stock', requirePermission('items', 'edit'), async (
   await memoryStore.runAtomic(async (client) => {
     item.stockQty = nextQty;
     item.version = Number(item.version ?? 1) + 1;
+    const iws = memoryStore.adjustWarehouseStock(item.businessId, item.id, targetWh.id, delta);
     if (client) {
+      await upsertWarehouseRel(client, targetWh);
       await upsertItemRel(client, item);
+      await upsertItemWarehouseStockRel(client, iws);
       await insertStockMovementRel(client, mv);
     }
     memoryStore.stockMovements.push(mv);
@@ -632,7 +695,7 @@ itemsRoute.post('/:id/adjust-stock', requirePermission('items', 'edit'), async (
       action: 'ADJUST_STOCK',
       entity: 'items',
       entityId: item.id,
-      details: { qtyDelta: delta, balanceAfter: nextQty, notes },
+      details: { qtyDelta: delta, balanceAfter: nextQty, warehouseId: targetWh.id, notes },
       client,
     });
   });
@@ -695,6 +758,9 @@ itemsRoute.put('/:id', requirePermission('items', 'edit'), async (c) => {
     updated.unit = (body.Unit || body.unit || 'PCS').trim().toUpperCase();
   }
   if (body.purchasePrice !== undefined) updated.purchasePrice = Math.round(Number(body.purchasePrice));
+  if (body.avgCost !== undefined) updated.avgCost = Math.max(0, Math.round(Number(body.avgCost)));
+  if (body.reorderLevel !== undefined) updated.reorderLevel = Math.max(0, Number(body.reorderLevel) || 0);
+  if (body.trackStock !== undefined) updated.trackStock = Boolean(body.trackStock);
   if (body.gstRate !== undefined || body.GSTRatePercent !== undefined) {
     updated.gstRate = Number(body.GSTRatePercent ?? body.gstRate ?? 0);
   }
@@ -927,4 +993,189 @@ accountsRoute.post('/', requirePermission('chart_of_accounts', 'create'), async 
   });
 
   return c.json({ account: newAccount }, 201);
+});
+
+// Warehouses & Stock Transfers
+export const warehousesRoute = new Hono<AppContext>();
+warehousesRoute.use('/*', authMiddleware);
+
+warehousesRoute.get('/', requirePermission('items', 'view'), (c) => {
+  const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
+
+  if (!isAll && businessId) {
+    memoryStore.getDefaultWarehouse(businessId);
+  }
+  const warehouses = isAll
+    ? memoryStore.warehouses
+    : memoryStore.warehouses.filter((w) => w.businessId === businessId);
+
+  const stockByWarehouse = memoryStore.itemWarehouseStock
+    .filter((s) => isAll || s.businessId === businessId)
+    .map((s) => {
+      const it = memoryStore.items.find((i) => i.id === s.itemId);
+      const wh = memoryStore.warehouses.find((w) => w.id === s.warehouseId);
+      return {
+        ...s,
+        itemName: it?.name || 'Unknown Item',
+        skuCode: it?.skuCode || null,
+        unit: it?.unit || 'PCS',
+        warehouseName: wh?.name || 'Main Warehouse',
+      };
+    });
+
+  return c.json({ warehouses, stockByWarehouse });
+});
+
+warehousesRoute.post('/', requirePermission('items', 'create'), async (c) => {
+  const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const body = await c.req.json<{ code: string; name: string; address?: string; isDefault?: boolean; businessId?: string }>();
+
+  const targetBusinessId = (isSuperAdmin && body.businessId)
+    ? body.businessId
+    : (businessId !== 'all' ? businessId : memoryStore.businesses[0]?.id);
+  if (!targetBusinessId || !body.code?.trim() || !body.name?.trim()) {
+    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Warehouse code and name are required' } }, 400);
+  }
+
+  const code = body.code.trim().toUpperCase();
+  if (memoryStore.warehouses.some((w) => w.businessId === targetBusinessId && w.code === code)) {
+    return c.json({ error: { code: 'CONFLICT', message: `Warehouse code ${code} already exists` } }, 409);
+  }
+
+  const wh = {
+    id: crypto.randomUUID(),
+    businessId: targetBusinessId,
+    code,
+    name: body.name.trim(),
+    address: body.address?.trim() || null,
+    isDefault: Boolean(body.isDefault),
+    isActive: true,
+    createdAt: new Date().toISOString(),
+  };
+
+  await memoryStore.runAtomic(async (client) => {
+    if (wh.isDefault) {
+      for (const existing of memoryStore.warehouses.filter((w) => w.businessId === targetBusinessId)) {
+        existing.isDefault = false;
+        if (client) await upsertWarehouseRel(client, existing);
+      }
+    }
+    memoryStore.warehouses.push(wh);
+    if (client) await upsertWarehouseRel(client, wh);
+    recordAuditLog({
+      businessId: targetBusinessId,
+      userId: user.id,
+      action: 'CREATE_WAREHOUSE',
+      entity: 'warehouses',
+      entityId: wh.id,
+      details: { code: wh.code, name: wh.name },
+      client,
+    });
+  });
+
+  return c.json({ warehouse: wh }, 201);
+});
+
+warehousesRoute.post('/transfer', requirePermission('items', 'edit'), async (c) => {
+  const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const body = await c.req.json<{
+    itemId: string;
+    fromWarehouseId: string;
+    toWarehouseId: string;
+    qty: number;
+    transferDate?: string;
+    notes?: string;
+  }>();
+
+  const qty = Number(body.qty);
+  if (!body.itemId || !body.fromWarehouseId || !body.toWarehouseId || !Number.isFinite(qty) || qty <= 0) {
+    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Valid itemId, fromWarehouseId, toWarehouseId, and positive qty required' } }, 400);
+  }
+  if (body.fromWarehouseId === body.toWarehouseId) {
+    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Source and destination warehouses must be different' } }, 400);
+  }
+
+  const item = memoryStore.items.find((i) => i.id === body.itemId && (isSuperAdmin || i.businessId === businessId));
+  if (!item) {
+    return c.json({ error: { code: 'NOT_FOUND', message: 'Item not found' } }, 404);
+  }
+
+  const fromWh = memoryStore.warehouses.find((w) => w.id === body.fromWarehouseId && w.businessId === item.businessId);
+  const toWh = memoryStore.warehouses.find((w) => w.id === body.toWarehouseId && w.businessId === item.businessId);
+  if (!fromWh || !toWh) {
+    return c.json({ error: { code: 'FORBIDDEN', message: 'Warehouses must belong to the same business' } }, 403);
+  }
+
+  const transferDate = (body.transferDate || new Date().toISOString().split('T')[0]).trim();
+  const lockedUntil = memoryStore.isDateLocked(item.businessId, transferDate);
+  if (lockedUntil) {
+    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}` } }, 403);
+  }
+
+  const unitCost = Number(item.avgCost ?? item.purchasePrice ?? 0);
+  const ref = body.notes?.trim() || `Transfer ${fromWh.code} -> ${toWh.code}`;
+  const outMv: StockMovement = {
+    id: crypto.randomUUID(),
+    businessId: item.businessId,
+    itemId: item.id,
+    itemName: item.name,
+    warehouseId: fromWh.id,
+    movementDate: transferDate,
+    movementType: 'transfer_out',
+    qtyDelta: -qty,
+    unitCost,
+    balanceAfter: Number(item.stockQty || 0),
+    reference: ref,
+    createdBy: user.id,
+    createdAt: new Date().toISOString(),
+  };
+  const inMv: StockMovement = {
+    id: crypto.randomUUID(),
+    businessId: item.businessId,
+    itemId: item.id,
+    itemName: item.name,
+    warehouseId: toWh.id,
+    movementDate: transferDate,
+    movementType: 'transfer_in',
+    qtyDelta: qty,
+    unitCost,
+    balanceAfter: Number(item.stockQty || 0),
+    reference: ref,
+    createdBy: user.id,
+    createdAt: new Date().toISOString(),
+  };
+
+  await memoryStore.runAtomic(async (client) => {
+    const outStock = memoryStore.adjustWarehouseStock(item.businessId, item.id, fromWh.id, -qty);
+    const inStock = memoryStore.adjustWarehouseStock(item.businessId, item.id, toWh.id, qty);
+    memoryStore.stockMovements.unshift(inMv, outMv);
+
+    if (client) {
+      await upsertWarehouseRel(client, fromWh);
+      await upsertWarehouseRel(client, toWh);
+      await upsertItemWarehouseStockRel(client, outStock);
+      await upsertItemWarehouseStockRel(client, inStock);
+      await insertStockMovementRel(client, outMv);
+      await insertStockMovementRel(client, inMv);
+    }
+
+    recordAuditLog({
+      businessId: item.businessId,
+      userId: user.id,
+      action: 'STOCK_TRANSFER',
+      entity: 'warehouses',
+      entityId: item.id,
+      details: { from: fromWh.code, to: toWh.code, qty, reference: ref },
+      client,
+    });
+  });
+
+  return c.json({ success: true, movements: [outMv, inMv] }, 201);
 });

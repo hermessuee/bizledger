@@ -686,3 +686,336 @@ describe('API Integration & Phase 1 Hardening Workflows', () => {
     expect(persistResult).toBe(false);
   });
 });
+
+describe('Phase 2 Complete Accounting & Inventory Workflows', () => {
+  let token: string;
+
+  it('logs in as owner for Phase 2 verification', async () => {
+    const loginRes = await app.request('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usernameOrEmail: 'admin', password: 'Admin@1234' }),
+    });
+    expect(loginRes.status).toBe(200);
+    token = (await loginRes.json()).accessToken;
+  });
+
+  it('calculates perpetual weighted-average Inventory Asset (1060), COGS (5060), P&L Profit, Balance Sheet balance, and void reversal', async () => {
+    const partiesRes = await app.request('/api/v1/parties', { headers: { Authorization: `Bearer ${token}` } });
+    const { parties } = await partiesRes.json();
+    const customer = parties.find((p: any) => p.kind === 'customer');
+    const vendor = parties.find((p: any) => p.kind === 'vendor');
+
+    // Create zero-opening-stock tracked item so we start cleanly at 0 qty / 0 avgCost
+    const skuRes = await app.request('/api/v1/items', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        name: 'Phase2 Arabica Beans',
+        sku_code: 'P2-COGS-01',
+        unit: 'KG',
+        rlp: 15000, // ₹150
+        purchasePrice: 10000, // ₹100
+        gstRate: 0,
+        OpeningStockQty: 0,
+        reorderLevel: 85,
+        trackStock: true,
+        expiryDate: new Date(Date.now() + 10 * 86400_000).toISOString().split('T')[0], // expires in 10 days
+      }),
+    });
+    expect(skuRes.status).toBe(201);
+    const { item } = await skuRes.json();
+
+    // Purchase 100 KG @ ₹100 = ₹10,000 (1,000,000 paise)
+    const billRes = await app.request('/api/v1/documents', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        docType: 'purchase_bill',
+        docDate: '2026-07-01',
+        partyId: vendor.id,
+        placeOfSupply: '32',
+        subtotal: 1000000,
+        taxTotal: 0,
+        roundOff: 0,
+        total: 1000000,
+        lines: [{
+          itemId: item.id,
+          description: item.name,
+          qty: 100,
+          unit: 'KG',
+          rate: 10000,
+          discount: 0,
+          gstRate: 0,
+          cgst: 0,
+          sgst: 0,
+          igst: 0,
+          lineTotal: 1000000,
+        }],
+      }),
+    });
+    expect(billRes.status).toBe(201);
+    const { document: bill } = await billRes.json();
+    const postBillRes = await app.request(`/api/v1/documents/${bill.id}/post`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(postBillRes.status).toBe(200);
+
+    // Sell 20 KG @ ₹150 = ₹3,000 (300,000 paise) -> COGS should be 20 * ₹100 = ₹2,000 (200,000 paise)
+    const invRes = await app.request('/api/v1/documents', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        docType: 'sales_invoice',
+        docDate: '2026-07-05',
+        dueDate: '2026-07-10',
+        partyId: customer.id,
+        placeOfSupply: '32',
+        subtotal: 300000,
+        taxTotal: 0,
+        roundOff: 0,
+        total: 300000,
+        lines: [{
+          itemId: item.id,
+          description: item.name,
+          qty: 20,
+          unit: 'KG',
+          rate: 15000,
+          discount: 0,
+          gstRate: 0,
+          cgst: 0,
+          sgst: 0,
+          igst: 0,
+          lineTotal: 300000,
+        }],
+      }),
+    });
+    expect(invRes.status).toBe(201);
+    const { document: inv } = await invRes.json();
+    const postInvRes = await app.request(`/api/v1/documents/${inv.id}/post`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(postInvRes.status).toBe(200);
+
+    // Verify P&L: Sales ₹3,000, COGS ₹2,000, Net Profit ₹1,000 (100,000 paise)
+    const pnlRes = await app.request('/api/v1/reports/profit-loss?fromDate=2026-07-01&toDate=2026-07-31', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(pnlRes.status).toBe(200);
+    const pnl = await pnlRes.json();
+    expect(pnl.totalIncome).toBe(300000);
+    expect(pnl.totalExpense).toBe(200000);
+    expect(pnl.netProfit).toBe(100000);
+
+    // Verify Balance Sheet: Inventory Asset (1060) = ₹8,000 (800,000 paise) & balanced
+    const bsRes = await app.request('/api/v1/reports/balance-sheet', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const bs = await bsRes.json();
+    expect(bs.isBalanced).toBe(true);
+    const invAsset = bs.assetRows.find((a: any) => a.code === '1060');
+    expect(invAsset.amount).toBe(800000);
+
+    // Verify alerts detect low-stock (80 <= 85) and near-expiry (10 days <= 30)
+    const alertsRes = await app.request('/api/v1/items/alerts', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const alerts = await alertsRes.json();
+    expect(alerts.lowStockItems.some((a: any) => a.id === item.id)).toBe(true);
+    expect(alerts.expiringItems.some((a: any) => a.id === item.id)).toBe(true);
+
+    // Stock valuation & COGS report check
+    const valRes = await app.request('/api/v1/reports/stock-valuation?fromDate=2026-07-01&toDate=2026-07-31', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const valData = await valRes.json();
+    const row = valData.items.find((x: any) => x.id === item.id);
+    expect(row.closingQty).toBe(80);
+    expect(row.avgCost).toBe(10000);
+    expect(row.closingValue).toBe(800000);
+    expect(row.cogsPeriod).toBe(200000);
+
+    // Multi-warehouse creation + stock transfer (transfer 15 KG from MAIN -> WH2)
+    const whListRes = await app.request('/api/v1/warehouses', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const whList = (await whListRes.json()).warehouses;
+    const mainWh = whList.find((w: any) => w.isDefault) || whList[0];
+
+    const wh2Res = await app.request('/api/v1/warehouses', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ code: 'WH2', name: 'Ernakulam Hub' }),
+    });
+    expect(wh2Res.status).toBe(201);
+    const wh2 = (await wh2Res.json()).warehouse;
+
+    const xferRes = await app.request('/api/v1/warehouses/transfer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        itemId: item.id,
+        fromWarehouseId: mainWh.id,
+        toWarehouseId: wh2.id,
+        qty: 15,
+        notes: 'Branch replenishment',
+      }),
+    });
+    expect(xferRes.status).toBe(201);
+
+    const afterXferWh = await (await app.request('/api/v1/warehouses', { headers: { Authorization: `Bearer ${token}` } })).json();
+    const wh2Stock = afterXferWh.stockByWarehouse.find((s: any) => s.warehouseId === wh2.id && s.itemId === item.id);
+    const mainStock = afterXferWh.stockByWarehouse.find((s: any) => s.warehouseId === mainWh.id && s.itemId === item.id);
+    expect(wh2Stock.qty).toBe(15);
+    expect(mainStock.qty).toBe(65); // 80 - 15
+
+    // Void the sales invoice -> stock back to 100 KG, Inventory Asset back to ₹10,000, COGS back to ₹0
+    const voidRes = await app.request(`/api/v1/documents/${inv.id}/void`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(voidRes.status).toBe(200);
+    const bsAfterVoid = await (await app.request('/api/v1/reports/balance-sheet', { headers: { Authorization: `Bearer ${token}` } })).json();
+    expect(bsAfterVoid.isBalanced).toBe(true);
+    expect(bsAfterVoid.assetRows.find((a: any) => a.code === '1060').amount).toBe(1000000);
+  });
+
+  it('enforces customer creditLimit and overdue blocking with owner override support', async () => {
+    const partyRes = await app.request('/api/v1/parties', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        kind: 'customer',
+        name: 'Strict Credit Retailer',
+        creditDays: 7,
+        creditLimit: 50000, // ₹500
+        blockOnCreditLimit: true,
+      }),
+    });
+    expect(partyRes.status).toBe(201);
+    const { party: creditCust } = await partyRes.json();
+
+    // Try invoice ₹600 (> ₹500 limit) without override -> 403 CREDIT_LIMIT_EXCEEDED
+    const invOverRes = await app.request('/api/v1/documents', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        docType: 'sales_invoice',
+        docDate: '2026-01-01',
+        dueDate: '2026-01-08',
+        partyId: creditCust.id,
+        placeOfSupply: '32',
+        subtotal: 60000,
+        taxTotal: 0,
+        roundOff: 0,
+        total: 60000,
+        lines: [{ description: 'Over Limit Goods', qty: 1, rate: 60000, discount: 0, gstRate: 0, cgst: 0, sgst: 0, igst: 0, lineTotal: 60000 }],
+      }),
+    });
+    const invOver = (await invOverRes.json()).document;
+
+    const blockedPost = await app.request(`/api/v1/documents/${invOver.id}/post`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({}),
+    });
+    expect(blockedPost.status).toBe(403);
+    expect((await blockedPost.json()).error.code).toBe('CREDIT_LIMIT_EXCEEDED');
+
+    // Owner override succeeds
+    const overridePost = await app.request(`/api/v1/documents/${invOver.id}/post`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ overrideCreditLimit: true }),
+    });
+    expect(overridePost.status).toBe(200);
+
+    // Raise creditLimit so subsequent invoice is within limit, then verify past-due invoice still blocks with OVERDUE_INVOICE_BLOCKED
+    const partyUpdateRes = await app.request(`/api/v1/parties/${creditCust.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        name: creditCust.name,
+        creditLimit: 500000,
+        blockOnCreditLimit: true,
+        version: creditCust.version ?? 1,
+      }),
+    });
+    expect(partyUpdateRes.status).toBe(200);
+
+    // Subsequent invoice while past-due invoice exists -> 403 OVERDUE_INVOICE_BLOCKED
+    const inv2Res = await app.request('/api/v1/documents', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        docType: 'sales_invoice',
+        docDate: '2026-07-15',
+        partyId: creditCust.id,
+        placeOfSupply: '32',
+        subtotal: 1000,
+        taxTotal: 0,
+        roundOff: 0,
+        total: 1000,
+        lines: [{ description: 'Small Followup', qty: 1, rate: 1000, discount: 0, gstRate: 0, cgst: 0, sgst: 0, igst: 0, lineTotal: 1000 }],
+      }),
+    });
+    const inv2 = (await inv2Res.json()).document;
+    const overduePost = await app.request(`/api/v1/documents/${inv2.id}/post`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({}),
+    });
+    expect(overduePost.status).toBe(403);
+    expect((await overduePost.json()).error.code).toBe('OVERDUE_INVOICE_BLOCKED');
+
+    // Verify Ageing Report shows the ₹600 overdue receivable in 90+ bucket as of 2026-07-15
+    const ageRes = await app.request('/api/v1/reports/ageing?kind=receivable&asOfDate=2026-07-15', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(ageRes.status).toBe(200);
+    const ageing = await ageRes.json();
+    const custAge = ageing.partyRows.find((r: any) => r.partyId === creditCust.id);
+    expect(custAge.days90plus).toBe(60000);
+
+    // Verify Party Statement shows opening + ₹600 debit
+    const stmtRes = await app.request(`/api/v1/reports/party-statement/${creditCust.id}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(stmtRes.status).toBe(200);
+    const stmt = await stmtRes.json();
+    expect(stmt.closingBalance).toBe(60000);
+  });
+
+  it('reconciles Cash Flow Statement with Cash & Bank accounts and closes Financial Year to Retained Earnings', async () => {
+    // Cash Flow reconciles with Balance Sheet Cash + Bank (1010 + 1020)
+    const cfRes = await app.request('/api/v1/reports/cash-flow?fromDate=2026-01-01&toDate=2026-12-31', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(cfRes.status).toBe(200);
+    const cf = await cfRes.json();
+    expect(cf.closingBalance).toBe(cf.openingBalance + cf.netCashFlow);
+
+    // Close FY up to 2026-12-31 (covers all 2026 transactions & reversals) -> Retained Earnings transfer + Period Lock
+    const closeRes = await app.request('/api/v1/settings/year-close', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ fromDate: '2026-01-01', toDate: '2026-12-31', narration: 'FY Closing Test' }),
+    });
+    expect(closeRes.status).toBe(200);
+    const closed = await closeRes.json();
+    expect(closed.lockedUntilDate).toBe('2026-12-31');
+
+    // Income & Expense net to 0 after closing entry, and Balance Sheet remains balanced!
+    const pnlAfterClose = await (await app.request('/api/v1/reports/profit-loss?fromDate=2026-01-01&toDate=2026-12-31', {
+      headers: { Authorization: `Bearer ${token}` },
+    })).json();
+    expect(pnlAfterClose.netProfit).toBe(0);
+
+    const bsAfterClose = await (await app.request('/api/v1/reports/balance-sheet', {
+      headers: { Authorization: `Bearer ${token}` },
+    })).json();
+    expect(bsAfterClose.isBalanced).toBe(true);
+  });
+});

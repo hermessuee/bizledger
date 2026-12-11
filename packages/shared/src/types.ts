@@ -68,6 +68,8 @@ export interface Party {
   dlExpiryDate?: string | null; // dl_expiry_date
   address?: string | null;
   creditDays: number;
+  creditLimit?: number | null; // paise; 0 or null = unlimited
+  blockOnCreditLimit?: boolean;
   openingBalance: number; // in paise
   currentBalance?: number; // in paise
   discountPercentage?: number | null; // default 0
@@ -98,8 +100,28 @@ export interface Item {
   discountPercentage?: number | null; // default 0
   trackStock: boolean;
   stockQty: number; // OpeningStockQty
+  avgCost?: number; // weighted average cost in paise
+  reorderLevel?: number;
   version?: number;
   isActive?: boolean;
+}
+
+export interface Warehouse {
+  id: string;
+  businessId: string;
+  code: string;
+  name: string;
+  address?: string | null;
+  isDefault: boolean;
+  isActive: boolean;
+  createdAt?: string;
+}
+
+export interface ItemWarehouseStock {
+  businessId: string;
+  itemId: string;
+  warehouseId: string;
+  qty: number;
 }
 
 export interface ChequeItem {
@@ -129,9 +151,10 @@ export interface StockMovement {
   businessId: string;
   itemId: string;
   itemName?: string;
+  warehouseId?: string | null;
   documentId?: string | null;
   documentLineId?: string | null;
-  movementType: 'sale' | 'purchase' | 'sale_return' | 'purchase_return' | 'void_reversal' | 'adjustment' | 'opening';
+  movementType: 'sale' | 'purchase' | 'sale_return' | 'purchase_return' | 'void_reversal' | 'adjustment' | 'opening' | 'transfer_in' | 'transfer_out';
   qtyDelta: number;
   unitCost: number; // paise
   balanceAfter: number;
