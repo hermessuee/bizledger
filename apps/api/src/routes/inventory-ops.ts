@@ -1,0 +1,433 @@
+import { Hono } from 'hono';
+import { AppContext } from '../types';
+import { authMiddleware } from '../middleware/auth';
+import { requirePermission, requireAnyPermission } from '../middleware/permissions';
+import { memoryStore } from '../store';
+import { recordAuditLog } from '../audit';
+import { ItemBatch, UomConversion, StockCount, QuarantineLog } from '@bizledger/shared';
+import {
+  upsertItemBatchRel,
+  upsertUomConversionRel,
+  upsertStockCountRel,
+  insertQuarantineLogRel,
+} from '../db-enterprise';
+import { insertJournalEntryRel } from '../db-relational';
+import {
+  resolveEffectiveBusinessId,
+  getOrCreateDefaultWarehouse,
+  adjustStockAndBatch,
+  allocateFefoBatches,
+  ensureSystemAccount,
+} from '../enterprise-utils';
+
+const inventoryOps = new Hono<AppContext>();
+inventoryOps.use('/*', authMiddleware);
+
+// Batches & Multi-MRP
+inventoryOps.get('/batches', requireAnyPermission([['inventory_ops', 'view'], ['items', 'view']]), (c) => {
+  const businessId = resolveEffectiveBusinessId(c);
+  const itemId = c.req.query('itemId');
+  let batches = memoryStore.enterprise.itemBatches.filter((b) => b.businessId === businessId);
+  if (itemId) batches = batches.filter((b) => b.itemId === itemId);
+  const enriched = batches.map((b) => ({
+    ...b,
+    itemName: memoryStore.items.find((i) => i.id === b.itemId)?.name || 'Item',
+    warehouseName: memoryStore.warehouses.find((w) => w.id === b.warehouseId)?.name || 'Main Warehouse',
+    availableQty: Math.max(0, b.qty - b.reservedQty),
+  }));
+  return c.json({ batches: enriched });
+});
+
+inventoryOps.post('/batches', requireAnyPermission([['inventory_ops', 'create'], ['items', 'edit']]), async (c) => {
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c);
+  const item = memoryStore.items.find((i) => i.id === body.itemId && i.businessId === businessId);
+  if (!item) return c.json({ error: { code: 'ITEM_NOT_FOUND', message: 'Item not found' } }, 404);
+  const whId = body.warehouseId || getOrCreateDefaultWarehouse(businessId).id;
+
+  const batch: ItemBatch = {
+    id: crypto.randomUUID(),
+    businessId,
+    itemId: item.id,
+    warehouseId: whId,
+    batchNo: (body.batchNo || `B-${Date.now().toString().slice(-6)}`).trim(),
+    expiryDate: body.expiryDate || null,
+    mrp: Number(body.mrp || item.mrp || 0),
+    purchaseCost: Number(body.purchaseCost || item.purchasePrice || 0),
+    salePrice: Number(body.salePrice || item.salePrice || 0),
+    qty: 0,
+    reservedQty: 0,
+    isQuarantined: Boolean(body.isQuarantined),
+    receivedDate: body.receivedDate || new Date().toISOString().split('T')[0],
+  };
+  const initQty = Number(body.qty || 0);
+
+  await memoryStore.runAtomic(async (client) => {
+    memoryStore.enterprise.itemBatches.push(batch);
+    if (client) await upsertItemBatchRel(client, batch);
+    if (initQty > 0) {
+      await adjustStockAndBatch({
+        businessId,
+        itemId: item.id,
+        warehouseId: whId,
+        batchId: batch.id,
+        deltaQty: initQty,
+        unitCost: batch.purchaseCost,
+        refType: 'batch_init',
+        refId: batch.id,
+        notes: `Batch ${batch.batchNo} opening stock`,
+        client,
+      });
+    }
+    recordAuditLog({ businessId, userId: c.get('user').id, action: 'BATCH_CREATED', entity: 'item_batches', entityId: batch.id, details: { batchNo: batch.batchNo, mrp: batch.mrp, qty: batch.qty }, client });
+  });
+
+  return c.json({ batch }, 201);
+});
+
+// POST /inventory-ops/allocate-fefo - FIFO/FEFO batch allocation excluding expired/quarantined batches
+inventoryOps.post('/allocate-fefo', requireAnyPermission([['inventory_ops', 'view'], ['sales_orders', 'view'], ['sales_invoices', 'create']]), async (c) => {
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c);
+  const neededQty = Number(body.qty || 0);
+  if (neededQty <= 0) return c.json({ error: { code: 'INVALID_QTY', message: 'qty must be > 0' } }, 400);
+
+  const result = allocateFefoBatches({
+    businessId,
+    itemId: body.itemId,
+    warehouseId: body.warehouseId || null,
+    neededQty,
+    today: body.today || new Date().toISOString().split('T')[0],
+  });
+  return c.json(result);
+});
+
+// UOM Conversions
+inventoryOps.get('/uom-conversions', requirePermission('inventory_ops', 'view'), (c) => {
+  const businessId = resolveEffectiveBusinessId(c);
+  const conversions = memoryStore.enterprise.uomConversions
+    .filter((u) => u.businessId === businessId)
+    .map((u) => ({
+      ...u,
+      itemName: memoryStore.items.find((i) => i.id === u.itemId)?.name || 'Item',
+    }));
+  return c.json({ conversions });
+});
+
+inventoryOps.post('/uom-conversions', requirePermission('inventory_ops', 'create'), async (c) => {
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c);
+  const multiplier = Number(body.multiplier || 1);
+  if (multiplier <= 0) return c.json({ error: { code: 'INVALID_MULTIPLIER', message: 'Multiplier must be > 0' } }, 400);
+  const conv: UomConversion = {
+    id: crypto.randomUUID(),
+    businessId,
+    itemId: body.itemId,
+    fromUnit: (body.fromUnit || 'BOX').trim().toUpperCase(),
+    toUnit: (body.toUnit || 'PCS').trim().toUpperCase(),
+    multiplier,
+  };
+  await memoryStore.runAtomic(async (client) => {
+    const existingIdx = memoryStore.enterprise.uomConversions.findIndex(
+      (u) => u.businessId === businessId && u.itemId === conv.itemId && u.fromUnit === conv.fromUnit && u.toUnit === conv.toUnit
+    );
+    if (existingIdx >= 0) {
+      memoryStore.enterprise.uomConversions[existingIdx].multiplier = multiplier;
+      if (client) await upsertUomConversionRel(client, memoryStore.enterprise.uomConversions[existingIdx]);
+    } else {
+      memoryStore.enterprise.uomConversions.push(conv);
+      if (client) await upsertUomConversionRel(client, conv);
+    }
+  });
+  return c.json({ conversion: conv }, 201);
+});
+
+inventoryOps.get('/uom-convert', requirePermission('inventory_ops', 'view'), (c) => {
+  const businessId = resolveEffectiveBusinessId(c);
+  const itemId = c.req.query('itemId') || '';
+  const fromUnit = (c.req.query('fromUnit') || '').toUpperCase();
+  const toUnit = (c.req.query('toUnit') || '').toUpperCase();
+  const qty = Number(c.req.query('qty') || 0);
+  if (fromUnit === toUnit) return c.json({ convertedQty: qty, multiplier: 1 });
+  const direct = memoryStore.enterprise.uomConversions.find(
+    (u) => u.businessId === businessId && u.itemId === itemId && u.fromUnit === fromUnit && u.toUnit === toUnit
+  );
+  if (direct) return c.json({ convertedQty: Number((qty * direct.multiplier).toFixed(4)), multiplier: direct.multiplier });
+  const reverse = memoryStore.enterprise.uomConversions.find(
+    (u) => u.businessId === businessId && u.itemId === itemId && u.fromUnit === toUnit && u.toUnit === fromUnit
+  );
+  if (reverse) return c.json({ convertedQty: Number((qty / reverse.multiplier).toFixed(4)), multiplier: Number((1 / reverse.multiplier).toFixed(6)) });
+  return c.json({ error: { code: 'CONVERSION_NOT_FOUND', message: `No UOM rule for ${fromUnit} -> ${toUnit}` } }, 404);
+});
+
+// Barcode / UPC / EAN / SKU Lookup
+inventoryOps.get('/barcode-lookup', requireAnyPermission([['inventory_ops', 'view'], ['sales_invoices', 'create'], ['items', 'view']]), (c) => {
+  const businessId = resolveEffectiveBusinessId(c);
+  const code = (c.req.query('code') || '').trim().toLowerCase();
+  if (!code) return c.json({ error: { code: 'EMPTY_CODE', message: 'Barcode or SKU is required' } }, 400);
+
+  const item = memoryStore.items.find(
+    (i) =>
+      i.businessId === businessId &&
+      ((i.upc || '').toLowerCase() === code ||
+        (i.eanCode || '').toLowerCase() === code ||
+        (i.skuCode || '').toLowerCase() === code)
+  );
+  if (item) {
+    const batches = memoryStore.enterprise.itemBatches.filter((b) => b.itemId === item.id && !b.isQuarantined);
+    return c.json({ matchedBy: 'item', item, batches });
+  }
+  const batch = memoryStore.enterprise.itemBatches.find((b) => b.businessId === businessId && b.batchNo.toLowerCase() === code);
+  if (batch) {
+    const parentItem = memoryStore.items.find((i) => i.id === batch.itemId);
+    return c.json({ matchedBy: 'batch', item: parentItem || null, batches: [batch] });
+  }
+  return c.json({ error: { code: 'NOT_FOUND', message: `No item or batch found for code '${code}'` } }, 404);
+});
+
+// Physical Stock Count Verification & Variance GL Posting
+inventoryOps.get('/stock-counts', requirePermission('inventory_ops', 'view'), (c) => {
+  const businessId = resolveEffectiveBusinessId(c);
+  return c.json({
+    stockCounts: memoryStore.enterprise.stockCounts.filter((s) => s.businessId === businessId),
+  });
+});
+
+inventoryOps.post('/stock-counts', requirePermission('inventory_ops', 'create'), async (c) => {
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c);
+  const whId = body.warehouseId || getOrCreateDefaultWarehouse(businessId).id;
+  const countLines = (Array.isArray(body.lines) ? body.lines : []).map((l: any) => {
+    const item = memoryStore.items.find((i) => i.id === l.itemId && i.businessId === businessId);
+    const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === l.itemId && s.warehouseId === whId);
+    const systemQty = l.systemQty !== undefined ? Number(l.systemQty) : (iws?.qty ?? item?.stockQty ?? 0);
+    const countedQty = Number(l.countedQty ?? l.physicalQty ?? 0);
+    const varianceQty = Number((countedQty - systemQty).toFixed(4));
+    const unitCost = Number(l.unitCost ?? item?.purchasePrice ?? 0);
+    return {
+      itemId: l.itemId,
+      itemName: item?.name || 'Item',
+      batchId: l.batchId || null,
+      systemQty,
+      countedQty,
+      varianceQty,
+      unitCost,
+      varianceValue: Math.round(varianceQty * unitCost),
+    };
+  });
+
+  const sc: StockCount = {
+    id: crypto.randomUUID(),
+    businessId,
+    branchId: body.branchId || c.get('user').branchId || null,
+    warehouseId: whId,
+    countDate: body.countDate || new Date().toISOString().split('T')[0],
+    status: 'draft',
+    notes: body.notes || null,
+    lines: countLines,
+    varianceJournalId: null,
+  };
+
+  await memoryStore.runAtomic(async (client) => {
+    memoryStore.enterprise.stockCounts.push(sc);
+    if (client) await upsertStockCountRel(client, sc);
+  });
+
+  return c.json({ stockCount: sc }, 201);
+});
+
+inventoryOps.post('/stock-counts/:id/post', requirePermission('inventory_ops', 'edit'), async (c) => {
+  const id = c.req.param('id');
+  const businessId = resolveEffectiveBusinessId(c);
+  const user = c.get('user');
+  const sc = memoryStore.enterprise.stockCounts.find((s) => s.id === id && s.businessId === businessId);
+  if (!sc) return c.json({ error: { code: 'NOT_FOUND', message: 'Stock count not found' } }, 404);
+  if (sc.status === 'posted') return c.json({ error: { code: 'ALREADY_POSTED', message: 'Stock count already posted' } }, 400);
+
+  await memoryStore.runAtomic(async (client) => {
+    const invAcc = await ensureSystemAccount(businessId, '1060', 'Inventory Asset', 'asset', client);
+    const adjAcc = await ensureSystemAccount(businessId, '5070', 'Inventory Adjustment / Shrinkage', 'expense', client);
+    let netVarianceValue = 0;
+
+    for (const line of sc.lines) {
+      if (line.varianceQty !== 0) {
+        await adjustStockAndBatch({
+          businessId,
+          itemId: line.itemId,
+          warehouseId: sc.warehouseId,
+          batchId: line.batchId || null,
+          deltaQty: line.varianceQty,
+          unitCost: line.unitCost || 0,
+          refType: 'stock_count',
+          refId: sc.id,
+          notes: `Physical Count Variance (${sc.countDate})`,
+          client,
+        });
+        netVarianceValue += Number(line.varianceValue || 0);
+      }
+    }
+
+    if (netVarianceValue !== 0) {
+      const je = memoryStore.createJournalEntry({
+        businessId,
+        entryDate: sc.countDate,
+        narration: `Physical Stock Variance (${sc.countDate})`,
+        sourceType: 'stock_count',
+        sourceId: sc.id,
+        createdBy: user.id,
+        lines: netVarianceValue > 0
+          ? [
+              { accountId: invAcc.id, debit: netVarianceValue, credit: 0 },
+              { accountId: adjAcc.id, debit: 0, credit: netVarianceValue },
+            ]
+          : [
+              { accountId: adjAcc.id, debit: Math.abs(netVarianceValue), credit: 0 },
+              { accountId: invAcc.id, debit: 0, credit: Math.abs(netVarianceValue) },
+            ],
+      });
+      sc.varianceJournalId = je.id;
+      if (client) await insertJournalEntryRel(client, je);
+    }
+
+    sc.status = 'posted';
+    if (client) await upsertStockCountRel(client, sc);
+    recordAuditLog({ businessId, userId: user.id, action: 'STOCK_COUNT_POSTED', entity: 'stock_counts', entityId: sc.id, details: { netVarianceValue }, client });
+  });
+
+  return c.json({ stockCount: sc });
+});
+
+// Damaged / Expired Stock Quarantine & Write-Off
+inventoryOps.get('/quarantine', requirePermission('inventory_ops', 'view'), (c) => {
+  const businessId = resolveEffectiveBusinessId(c);
+  return c.json({ logs: memoryStore.enterprise.quarantineLogs.filter((q) => q.businessId === businessId) });
+});
+
+inventoryOps.post('/quarantine', requirePermission('inventory_ops', 'create'), async (c) => {
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c);
+  const user = c.get('user');
+  const action = (body.action || 'quarantine') as QuarantineLog['action'];
+  const qty = Number(body.qty || 0);
+  if (qty <= 0) return c.json({ error: { code: 'INVALID_QTY', message: 'Qty must be > 0' } }, 400);
+  const whId = body.warehouseId || getOrCreateDefaultWarehouse(businessId).id;
+  const item = memoryStore.items.find((i) => i.id === body.itemId && i.businessId === businessId);
+  if (!item) return c.json({ error: { code: 'ITEM_NOT_FOUND', message: 'Item not found' } }, 404);
+
+  const log = await memoryStore.runAtomic(async (client) => {
+    let journalId: string | null = null;
+    if (body.batchId) {
+      const batch = memoryStore.enterprise.itemBatches.find((b) => b.id === body.batchId && b.businessId === businessId);
+      if (batch) {
+        if (action === 'quarantine') batch.isQuarantined = true;
+        if (action === 'release') batch.isQuarantined = false;
+        if (client) await upsertItemBatchRel(client, batch);
+      }
+    }
+
+    if (action === 'write_off') {
+      await adjustStockAndBatch({
+        businessId,
+        itemId: item.id,
+        warehouseId: whId,
+        batchId: body.batchId || null,
+        deltaQty: -qty,
+        unitCost: item.purchasePrice || 0,
+        refType: 'quarantine_write_off',
+        refId: crypto.randomUUID(),
+        notes: body.reason || 'Damaged / Expired Write-Off',
+        client,
+      });
+      const val = Math.round(qty * (item.purchasePrice || 0));
+      if (val > 0) {
+        const invAcc = await ensureSystemAccount(businessId, '1060', 'Inventory Asset', 'asset', client);
+        const adjAcc = await ensureSystemAccount(businessId, '5070', 'Inventory Adjustment / Shrinkage', 'expense', client);
+        const je = memoryStore.createJournalEntry({
+          businessId,
+          entryDate: body.writeOffDate || new Date().toISOString().split('T')[0],
+          narration: `Quarantine Write-Off: ${item.name} (${qty} ${item.unit})`,
+          sourceType: 'quarantine_write_off',
+          sourceId: item.id,
+          createdBy: user.id,
+          lines: [
+            { accountId: adjAcc.id, debit: val, credit: 0 },
+            { accountId: invAcc.id, debit: 0, credit: val },
+          ],
+        });
+        journalId = je.id;
+        if (client) await insertJournalEntryRel(client, je);
+      }
+    }
+
+    const qLog: QuarantineLog = {
+      id: crypto.randomUUID(),
+      businessId,
+      itemId: item.id,
+      batchId: body.batchId || null,
+      warehouseId: whId,
+      qty,
+      action,
+      reason: body.reason || null,
+      journalId,
+      createdAt: new Date().toISOString(),
+    };
+    memoryStore.enterprise.quarantineLogs.push(qLog);
+    if (client) await insertQuarantineLogRel(client, qLog);
+    return qLog;
+  });
+
+  return c.json({ log }, 201);
+});
+
+// Stock Ageing Report (0-30, 31-60, 61-90, 90+ days reconciled to stock valuation)
+inventoryOps.get('/stock-ageing', requireAnyPermission([['inventory_ops', 'view'], ['reports', 'view']]), (c) => {
+  const businessId = resolveEffectiveBusinessId(c);
+  const asOf = c.req.query('asOf') || new Date().toISOString().split('T')[0];
+  const asOfMs = new Date(asOf).getTime();
+  const buckets: any[] = [];
+  let grandValuation = 0;
+
+  for (const item of memoryStore.items.filter((i) => i.businessId === businessId && i.trackStock)) {
+    const itemBatches = memoryStore.enterprise.itemBatches.filter((b) => b.businessId === businessId && b.itemId === item.id && b.qty > 0);
+    let b0_30 = 0, b31_60 = 0, b61_90 = 0, b90Plus = 0;
+    let valTotal = 0;
+
+    if (itemBatches.length > 0) {
+      for (const bat of itemBatches) {
+        const ageDays = Math.max(0, Math.floor((asOfMs - new Date(bat.receivedDate).getTime()) / 86400000));
+        const val = Math.round(bat.qty * (bat.purchaseCost || item.purchasePrice || 0));
+        valTotal += val;
+        if (ageDays <= 30) b0_30 += bat.qty;
+        else if (ageDays <= 60) b31_60 += bat.qty;
+        else if (ageDays <= 90) b61_90 += bat.qty;
+        else b90Plus += bat.qty;
+      }
+    } else if ((item.stockQty || 0) > 0) {
+      const latestMv = memoryStore.stockMovements.find((m) => m.itemId === item.id && m.qtyDelta > 0);
+      const dt = latestMv ? latestMv.createdAt : asOf;
+      const ageDays = Math.max(0, Math.floor((asOfMs - new Date(dt).getTime()) / 86400000));
+      valTotal = Math.round((item.stockQty || 0) * (item.purchasePrice || 0));
+      if (ageDays <= 30) b0_30 = item.stockQty || 0;
+      else if (ageDays <= 60) b31_60 = item.stockQty || 0;
+      else if (ageDays <= 90) b61_90 = item.stockQty || 0;
+      else b90Plus = item.stockQty || 0;
+    }
+
+    grandValuation += valTotal;
+    buckets.push({
+      itemId: item.id,
+      itemName: item.name,
+      skuCode: item.skuCode || null,
+      totalQty: b0_30 + b31_60 + b61_90 + b90Plus,
+      days0To30: b0_30,
+      days31To60: b31_60,
+      days61To90: b61_90,
+      days90Plus: b90Plus,
+      valuation: valTotal,
+    });
+  }
+
+  return c.json({ asOf, grandValuation, rows: buckets });
+});
+
+export { inventoryOps as inventoryOpsRoutes };
