@@ -13,6 +13,8 @@ import {
   DocumentType,
   StockMovement,
   BankStatementLine,
+  Warehouse,
+  ItemWarehouseStock,
 } from '@bizledger/shared';
 import { hashPassword, verifyPassword, generateRandomHex } from './crypto';
 import { Pool, PoolClient } from '@neondatabase/serverless';
@@ -170,6 +172,7 @@ export class MemoryStore {
     docDate: string;
     dueDate?: string | null;
     partyId: string;
+    warehouseId?: string | null;
     placeOfSupply: string;
     subtotal: number;
     taxTotal: number;
@@ -223,6 +226,8 @@ export class MemoryStore {
 
   stockMovements: StockMovement[] = [];
   bankStatementLines: BankStatementLine[] = [];
+  warehouses: Warehouse[] = [];
+  itemWarehouseStock: ItemWarehouseStock[] = [];
 
   docCounters: Record<string, number> = {};
 
@@ -342,7 +347,20 @@ export class MemoryStore {
       { id: 'e0000001-0000-0000-0000-000000000003', businessId: this.business.id, code: '5030', name: 'Salaries & Wages', type: 'expense', isSystem: false, isActive: true },
       { id: 'e0000001-0000-0000-0000-000000000004', businessId: this.business.id, code: '5040', name: 'Bank Charges', type: 'expense', isSystem: true, isActive: true },
       { id: 'e0000001-0000-0000-0000-000000000005', businessId: this.business.id, code: '5050', name: 'Round Off Expense / Adjustment', type: 'expense', isSystem: true, isActive: true },
+      { id: 'e0000001-0000-0000-0000-000000000006', businessId: this.business.id, code: '5060', name: 'Cost of Goods Sold (COGS)', type: 'expense', isSystem: true, isActive: true },
     ];
+
+    // Seed default warehouses for initial businesses
+    this.warehouses = this.businesses
+      .filter((b) => b.id !== '00000000-0000-0000-0000-000000000000')
+      .map((b) => ({
+        id: crypto.randomUUID(),
+        businessId: b.id,
+        code: 'MAIN',
+        name: 'Main Warehouse',
+        isDefault: true,
+        isActive: true,
+      }));
 
     // 3. Parties
     this.parties = [
@@ -566,14 +584,64 @@ export class MemoryStore {
     return null;
   }
 
-  // Apply stock movements when a document is posted
+  getDefaultWarehouse(businessId: string): Warehouse {
+    let wh = this.warehouses.find((w) => w.businessId === businessId && w.isDefault && w.isActive);
+    if (!wh) {
+      wh = this.warehouses.find((w) => w.businessId === businessId && w.isActive);
+    }
+    if (!wh) {
+      wh = {
+        id: crypto.randomUUID(),
+        businessId,
+        code: 'MAIN',
+        name: 'Main Warehouse',
+        isDefault: true,
+        isActive: true,
+      };
+      this.warehouses.push(wh);
+    }
+    return wh;
+  }
+
+  adjustWarehouseStock(businessId: string, itemId: string, warehouseId: string, delta: number) {
+    let row = this.itemWarehouseStock.find((s) => s.itemId === itemId && s.warehouseId === warehouseId);
+    if (!row) {
+      const item = this.items.find((i) => i.id === itemId);
+      const defWh = this.getDefaultWarehouse(businessId);
+      const initialQty = warehouseId === defWh.id ? Number(item?.stockQty || 0) : 0;
+      row = { businessId, itemId, warehouseId, qty: initialQty };
+      this.itemWarehouseStock.push(row);
+    }
+    row.qty = Number((Number(row.qty || 0) + delta).toFixed(3));
+    return row;
+  }
+
+  getPartyOutstanding(businessId: string, partyId: string): number {
+    const party = this.parties.find((p) => p.id === partyId && p.businessId === businessId);
+    let balance = Number(party?.openingBalance || 0);
+    for (const entry of this.journalEntries) {
+      if (entry.businessId === businessId && !entry.isVoid) {
+        for (const line of entry.lines) {
+          if (line.partyId === partyId) {
+            if (party?.kind === 'vendor') balance += line.credit - line.debit;
+            else balance += line.debit - line.credit;
+          }
+        }
+      }
+    }
+    return balance;
+  }
+
+  // Apply stock movements when a document is posted (updates qty, warehouse qty, and weighted-average cost)
   applyDocumentStockMovements(
     doc: any,
     userId?: string | null
-  ): { movements: StockMovement[]; updatedItems: Item[] } {
+  ): { movements: StockMovement[]; updatedItems: Item[]; totalCogs: number; trackedSubtotal: number } {
     const movements: StockMovement[] = [];
     const updatedItems: Item[] = [];
-    if (!doc || !Array.isArray(doc.lines)) return { movements, updatedItems };
+    let totalCogs = 0;
+    let trackedSubtotal = 0;
+    if (!doc || !Array.isArray(doc.lines)) return { movements, updatedItems, totalCogs, trackedSubtotal };
 
     const signMap: Record<string, { sign: number; type: StockMovement['movementType'] }> = {
       sales_invoice: { sign: -1, type: 'sale' },
@@ -582,7 +650,9 @@ export class MemoryStore {
       debit_note: { sign: -1, type: 'purchase_return' },
     };
     const cfg = signMap[doc.docType];
-    if (!cfg) return { movements, updatedItems };
+    if (!cfg) return { movements, updatedItems, totalCogs, trackedSubtotal };
+
+    const targetWhId = doc.warehouseId || this.getDefaultWarehouse(doc.businessId).id;
 
     for (const line of doc.lines) {
       const qty = Number(line.qty) || 0;
@@ -603,24 +673,44 @@ export class MemoryStore {
 
       if (!item) continue;
 
+      const lineTaxable = Math.max(0, Math.round(Number(line.rate || 0) * qty - Number(line.discount || 0)));
+      const prevQty = Number(item.stockQty) || 0;
+      const prevAvg = Number(item.avgCost ?? item.purchasePrice ?? 0);
+
+      let unitCost = prevAvg || Math.round(Number(line.rate || 0));
+      if (doc.docType === 'purchase_bill') {
+        const purUnitRate = Math.round(lineTaxable / qty);
+        unitCost = purUnitRate;
+        if (item.trackStock) {
+          trackedSubtotal += lineTaxable;
+          const posPrevQty = Math.max(0, prevQty);
+          const denom = posPrevQty + qty;
+          item.avgCost = denom > 0 ? Math.round(((posPrevQty * prevAvg) + lineTaxable) / denom) : purUnitRate;
+          if (!item.purchasePrice) item.purchasePrice = purUnitRate;
+        }
+      } else if (doc.docType === 'debit_note') {
+        if (item.trackStock) trackedSubtotal += lineTaxable;
+      } else if (doc.docType === 'sales_invoice' || doc.docType === 'credit_note') {
+        if (item.trackStock && unitCost > 0) {
+          totalCogs += Math.round(qty * unitCost);
+        }
+      }
+
       const delta = Number((qty * cfg.sign).toFixed(3));
-      const newBal = Number(((Number(item.stockQty) || 0) + delta).toFixed(3));
+      const newBal = Number((prevQty + delta).toFixed(3));
       item.stockQty = newBal;
       item.version = (item.version || 1) + 1;
       if (!updatedItems.some((u) => u.id === item!.id)) {
         updatedItems.push(item);
       }
-
-      const unitCost =
-        doc.docType === 'purchase_bill'
-          ? Math.round(Number(line.rate || item.purchasePrice || 0))
-          : Math.round(Number(item.purchasePrice || line.rate || 0));
+      this.adjustWarehouseStock(doc.businessId, item.id, targetWhId, delta);
 
       const mv: StockMovement = {
         id: crypto.randomUUID(),
         businessId: doc.businessId,
         itemId: item.id,
         itemName: item.name,
+        warehouseId: targetWhId,
         documentId: doc.id,
         documentLineId: line.id,
         movementType: cfg.type,
@@ -636,7 +726,7 @@ export class MemoryStore {
       movements.push(mv);
     }
 
-    return { movements, updatedItems };
+    return { movements, updatedItems, totalCogs, trackedSubtotal };
   }
 
   // Reverse stock movements when a posted document is voided
@@ -649,6 +739,7 @@ export class MemoryStore {
     const origMovements = this.stockMovements.filter(
       (m) => m.documentId === doc.id && m.movementType !== 'void_reversal'
     );
+    const defaultWhId = doc.warehouseId || this.getDefaultWarehouse(doc.businessId).id;
 
     for (const orig of origMovements) {
       const item = this.items.find((i) => i.id === orig.itemId && i.businessId === doc.businessId);
@@ -661,12 +752,15 @@ export class MemoryStore {
       if (!updatedItems.some((u) => u.id === item.id)) {
         updatedItems.push(item);
       }
+      const whId = orig.warehouseId || defaultWhId;
+      this.adjustWarehouseStock(doc.businessId, item.id, whId, revDelta);
 
       const mv: StockMovement = {
         id: crypto.randomUUID(),
         businessId: doc.businessId,
         itemId: item.id,
         itemName: item.name,
+        warehouseId: whId,
         documentId: doc.id,
         documentLineId: orig.documentLineId,
         movementType: 'void_reversal',
@@ -685,8 +779,8 @@ export class MemoryStore {
     return { movements, updatedItems };
   }
 
-  // Post document and generate double-entry ledger journal entries + inventory movements
-  postDocument(docId: string, userId?: string) {
+  // Post document and generate double-entry ledger journal entries + inventory movements + COGS
+  postDocument(docId: string, userId?: string, options?: { overrideCreditLimit?: boolean }) {
     const doc = this.documents.find((d) => d.id === docId);
     if (!doc || doc.status === 'posted') return doc;
 
@@ -695,24 +789,72 @@ export class MemoryStore {
       throw new Error(`Financial period locked through ${lockedUntil}. Cannot post backdated document (${doc.docDate}).`);
     }
 
+    // Customer credit limit & overdue blocking enforcement on sales_invoice
+    if (doc.docType === 'sales_invoice' && !options?.overrideCreditLimit) {
+      const customer = this.parties.find((p) => p.id === doc.partyId && p.businessId === doc.businessId);
+      if (customer) {
+        if (customer.creditLimit && customer.creditLimit > 0) {
+          const currentOutstanding = this.getPartyOutstanding(doc.businessId, customer.id);
+          if (currentOutstanding + doc.total > customer.creditLimit) {
+            const err: any = new Error(
+              `Credit limit exceeded for ${customer.name}: Limit ₹${(customer.creditLimit / 100).toFixed(2)}, Projected Balance ₹${((currentOutstanding + doc.total) / 100).toFixed(2)}`
+            );
+            err.status = 403;
+            err.code = 'CREDIT_LIMIT_EXCEEDED';
+            throw err;
+          }
+        }
+        if (customer.blockOnCreditLimit) {
+          const hasOverdue = this.documents.some(
+            (d) =>
+              d.businessId === doc.businessId &&
+              d.partyId === customer.id &&
+              d.docType === 'sales_invoice' &&
+              d.status === 'posted' &&
+              d.dueDate &&
+              d.dueDate < doc.docDate &&
+              (d.total - (d.paidAmount || 0)) > 0
+          );
+          if (hasOverdue) {
+            const err: any = new Error(
+              `Invoicing blocked for ${customer.name} due to unpaid overdue invoices.`
+            );
+            err.status = 403;
+            err.code = 'OVERDUE_INVOICE_BLOCKED';
+            throw err;
+          }
+        }
+      }
+    }
+
     const docBusinessId = doc.businessId;
     const findAccountByCode = (code: string) =>
       this.accounts.find((a) => a.businessId === docBusinessId && a.code === code);
 
-    const arAccount = findAccountByCode('1030'); // Accounts Receivable
-    const apAccount = findAccountByCode('2010'); // Accounts Payable
-    const salesAccount = findAccountByCode('4010'); // Sales Income
-    const purchasesAccount = findAccountByCode('5010'); // Purchases
+    const arAccount = findAccountByCode('1030');
+    const apAccount = findAccountByCode('2010');
+    const salesAccount = findAccountByCode('4010');
+    const purchasesAccount = findAccountByCode('5010');
 
     if (!arAccount || !apAccount || !salesAccount || !purchasesAccount) {
       console.warn(`[MemoryStore] Standard accounts missing for business ${docBusinessId}, seeding defaults...`);
       this.seedDefaultAccountsForBusiness(docBusinessId);
     }
 
+    // Ensure Inventory (1060) & COGS (5060) exist for businesses created before Phase 2
+    if (!findAccountByCode('1060')) {
+      this.accounts.push({ id: crypto.randomUUID(), businessId: docBusinessId, code: '1060', name: 'Inventory Asset', type: 'asset', isSystem: true, isActive: true });
+    }
+    if (!findAccountByCode('5060')) {
+      this.accounts.push({ id: crypto.randomUUID(), businessId: docBusinessId, code: '5060', name: 'Cost of Goods Sold (COGS)', type: 'expense', isSystem: true, isActive: true });
+    }
+
     const reArAccount = findAccountByCode('1030') || this.accounts[0];
     const reApAccount = findAccountByCode('2010') || this.accounts[0];
     const reSalesAccount = findAccountByCode('4010') || this.accounts[0];
     const rePurchasesAccount = findAccountByCode('5010') || this.accounts[0];
+    const reInventoryAccount = findAccountByCode('1060');
+    const reCogsAccount = findAccountByCode('5060');
     const reOutputCgst = findAccountByCode('2030');
     const reOutputSgst = findAccountByCode('2031');
     const reOutputIgst = findAccountByCode('2032');
@@ -720,6 +862,9 @@ export class MemoryStore {
     const reInputSgst = findAccountByCode('1051');
     const reInputIgst = findAccountByCode('1052');
     const reRoundOffAccount = findAccountByCode('5050');
+
+    // Apply stock movements & compute COGS/tracked amounts before building journal entry
+    const stockOutcome = this.applyDocumentStockMovements(doc, userId);
 
     const lines: Array<{ accountId: string; partyId?: string | null; debit: number; credit: number }> = [];
     let totalCgst = 0;
@@ -741,8 +886,21 @@ export class MemoryStore {
         if (doc.roundOff > 0) lines.push({ accountId: reRoundOffAccount.id, debit: 0, credit: doc.roundOff });
         else lines.push({ accountId: reRoundOffAccount.id, debit: -doc.roundOff, credit: 0 });
       }
+      if (stockOutcome.totalCogs > 0 && reCogsAccount && reInventoryAccount) {
+        lines.push({ accountId: reCogsAccount.id, debit: stockOutcome.totalCogs, credit: 0 });
+        lines.push({ accountId: reInventoryAccount.id, debit: 0, credit: stockOutcome.totalCogs });
+      }
     } else if (doc.docType === 'purchase_bill') {
-      lines.push({ accountId: rePurchasesAccount.id, debit: doc.subtotal, credit: 0 });
+      const invPortion = reInventoryAccount ? Math.min(doc.subtotal, stockOutcome.trackedSubtotal) : 0;
+      const expPortion = doc.subtotal - invPortion;
+      if (invPortion > 0 && reInventoryAccount) {
+        lines.push({ accountId: reInventoryAccount.id, debit: invPortion, credit: 0 });
+      }
+      if (expPortion > 0) {
+        lines.push({ accountId: rePurchasesAccount.id, debit: expPortion, credit: 0 });
+      } else if (invPortion === 0) {
+        lines.push({ accountId: rePurchasesAccount.id, debit: doc.subtotal, credit: 0 });
+      }
       if (totalCgst > 0 && reInputCgst) lines.push({ accountId: reInputCgst.id, debit: totalCgst, credit: 0 });
       if (totalSgst > 0 && reInputSgst) lines.push({ accountId: reInputSgst.id, debit: totalSgst, credit: 0 });
       if (totalIgst > 0 && reInputIgst) lines.push({ accountId: reInputIgst.id, debit: totalIgst, credit: 0 });
@@ -752,7 +910,6 @@ export class MemoryStore {
       }
       lines.push({ accountId: reApAccount.id, partyId: doc.partyId, debit: 0, credit: doc.total });
     } else if (doc.docType === 'credit_note') {
-      // Sales Return (Credit Note): reverses sales income, reverses output GST liability, reduces customer receivable
       lines.push({ accountId: reSalesAccount.id, debit: doc.subtotal, credit: 0 });
       if (totalCgst > 0 && reOutputCgst) lines.push({ accountId: reOutputCgst.id, debit: totalCgst, credit: 0 });
       if (totalSgst > 0 && reOutputSgst) lines.push({ accountId: reOutputSgst.id, debit: totalSgst, credit: 0 });
@@ -762,10 +919,22 @@ export class MemoryStore {
         else lines.push({ accountId: reRoundOffAccount.id, debit: 0, credit: -doc.roundOff });
       }
       lines.push({ accountId: reArAccount.id, partyId: doc.partyId, debit: 0, credit: doc.total });
+      if (stockOutcome.totalCogs > 0 && reCogsAccount && reInventoryAccount) {
+        lines.push({ accountId: reInventoryAccount.id, debit: stockOutcome.totalCogs, credit: 0 });
+        lines.push({ accountId: reCogsAccount.id, debit: 0, credit: stockOutcome.totalCogs });
+      }
     } else if (doc.docType === 'debit_note') {
-      // Purchase Return (Debit Note): reduces vendor payable, reverses purchases expense, reverses input GST
       lines.push({ accountId: reApAccount.id, partyId: doc.partyId, debit: doc.total, credit: 0 });
-      lines.push({ accountId: rePurchasesAccount.id, debit: 0, credit: doc.subtotal });
+      const invPortion = reInventoryAccount ? Math.min(doc.subtotal, stockOutcome.trackedSubtotal) : 0;
+      const expPortion = doc.subtotal - invPortion;
+      if (invPortion > 0 && reInventoryAccount) {
+        lines.push({ accountId: reInventoryAccount.id, debit: 0, credit: invPortion });
+      }
+      if (expPortion > 0) {
+        lines.push({ accountId: rePurchasesAccount.id, debit: 0, credit: expPortion });
+      } else if (invPortion === 0) {
+        lines.push({ accountId: rePurchasesAccount.id, debit: 0, credit: doc.subtotal });
+      }
       if (totalCgst > 0 && reInputCgst) lines.push({ accountId: reInputCgst.id, debit: 0, credit: totalCgst });
       if (totalSgst > 0 && reInputSgst) lines.push({ accountId: reInputSgst.id, debit: 0, credit: totalSgst });
       if (totalIgst > 0 && reInputIgst) lines.push({ accountId: reInputIgst.id, debit: 0, credit: totalIgst });
@@ -784,8 +953,6 @@ export class MemoryStore {
       createdBy: userId || null,
       lines,
     });
-
-    this.applyDocumentStockMovements(doc, userId);
 
     doc.status = 'posted';
     doc.entryId = journalEntry.id;
@@ -867,6 +1034,7 @@ export class MemoryStore {
       { businessId, code: '5030', name: 'Salaries & Wages', type: 'expense', isSystem: false, isActive: true },
       { businessId, code: '5040', name: 'Bank Charges', type: 'expense', isSystem: true, isActive: true },
       { businessId, code: '5050', name: 'Round Off Expense / Adjustment', type: 'expense', isSystem: true, isActive: true },
+      { businessId, code: '5060', name: 'Cost of Goods Sold (COGS)', type: 'expense', isSystem: true, isActive: true },
     ];
 
     for (const acc of defaultAccounts) {
@@ -911,6 +1079,14 @@ export class MemoryStore {
 
     // Seed default standard Chart of Accounts
     this.seedDefaultAccountsForBusiness(businessId);
+    this.warehouses.push({
+      id: crypto.randomUUID(),
+      businessId,
+      code: 'MAIN',
+      name: 'Main Warehouse',
+      isDefault: true,
+      isActive: true,
+    });
 
     // Create owner user
     const ownerPerms: any = {};
@@ -997,6 +1173,8 @@ export class MemoryStore {
         this.payments = rel.payments;
         this.stockMovements = rel.stockMovements;
         this.bankStatementLines = rel.bankStatementLines;
+        this.warehouses = rel.warehouses || [];
+        this.itemWarehouseStock = rel.itemWarehouseStock || [];
         this.docCounters = rel.docCounters;
         this.auditLogs = rel.auditLogs;
         this.isHydrated = true;

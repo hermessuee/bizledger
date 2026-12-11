@@ -62,6 +62,8 @@ export default function CustomersPage() {
   const [dlExpiryDate, setDlExpiryDate] = useState('');
   const [discountPercentage, setDiscountPercentage] = useState('0');
   const [creditDays, setCreditDays] = useState('30');
+  const [creditLimit, setCreditLimit] = useState('0');
+  const [blockOnCreditLimit, setBlockOnCreditLimit] = useState(false);
   const [openingBalance, setOpeningBalance] = useState('0');
 
   const fetchCustomers = async () => {
@@ -109,6 +111,8 @@ export default function CustomersPage() {
     setDlExpiryDate('');
     setDiscountPercentage('0');
     setCreditDays('30');
+    setCreditLimit('0');
+    setBlockOnCreditLimit(false);
     setOpeningBalance('0');
   };
 
@@ -134,6 +138,8 @@ export default function CustomersPage() {
     setDlExpiryDate(c.dlExpiryDate || '');
     setDiscountPercentage(String(c.discountPercentage || 0));
     setCreditDays((c.creditDays || 30).toString());
+    setCreditLimit(c.creditLimit ? (c.creditLimit / 100).toString() : '0');
+    setBlockOnCreditLimit(Boolean(c.blockOnCreditLimit));
     setOpeningBalance(c.openingBalance ? (c.openingBalance / 100).toString() : '0');
     if (c.businessId) setTargetBusinessId(c.businessId);
     setIsModalOpen(true);
@@ -172,6 +178,8 @@ export default function CustomersPage() {
         dl_expiry_date: dlExpiryDate.trim() || null,
         discount_percentage: parseFloat(discountPercentage || '0') || 0,
         creditDays: parseInt(creditDays || '30', 10),
+        creditLimit: Math.max(0, Math.round(parseFloat(creditLimit || '0') * 100)),
+        blockOnCreditLimit,
         openingBalance: balancePaise,
       };
 
@@ -420,6 +428,7 @@ export default function CustomersPage() {
                   {renderSortHeader('PAN No', 'panNo', 'w-28')}
                   {renderSortHeader('Drug License (DL)', 'dlNumber', 'w-32')}
                   {renderSortHeader('Disc %', 'discount', 'text-right w-20 text-blue-600 dark:text-blue-400')}
+                  {renderSortHeader('Credit Limit (₹)', 'creditLimit', 'text-right w-28')}
                   {renderSortHeader('Balance (₹)', 'balancePaise', 'text-right w-28')}
                   {user?.role === 'super_admin' && (
                     renderSortHeader('Distributor', 'distributorName', 'text-indigo-600 dark:text-indigo-400')
@@ -431,13 +440,13 @@ export default function CustomersPage() {
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-800 dark:text-slate-200">
                 {loading ? (
                   <tr>
-                    <td colSpan={14} className="py-12 text-center text-slate-400 font-semibold">
+                    <td colSpan={15} className="py-12 text-center text-slate-400 font-semibold">
                       Loading customer directory...
                     </td>
                   </tr>
                 ) : sortedCustomers.length === 0 ? (
                   <tr>
-                    <td colSpan={14} className="py-12 text-center text-slate-400 space-y-2">
+                    <td colSpan={15} className="py-12 text-center text-slate-400 space-y-2">
                       <Users className="w-8 h-8 mx-auto text-slate-300" />
                       <p className="font-semibold text-slate-600">No retailers found</p>
                       <p className="text-xs">Add a customer or import via CSV template.</p>
@@ -493,6 +502,18 @@ export default function CustomersPage() {
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono font-bold text-blue-600 dark:text-blue-400">
                         {c.discountPercentage ? `${c.discountPercentage}%` : '0%'}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-700 dark:text-slate-300">
+                        {c.creditLimit && c.creditLimit > 0 ? (
+                          <div>
+                            <span className="font-bold">₹ {formatPaise(c.creditLimit)}</span>
+                            {c.blockOnCreditLimit && (
+                              <span className="block text-[9px] font-bold text-rose-600 dark:text-rose-400 uppercase">Hard Block</span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-slate-400 text-[10px]">Unlimited</span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900 dark:text-slate-100">
                         ₹ {formatPaise(c.currentBalance ?? c.openingBalance ?? 0)}
@@ -764,7 +785,7 @@ export default function CustomersPage() {
               </div>
 
               {/* Section 4: Discount & Financials */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
                 <div>
                   <label className="block font-semibold mb-1 text-slate-600">Default Discount %</label>
                   <input
@@ -788,6 +809,18 @@ export default function CustomersPage() {
                   />
                 </div>
                 <div>
+                  <label className="block font-semibold mb-1 text-slate-600">Credit Limit (₹, 0 = Unlimited)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    placeholder="0"
+                    value={creditLimit}
+                    onChange={(e) => setCreditLimit(e.target.value)}
+                    className="w-full px-3 py-2 border rounded-xl bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 outline-none font-medium"
+                  />
+                </div>
+                <div>
                   <label className="block font-semibold mb-1 text-slate-600">Opening Balance (₹)</label>
                   <input
                     type="number"
@@ -798,6 +831,16 @@ export default function CustomersPage() {
                   />
                 </div>
               </div>
+
+              <label className="flex items-center gap-2.5 p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 text-xs font-semibold text-amber-900 dark:text-amber-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={blockOnCreditLimit}
+                  onChange={(e) => setBlockOnCreditLimit(e.target.checked)}
+                  className="w-4 h-4 rounded border-amber-400 text-amber-600 focus:ring-amber-500"
+                />
+                Block posting new sales invoices when credit limit is exceeded or an invoice is overdue
+              </label>
 
               {/* Action Buttons */}
               <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex justify-end space-x-2">

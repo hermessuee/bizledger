@@ -6,11 +6,13 @@ import {
   ChequeItem,
   DocumentType,
   Item,
+  ItemWarehouseStock,
   MENU_KEYS,
   MenuKey,
   Party,
   Role,
   StockMovement,
+  Warehouse,
 } from '@bizledger/shared';
 
 export class ConcurrencyError extends Error {
@@ -81,6 +83,9 @@ export async function loadRelationalSnapshot(pool: Pool) {
     return null; // Migration 002 hasn't been applied on this DB yet
   }
 
+  const whCheck = await pool.query(`SELECT to_regclass('public.warehouses') IS NOT NULL AS exists`);
+  const hasPhase2 = Boolean(whCheck.rows[0]?.exists);
+
   const [
     revRes,
     bizRes,
@@ -99,6 +104,8 @@ export async function loadRelationalSnapshot(pool: Pool) {
     bankStmtRes,
     counterRes,
     auditRes,
+    whRes,
+    iwsRes,
   ] = await Promise.all([
     pool.query(`SELECT revision FROM store_sync_state WHERE key = 'main'`),
     pool.query(`SELECT * FROM businesses ORDER BY created_at ASC`),
@@ -117,6 +124,8 @@ export async function loadRelationalSnapshot(pool: Pool) {
     pool.query(`SELECT * FROM bank_statement_lines ORDER BY txn_date DESC, created_at DESC LIMIT 5000`),
     pool.query(`SELECT * FROM doc_counters`),
     pool.query(`SELECT * FROM audit_log ORDER BY id DESC LIMIT 5000`),
+    hasPhase2 ? pool.query(`SELECT * FROM warehouses ORDER BY is_default DESC, name ASC`) : Promise.resolve({ rows: [] as any[] }),
+    hasPhase2 ? pool.query(`SELECT * FROM item_warehouse_stock`) : Promise.resolve({ rows: [] as any[] }),
   ]);
 
   // If businesses table is empty, fall back to initial seed hydration
@@ -195,6 +204,8 @@ export async function loadRelationalSnapshot(pool: Pool) {
     dlExpiryDate: r.dl_expiry_date,
     address: r.address,
     creditDays: Number(r.credit_days || 0),
+    creditLimit: Number(r.credit_limit || 0),
+    blockOnCreditLimit: Boolean(r.block_on_credit_limit),
     openingBalance: Number(r.opening_balance || 0),
     discountPercentage: Number(r.discount_percentage || 0),
     version: Number(r.version || 1),
@@ -224,6 +235,8 @@ export async function loadRelationalSnapshot(pool: Pool) {
     discountPercentage: Number(r.discount_percentage || 0),
     trackStock: Boolean(r.track_stock),
     stockQty: Number(r.stock_qty || 0),
+    avgCost: Number(r.avg_cost || r.purchase_price || 0),
+    reorderLevel: Number(r.reorder_level || 0),
     version: Number(r.version || 1),
     isActive: r.is_active !== false,
   }));
@@ -289,6 +302,7 @@ export async function loadRelationalSnapshot(pool: Pool) {
     docDate: formatDateCol(r.doc_date),
     dueDate: r.due_date ? formatDateCol(r.due_date) : null,
     partyId: r.party_id,
+    warehouseId: r.warehouse_id || null,
     placeOfSupply: r.place_of_supply || '32',
     subtotal: Number(r.subtotal || 0),
     taxTotal: Number(r.tax_total || 0),
@@ -354,6 +368,7 @@ export async function loadRelationalSnapshot(pool: Pool) {
     id: r.id,
     businessId: r.business_id,
     itemId: r.item_id,
+    warehouseId: r.warehouse_id || null,
     documentId: r.document_id,
     documentLineId: r.document_line_id,
     movementType: r.movement_type,
@@ -405,6 +420,24 @@ export async function loadRelationalSnapshot(pool: Pool) {
     createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
   }));
 
+  const warehouses: Warehouse[] = whRes.rows.map((r: any) => ({
+    id: r.id,
+    businessId: r.business_id,
+    code: r.code,
+    name: r.name,
+    address: r.address || null,
+    isDefault: Boolean(r.is_default),
+    isActive: r.is_active !== false,
+    createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+  }));
+
+  const itemWarehouseStock: ItemWarehouseStock[] = iwsRes.rows.map((r: any) => ({
+    businessId: r.business_id,
+    itemId: r.item_id,
+    warehouseId: r.warehouse_id,
+    qty: Number(r.qty || 0),
+  }));
+
   return {
     revision: Number(revRes.rows[0]?.revision || 1),
     businesses,
@@ -418,6 +451,8 @@ export async function loadRelationalSnapshot(pool: Pool) {
     payments,
     stockMovements,
     bankStatementLines,
+    warehouses,
+    itemWarehouseStock,
     docCounters,
     auditLogs,
   };
@@ -554,8 +589,9 @@ export async function upsertPartyRel(client: PoolClient, p: Party, expectedVersi
          opening_balance = $9, is_active = $10, distributor_code = $11, distributor_name = $12,
          retailer_code = $13, address_1 = $14, mobile_number = $15, latitude = $16, longitude = $17,
          gst_no = $18, tin_location_name = $19, pan_no = $20, dl_number = $21, dl_expiry_date = $22,
-         discount_percentage = $23, business_id = $24, version = version + 1, updated_at = now()
-       WHERE id = $1 AND version = $25
+         discount_percentage = $23, business_id = $24, credit_limit = $25, block_on_credit_limit = $26,
+         version = version + 1, updated_at = now()
+       WHERE id = $1 AND version = $27
        RETURNING version`,
       [
         p.id,
@@ -582,6 +618,8 @@ export async function upsertPartyRel(client: PoolClient, p: Party, expectedVersi
         p.dlExpiryDate || null,
         Number(p.discountPercentage || 0),
         p.businessId,
+        Math.round(Number(p.creditLimit || 0)),
+        Boolean(p.blockOnCreditLimit),
         expectedVersion,
       ]
     );
@@ -594,8 +632,8 @@ export async function upsertPartyRel(client: PoolClient, p: Party, expectedVersi
     `INSERT INTO parties (
        id, business_id, kind, name, gstin, phone, email, address, credit_days, opening_balance, is_active,
        distributor_code, distributor_name, retailer_code, address_1, mobile_number, latitude, longitude,
-       gst_no, tin_location_name, pan_no, dl_number, dl_expiry_date, discount_percentage, version
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,COALESCE($25, 1))
+       gst_no, tin_location_name, pan_no, dl_number, dl_expiry_date, discount_percentage, credit_limit, block_on_credit_limit, version
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,COALESCE($27, 1))
      ON CONFLICT (id) DO UPDATE SET
        kind = EXCLUDED.kind, name = EXCLUDED.name, gstin = EXCLUDED.gstin, phone = EXCLUDED.phone,
        email = EXCLUDED.email, address = EXCLUDED.address, credit_days = EXCLUDED.credit_days,
@@ -605,6 +643,7 @@ export async function upsertPartyRel(client: PoolClient, p: Party, expectedVersi
        latitude = EXCLUDED.latitude, longitude = EXCLUDED.longitude, gst_no = EXCLUDED.gst_no,
        tin_location_name = EXCLUDED.tin_location_name, pan_no = EXCLUDED.pan_no, dl_number = EXCLUDED.dl_number,
        dl_expiry_date = EXCLUDED.dl_expiry_date, discount_percentage = EXCLUDED.discount_percentage,
+       credit_limit = EXCLUDED.credit_limit, block_on_credit_limit = EXCLUDED.block_on_credit_limit,
        version = parties.version + 1, updated_at = now()
      RETURNING version`,
     [
@@ -632,6 +671,8 @@ export async function upsertPartyRel(client: PoolClient, p: Party, expectedVersi
       p.dlNumber || null,
       p.dlExpiryDate || null,
       Number(p.discountPercentage || 0),
+      Math.round(Number(p.creditLimit || 0)),
+      Boolean(p.blockOnCreditLimit),
       p.version || 1,
     ]
   );
@@ -646,8 +687,8 @@ export async function upsertItemRel(client: PoolClient, it: Item, expectedVersio
          track_stock = $8, stock_qty = $9, company = $10, category = $11, sku_code = $12, sku_name = $13,
          product_batch = $14, mrp = $15, rlp = $16, upc = $17, hsn_code = $18, expiry_date = $19,
          ean_code = $20, discount_percentage = $21, is_active = $22, business_id = $23,
-         version = version + 1, updated_at = now()
-       WHERE id = $1 AND version = $24
+         avg_cost = $24, reorder_level = $25, version = version + 1, updated_at = now()
+       WHERE id = $1 AND version = $26
        RETURNING version`,
       [
         it.id,
@@ -673,6 +714,8 @@ export async function upsertItemRel(client: PoolClient, it: Item, expectedVersio
         Number(it.discountPercentage || 0),
         it.isActive !== false,
         it.businessId,
+        Math.round(Number(it.avgCost ?? it.purchasePrice ?? 0)),
+        Number(it.reorderLevel || 0),
         expectedVersion,
       ]
     );
@@ -685,8 +728,8 @@ export async function upsertItemRel(client: PoolClient, it: Item, expectedVersio
     `INSERT INTO items (
        id, business_id, name, hsn_sac, unit, sale_price, purchase_price, gst_rate, track_stock, stock_qty,
        company, category, sku_code, sku_name, product_batch, mrp, rlp, upc, hsn_code, expiry_date, ean_code,
-       discount_percentage, is_active, version
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,COALESCE($24, 1))
+       discount_percentage, is_active, avg_cost, reorder_level, version
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,COALESCE($26, 1))
      ON CONFLICT (id) DO UPDATE SET
        name = EXCLUDED.name, hsn_sac = EXCLUDED.hsn_sac, unit = EXCLUDED.unit, sale_price = EXCLUDED.sale_price,
        purchase_price = EXCLUDED.purchase_price, gst_rate = EXCLUDED.gst_rate, track_stock = EXCLUDED.track_stock,
@@ -694,7 +737,8 @@ export async function upsertItemRel(client: PoolClient, it: Item, expectedVersio
        sku_code = EXCLUDED.sku_code, sku_name = EXCLUDED.sku_name, product_batch = EXCLUDED.product_batch,
        mrp = EXCLUDED.mrp, rlp = EXCLUDED.rlp, upc = EXCLUDED.upc, hsn_code = EXCLUDED.hsn_code,
        expiry_date = EXCLUDED.expiry_date, ean_code = EXCLUDED.ean_code, discount_percentage = EXCLUDED.discount_percentage,
-       is_active = EXCLUDED.is_active, version = items.version + 1, updated_at = now()
+       is_active = EXCLUDED.is_active, avg_cost = EXCLUDED.avg_cost, reorder_level = EXCLUDED.reorder_level,
+       version = items.version + 1, updated_at = now()
      RETURNING version`,
     [
       it.id,
@@ -720,6 +764,8 @@ export async function upsertItemRel(client: PoolClient, it: Item, expectedVersio
       it.eanCode || null,
       Number(it.discountPercentage || 0),
       it.isActive !== false,
+      Math.round(Number(it.avgCost ?? it.purchasePrice ?? 0)),
+      Number(it.reorderLevel || 0),
       it.version || 1,
     ]
   );
@@ -769,9 +815,9 @@ export async function upsertDocumentRel(client: PoolClient, doc: any, expectedVe
       `UPDATE documents SET
          doc_no = $2, doc_date = $3, due_date = $4, party_id = $5, place_of_supply = $6,
          subtotal = $7, tax_total = $8, round_off = $9, total = $10, paid_amount = $11,
-         status = $12, entry_id = $13, reversal_entry_id = $14, voided_at = $15,
+         status = $12, entry_id = $13, reversal_entry_id = $14, voided_at = $15, warehouse_id = $16,
          version = version + 1, updated_at = now()
-       WHERE id = $1 AND version = $16
+       WHERE id = $1 AND version = $17
        RETURNING version`,
       [
         doc.id,
@@ -789,6 +835,7 @@ export async function upsertDocumentRel(client: PoolClient, doc: any, expectedVe
         doc.entryId || null,
         doc.reversalEntryId || null,
         doc.voidedAt || null,
+        doc.warehouseId || null,
         expectedVersion,
       ]
     );
@@ -798,15 +845,15 @@ export async function upsertDocumentRel(client: PoolClient, doc: any, expectedVe
     const res = await client.query(
       `INSERT INTO documents (
          id, business_id, doc_type, doc_no, doc_date, due_date, party_id, place_of_supply,
-         subtotal, tax_total, round_off, total, paid_amount, status, entry_id, reversal_entry_id, voided_at, version
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,COALESCE($18, 1))
+         subtotal, tax_total, round_off, total, paid_amount, status, entry_id, reversal_entry_id, voided_at, warehouse_id, version
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,COALESCE($19, 1))
        ON CONFLICT (id) DO UPDATE SET
          doc_no = EXCLUDED.doc_no, doc_date = EXCLUDED.doc_date, due_date = EXCLUDED.due_date,
          party_id = EXCLUDED.party_id, place_of_supply = EXCLUDED.place_of_supply,
          subtotal = EXCLUDED.subtotal, tax_total = EXCLUDED.tax_total, round_off = EXCLUDED.round_off,
          total = EXCLUDED.total, paid_amount = EXCLUDED.paid_amount, status = EXCLUDED.status,
          entry_id = EXCLUDED.entry_id, reversal_entry_id = EXCLUDED.reversal_entry_id, voided_at = EXCLUDED.voided_at,
-         version = documents.version + 1, updated_at = now()
+         warehouse_id = EXCLUDED.warehouse_id, version = documents.version + 1, updated_at = now()
        RETURNING version`,
       [
         doc.id,
@@ -826,6 +873,7 @@ export async function upsertDocumentRel(client: PoolClient, doc: any, expectedVe
         doc.entryId || null,
         doc.reversalEntryId || null,
         doc.voidedAt || null,
+        doc.warehouseId || null,
         doc.version || 1,
       ]
     );
@@ -956,12 +1004,13 @@ export async function upsertChequeRel(client: PoolClient, ch: ChequeItem, expect
 
 export async function insertStockMovementRel(client: PoolClient, mv: StockMovement) {
   await client.query(
-    `INSERT INTO stock_movements (id, business_id, item_id, document_id, document_line_id, movement_type, qty_delta, unit_cost, balance_after, movement_date, reference, created_by, created_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,COALESCE($13::timestamptz, now()))`,
+    `INSERT INTO stock_movements (id, business_id, item_id, warehouse_id, document_id, document_line_id, movement_type, qty_delta, unit_cost, balance_after, movement_date, reference, created_by, created_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14::timestamptz, now()))`,
     [
       mv.id,
       mv.businessId,
       mv.itemId,
+      mv.warehouseId || null,
       mv.documentId || null,
       mv.documentLineId || null,
       mv.movementType,
@@ -973,6 +1022,26 @@ export async function insertStockMovementRel(client: PoolClient, mv: StockMoveme
       mv.createdBy || null,
       mv.createdAt || null,
     ]
+  );
+}
+
+export async function upsertWarehouseRel(client: PoolClient, w: Warehouse) {
+  await client.query(
+    `INSERT INTO warehouses (id, business_id, code, name, address, is_default, is_active)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)
+     ON CONFLICT (id) DO UPDATE SET
+       code = EXCLUDED.code, name = EXCLUDED.name, address = EXCLUDED.address,
+       is_default = EXCLUDED.is_default, is_active = EXCLUDED.is_active, updated_at = now()`,
+    [w.id, w.businessId, w.code, w.name, w.address || null, Boolean(w.isDefault), w.isActive !== false]
+  );
+}
+
+export async function upsertItemWarehouseStockRel(client: PoolClient, row: ItemWarehouseStock) {
+  await client.query(
+    `INSERT INTO item_warehouse_stock (business_id, item_id, warehouse_id, qty, updated_at)
+     VALUES ($1,$2,$3,$4,now())
+     ON CONFLICT (item_id, warehouse_id) DO UPDATE SET qty = EXCLUDED.qty, updated_at = now()`,
+    [row.businessId, row.itemId, row.warehouseId, Number(row.qty || 0)]
   );
 }
 

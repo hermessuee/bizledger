@@ -5,7 +5,7 @@ import { AppShell } from '@/components/layout/AppShell';
 import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
 import { formatPaise, GST_RATES, ITEM_UNITS } from '@bizledger/shared';
-import { Plus, Package, Search, X, Trash2, Edit3, Download, Tag, Layers, CheckCircle2, ArrowUpDown, ChevronUp, ChevronDown, History, SlidersHorizontal } from 'lucide-react';
+import { Plus, Package, Search, X, Trash2, Edit3, Download, Tag, Layers, CheckCircle2, ArrowUpDown, ChevronUp, ChevronDown, History, SlidersHorizontal, Warehouse, AlertTriangle, ArrowRightLeft } from 'lucide-react';
 
 export default function ItemsPage() {
   const { user, hasPermission } = useAuth();
@@ -39,7 +39,24 @@ export default function ItemsPage() {
   const [unit, setUnit] = useState('KG');
   const [gstRatePercent, setGstRatePercent] = useState(0);
   const [openingStockQty, setOpeningStockQty] = useState('0');
+  const [reorderLevel, setReorderLevel] = useState('0');
+  const [trackStock, setTrackStock] = useState(true);
   const [discountPercentage, setDiscountPercentage] = useState('0');
+
+  // Phase 2 Alerts & Warehouses State
+  const [alerts, setAlerts] = useState<{ lowStockItems: any[]; expiredItems: any[]; expiringItems: any[]; totalAlerts: number } | null>(null);
+  const [isWarehouseOpen, setIsWarehouseOpen] = useState(false);
+  const [warehouses, setWarehouses] = useState<any[]>([]);
+  const [stockByWarehouse, setStockByWarehouse] = useState<any[]>([]);
+  const [newWarehouseCode, setNewWarehouseCode] = useState('');
+  const [newWarehouseName, setNewWarehouseName] = useState('');
+  const [newWarehouseAddress, setNewWarehouseAddress] = useState('');
+  const [transferItemId, setTransferItemId] = useState('');
+  const [transferFromWh, setTransferFromWh] = useState('');
+  const [transferToWh, setTransferToWh] = useState('');
+  const [transferQty, setTransferQty] = useState('');
+  const [transferNotes, setTransferNotes] = useState('');
+  const [warehouseSubmitting, setWarehouseSubmitting] = useState(false);
 
   // Stock Ledger & Adjustment Modal State
   const [isStockLedgerOpen, setIsStockLedgerOpen] = useState(false);
@@ -97,8 +114,12 @@ export default function ItemsPage() {
   const fetchItems = async () => {
     try {
       setLoading(true);
-      const res = await api.get('/api/v1/items');
+      const [res, alertRes] = await Promise.all([
+        api.get('/api/v1/items'),
+        api.get('/api/v1/items/alerts').catch(() => null),
+      ]);
       setItems(res.items || []);
+      if (alertRes) setAlerts(alertRes);
 
       if (user?.role === 'super_admin' || user?.username === 'anoopsue') {
         try {
@@ -115,6 +136,69 @@ export default function ItemsPage() {
     } catch {}
     finally {
       setLoading(false);
+    }
+  };
+
+  const openWarehousesModal = async () => {
+    setIsWarehouseOpen(true);
+    try {
+      const wRes = await api.get('/api/v1/warehouses');
+      const whList = wRes.warehouses || [];
+      setWarehouses(whList);
+      setStockByWarehouse(wRes.stockByWarehouse || []);
+      if (whList.length > 0 && !transferFromWh) setTransferFromWh(whList[0].id);
+      if (whList.length > 1 && !transferToWh) setTransferToWh(whList[1].id);
+      if (items.length > 0 && !transferItemId) setTransferItemId(items[0].id);
+    } catch {
+      setWarehouses([]);
+    }
+  };
+
+  const handleCreateWarehouse = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newWarehouseCode.trim() || !newWarehouseName.trim()) return;
+    try {
+      setWarehouseSubmitting(true);
+      await api.post('/api/v1/warehouses', {
+        code: newWarehouseCode.trim().toUpperCase(),
+        name: newWarehouseName.trim(),
+        address: newWarehouseAddress.trim() || undefined,
+      });
+      setNewWarehouseCode('');
+      setNewWarehouseName('');
+      setNewWarehouseAddress('');
+      await openWarehousesModal();
+    } catch (err: any) {
+      alert(err.message || 'Failed to create warehouse');
+    } finally {
+      setWarehouseSubmitting(false);
+    }
+  };
+
+  const handleTransferStock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const qty = parseFloat(transferQty);
+    if (!transferItemId || !transferFromWh || !transferToWh || !Number.isFinite(qty) || qty <= 0) {
+      alert('Select SKU, source & destination warehouses, and enter positive qty.');
+      return;
+    }
+    try {
+      setWarehouseSubmitting(true);
+      await api.post('/api/v1/warehouses/transfer', {
+        itemId: transferItemId,
+        fromWarehouseId: transferFromWh,
+        toWarehouseId: transferToWh,
+        qty,
+        notes: transferNotes.trim() || undefined,
+      });
+      setTransferQty('');
+      setTransferNotes('');
+      await openWarehousesModal();
+      await fetchItems();
+    } catch (err: any) {
+      alert(err.message || 'Failed to transfer stock');
+    } finally {
+      setWarehouseSubmitting(false);
     }
   };
 
@@ -138,6 +222,8 @@ export default function ItemsPage() {
     setUnit('KG');
     setGstRatePercent(0);
     setOpeningStockQty('0');
+    setReorderLevel('0');
+    setTrackStock(true);
     setDiscountPercentage('0');
   };
 
@@ -162,6 +248,8 @@ export default function ItemsPage() {
     setUnit(item.unit || 'KG');
     setGstRatePercent(item.gstRate !== undefined ? item.gstRate : 0);
     setOpeningStockQty((item.stockQty || 0).toString());
+    setReorderLevel((item.reorderLevel || 0).toString());
+    setTrackStock(item.trackStock !== false);
     setDiscountPercentage(String(item.discountPercentage || 0));
     if (item.businessId) setTargetBusinessId(item.businessId);
     setIsModalOpen(true);
@@ -193,6 +281,8 @@ export default function ItemsPage() {
         discount_percentage: parseFloat(discountPercentage || '0') || 0,
         OpeningStockQty: Number(openingStockQty) || 0,
         stockQty: Number(openingStockQty) || 0,
+        reorderLevel: Math.max(0, Number(reorderLevel) || 0),
+        trackStock,
       };
 
       if (editingItemId) {
@@ -360,6 +450,14 @@ export default function ItemsPage() {
 
           <div className="flex flex-wrap items-center gap-2">
             <button
+              onClick={openWarehousesModal}
+              className="inline-flex items-center px-3.5 py-2 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 rounded-xl text-xs font-semibold shadow-xs transition"
+            >
+              <Warehouse className="w-4 h-4 mr-1.5" />
+              <span>Warehouses & Transfer</span>
+            </button>
+
+            <button
               onClick={() => openStockLedger()}
               className="inline-flex items-center px-3.5 py-2 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded-xl text-xs font-semibold shadow-xs transition"
             >
@@ -387,6 +485,35 @@ export default function ItemsPage() {
             )}
           </div>
         </div>
+
+        {/* Phase 2 Low-Stock & Expiry Alerts Banner */}
+        {alerts && alerts.totalAlerts > 0 && (
+          <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded-2xl p-4 space-y-2">
+            <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200 font-bold text-xs">
+              <AlertTriangle className="w-4 h-4 text-amber-600" />
+              <span>
+                Inventory Attention Required: {alerts.lowStockItems.length} Low Stock SKU(s), {alerts.expiredItems.length} Expired SKU(s), {alerts.expiringItems.length} Expiring Soon (&le;30 days)
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2 text-[11px]">
+              {alerts.lowStockItems.slice(0, 6).map((a: any) => (
+                <span key={`ls-${a.id}`} className="px-2 py-0.5 rounded-lg bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300 font-semibold border border-rose-200">
+                  Low Stock: {a.name} ({a.stockQty} / Reorder {a.reorderLevel})
+                </span>
+              ))}
+              {alerts.expiredItems.slice(0, 4).map((a: any) => (
+                <span key={`ex-${a.id}`} className="px-2 py-0.5 rounded-lg bg-red-100 text-red-900 dark:bg-red-950/60 dark:text-red-300 font-semibold border border-red-300">
+                  Expired: {a.name} ({a.expiryDate})
+                </span>
+              ))}
+              {alerts.expiringItems.slice(0, 4).map((a: any) => (
+                <span key={`exsoon-${a.id}`} className="px-2 py-0.5 rounded-lg bg-amber-100 text-amber-900 dark:bg-amber-900/50 dark:text-amber-200 font-semibold border border-amber-300">
+                  Expiring ({a.daysUntilExpiry}d): {a.name}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Search & Summary Strip */}
         <div className="bg-white dark:bg-slate-900 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-3">
@@ -425,6 +552,7 @@ export default function ItemsPage() {
                   {renderSortHeader('Disc %', 'discount', 'text-right w-20 text-blue-600 dark:text-blue-400')}
                   {renderSortHeader('HSN Code', 'hsnCode', 'text-center w-24')}
                   {renderSortHeader('GST %', 'gstRate', 'text-center w-20')}
+                  {renderSortHeader('Avg Cost (₹)', 'avgCost', 'text-right w-24')}
                   {renderSortHeader('Stock Qty', 'stockQty', 'text-right w-24')}
                   {user?.role === 'super_admin' && (
                     renderSortHeader('Distributor', 'distributorName', 'text-indigo-600 dark:text-indigo-400')
@@ -436,13 +564,13 @@ export default function ItemsPage() {
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-800 dark:text-slate-200">
                 {loading ? (
                   <tr>
-                    <td colSpan={16} className="py-12 text-center text-slate-400 font-semibold">
+                    <td colSpan={17} className="py-12 text-center text-slate-400 font-semibold">
                       Loading SKU catalog...
                     </td>
                   </tr>
                 ) : sortedItems.length === 0 ? (
                   <tr>
-                    <td colSpan={16} className="py-12 text-center text-slate-400 space-y-2">
+                    <td colSpan={17} className="py-12 text-center text-slate-400 space-y-2">
                       <Package className="w-8 h-8 mx-auto text-slate-300" />
                       <p className="font-semibold text-slate-600">No SKU items found</p>
                       <p className="text-xs">Add a new SKU item or upload via CSV template.</p>
@@ -500,8 +628,18 @@ export default function ItemsPage() {
                             {item.gstRate ?? 0}%
                           </span>
                         </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-slate-600 dark:text-slate-300">
+                          ₹ {formatPaise(item.avgCost ?? item.purchasePrice ?? 0)}
+                        </td>
                         <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-800 dark:text-slate-200">
-                          {(item.stockQty || 0).toLocaleString('en-IN')}
+                          <span className={(item.reorderLevel || 0) > 0 && (item.stockQty || 0) <= item.reorderLevel ? 'text-rose-600 dark:text-rose-400' : ''}>
+                            {(item.stockQty || 0).toLocaleString('en-IN')}
+                          </span>
+                          {(item.reorderLevel || 0) > 0 && (
+                            <span className="block text-[9px] text-slate-400 font-normal">
+                              Min: {item.reorderLevel}
+                            </span>
+                          )}
                         </td>
                         {user?.role === 'super_admin' && (
                           <td className="py-2.5 px-3 whitespace-nowrap">
@@ -794,7 +932,19 @@ export default function ItemsPage() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                  <div>
+                    <label className="block font-semibold mb-1 text-slate-600">Reorder Alert Level</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      placeholder="0 = disabled"
+                      value={reorderLevel}
+                      onChange={(e) => setReorderLevel(e.target.value)}
+                      className="w-full px-3 py-2 border rounded-xl bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 outline-none font-bold"
+                    />
+                  </div>
                   <div>
                     <label className="block font-semibold mb-1 text-slate-600">UPC Code</label>
                     <input
@@ -816,6 +966,15 @@ export default function ItemsPage() {
                     />
                   </div>
                 </div>
+                <label className="flex items-center gap-2 text-[11px] font-semibold text-slate-700 dark:text-slate-300 pt-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={trackStock}
+                    onChange={(e) => setTrackStock(e.target.checked)}
+                    className="w-4 h-4 rounded border-slate-300 text-blue-600"
+                  />
+                  Track perpetual inventory & post automatic COGS (5060) on sales/purchases
+                </label>
               </div>
 
               {/* Submit / Cancel Buttons */}
@@ -885,6 +1044,178 @@ export default function ItemsPage() {
                   )}
                 </tbody>
               </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Multi-Warehouse & Stock Transfer Modal */}
+      {isWarehouseOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl max-w-4xl w-full max-h-[90vh] overflow-y-auto border border-slate-200 dark:border-slate-800">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between sticky top-0 bg-white dark:bg-slate-900 z-10">
+              <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-slate-100">
+                <Warehouse className="w-5 h-5 text-indigo-600" />
+                <span>Warehouses & Inter-Warehouse Stock Transfer</span>
+              </div>
+              <button onClick={() => setIsWarehouseOpen(false)} className="p-1.5 text-slate-400 hover:text-slate-600">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-6 text-xs">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                {/* Create New Warehouse */}
+                <form onSubmit={handleCreateWarehouse} className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 space-y-3">
+                  <h4 className="font-bold text-slate-800 dark:text-slate-200 uppercase text-[10px] tracking-wider">
+                    Add Warehouse / Godown
+                  </h4>
+                  <div className="grid grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      required
+                      placeholder="Code (e.g. WH2)"
+                      value={newWarehouseCode}
+                      onChange={(e) => setNewWarehouseCode(e.target.value)}
+                      className="px-2.5 py-2 border rounded-lg font-mono uppercase bg-white dark:bg-slate-900"
+                    />
+                    <input
+                      type="text"
+                      required
+                      placeholder="Warehouse Name"
+                      value={newWarehouseName}
+                      onChange={(e) => setNewWarehouseName(e.target.value)}
+                      className="col-span-2 px-2.5 py-2 border rounded-lg bg-white dark:bg-slate-900"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="Location / Address (optional)"
+                    value={newWarehouseAddress}
+                    onChange={(e) => setNewWarehouseAddress(e.target.value)}
+                    className="w-full px-2.5 py-2 border rounded-lg bg-white dark:bg-slate-900"
+                  />
+                  <button
+                    type="submit"
+                    disabled={warehouseSubmitting}
+                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold disabled:opacity-50"
+                  >
+                    Create Warehouse
+                  </button>
+                </form>
+
+                {/* Inter-Warehouse Stock Transfer */}
+                <form onSubmit={handleTransferStock} className="p-4 rounded-xl border border-indigo-200 dark:border-indigo-900/50 bg-indigo-50/40 dark:bg-indigo-950/20 space-y-3">
+                  <h4 className="font-bold text-indigo-900 dark:text-indigo-200 uppercase text-[10px] tracking-wider flex items-center gap-1.5">
+                    <ArrowRightLeft className="w-3.5 h-3.5" />
+                    <span>Transfer Stock Between Warehouses</span>
+                  </h4>
+                  <select
+                    value={transferItemId}
+                    onChange={(e) => setTransferItemId(e.target.value)}
+                    className="w-full px-2.5 py-2 border rounded-lg bg-white dark:bg-slate-900 font-semibold"
+                    required
+                  >
+                    <option value="">-- Select SKU --</option>
+                    {items.filter((i) => i.trackStock !== false).map((i) => (
+                      <option key={i.id} value={i.id}>
+                        {i.skuCode ? `${i.skuCode} - ` : ''}{i.name || i.skuName} (Total: {i.stockQty || 0})
+                      </option>
+                    ))}
+                  </select>
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      value={transferFromWh}
+                      onChange={(e) => setTransferFromWh(e.target.value)}
+                      className="px-2.5 py-2 border rounded-lg bg-white dark:bg-slate-900"
+                      required
+                    >
+                      <option value="">From Warehouse</option>
+                      {warehouses.map((w) => (
+                        <option key={w.id} value={w.id}>{w.code} — {w.name}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={transferToWh}
+                      onChange={(e) => setTransferToWh(e.target.value)}
+                      className="px-2.5 py-2 border rounded-lg bg-white dark:bg-slate-900"
+                      required
+                    >
+                      <option value="">To Warehouse</option>
+                      {warehouses.map((w) => (
+                        <option key={w.id} value={w.id}>{w.code} — {w.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <input
+                      type="number"
+                      step="any"
+                      min="0.01"
+                      required
+                      placeholder="Qty"
+                      value={transferQty}
+                      onChange={(e) => setTransferQty(e.target.value)}
+                      className="px-2.5 py-2 border rounded-lg font-mono font-bold bg-white dark:bg-slate-900"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Transfer Note"
+                      value={transferNotes}
+                      onChange={(e) => setTransferNotes(e.target.value)}
+                      className="col-span-2 px-2.5 py-2 border rounded-lg bg-white dark:bg-slate-900"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={warehouseSubmitting}
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold disabled:opacity-50"
+                  >
+                    Transfer Stock
+                  </button>
+                </form>
+              </div>
+
+              {/* Warehouse Stock Breakdown Table */}
+              <div>
+                <h4 className="font-bold text-slate-700 dark:text-slate-300 uppercase text-[10px] tracking-wider mb-2">
+                  Warehouses ({warehouses.length}) & Live Godown Stock
+                </h4>
+                <div className="border rounded-xl overflow-hidden border-slate-200 dark:border-slate-700">
+                  <table className="w-full text-left border-collapse">
+                    <thead className="bg-slate-50 dark:bg-slate-800 text-[10px] uppercase text-slate-500">
+                      <tr>
+                        <th className="py-2.5 px-3">Warehouse</th>
+                        <th className="py-2.5 px-3">Address</th>
+                        <th className="py-2.5 px-3">SKU</th>
+                        <th className="py-2.5 px-3 text-right">Stock Qty</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {warehouses.map((w) => {
+                        const whRows = stockByWarehouse.filter((s) => s.warehouseId === w.id && s.qty !== 0);
+                        if (whRows.length === 0) {
+                          return (
+                            <tr key={w.id}>
+                              <td className="py-2 px-3 font-bold">{w.code} — {w.name} {w.isDefault ? '(Default)' : ''}</td>
+                              <td className="py-2 px-3 text-slate-500">{w.address || '-'}</td>
+                              <td colSpan={2} className="py-2 px-3 text-slate-400 italic">No stock in this warehouse yet</td>
+                            </tr>
+                          );
+                        }
+                        return whRows.map((row: any, rIdx: number) => (
+                          <tr key={`${w.id}-${row.itemId}`}>
+                            <td className="py-2 px-3 font-bold">{rIdx === 0 ? `${w.code} — ${w.name}${w.isDefault ? ' (Default)' : ''}` : ''}</td>
+                            <td className="py-2 px-3 text-slate-500">{rIdx === 0 ? (w.address || '-') : ''}</td>
+                            <td className="py-2 px-3">{row.itemName}</td>
+                            <td className="py-2 px-3 text-right font-mono font-bold text-blue-700 dark:text-blue-300">{row.qty}</td>
+                          </tr>
+                        ));
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
             </div>
           </div>
         </div>

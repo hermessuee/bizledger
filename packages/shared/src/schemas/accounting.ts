@@ -27,6 +27,8 @@ export const createPartySchema = z.object({
   email: z.string().email().optional().nullable().or(z.literal('')),
   address: z.string().optional().nullable(),
   creditDays: z.number().int().min(0).default(0),
+  creditLimit: z.number().int().min(0).optional().nullable(), // in paise
+  blockOnCreditLimit: z.boolean().optional().default(false),
   openingBalance: z.number().int().default(0), // in paise
   discountPercentage: z.number().min(0).max(100).optional().nullable(),
   isActive: z.boolean().default(true),
@@ -54,6 +56,8 @@ export const createItemSchema = z.object({
   discountPercentage: z.number().min(0).max(100).optional().nullable(),
   trackStock: z.boolean().default(false),
   stockQty: z.number().default(0),
+  avgCost: z.number().int().min(0).optional(),
+  reorderLevel: z.number().min(0).optional(),
 });
 export type CreateItemInput = z.infer<typeof createItemSchema>;
 
@@ -88,6 +92,7 @@ export const createDocumentSchema = z.object({
   docDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be YYYY-MM-DD'),
   dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be YYYY-MM-DD').optional().nullable(),
   partyId: z.string().min(1, 'Party is required'),
+  warehouseId: z.string().optional().nullable(),
   placeOfSupply: z.string().min(2, 'Place of supply state code is required'),
   subtotal: z.number().int(),
   taxTotal: z.number().int(),

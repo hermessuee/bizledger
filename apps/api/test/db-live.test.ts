@@ -89,7 +89,16 @@ describe.runIf(Boolean(DEV_DB_URL))('Live Neon PostgreSQL (dev-phase1) Relationa
     expect(auditData.total).toBeGreaterThan(0);
     expect(Array.isArray(auditData.logs)).toBe(true);
 
-    // 7. Clean up the smoke-test item cleanly from Postgres & memory
+    // 7. Verify Phase 2 relational warehouse & party credit control persistence on dev-phase1
+    const whRes = await app.request('/api/v1/warehouses', {
+      headers: { Authorization: `Bearer ${saToken}`, 'X-Business-Id': targetBiz.id },
+    });
+    expect(whRes.status).toBe(200);
+    const whData = await whRes.json();
+    expect(Array.isArray(whData.warehouses)).toBe(true);
+    expect(whData.warehouses.length).toBeGreaterThanOrEqual(1);
+
+    // 8. Clean up the smoke-test item cleanly from Postgres & memory
     const delItemRes = await app.request(`/api/v1/items/${createdItem.id}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${saToken}`, 'X-Business-Id': targetBiz.id },

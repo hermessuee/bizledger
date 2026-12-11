@@ -113,6 +113,117 @@ settingsRoute.put(
   }
 );
 
+// POST /settings/year-close - Financial Year Closing: transfers P&L (Income/Expense) to Retained Earnings & locks period
+settingsRoute.post(
+  '/year-close',
+  requirePermission('settings', 'edit'),
+  requireRoles(['super_admin', 'owner']),
+  async (c) => {
+    const businessId = c.get('businessId');
+    const user = c.get('user');
+    const body = await c.req.json<{ fromDate: string; toDate: string; narration?: string }>();
+    const currentBiz = memoryStore.businesses.find((b) => b.id === businessId) || memoryStore.business;
+
+    if (!body.fromDate || !body.toDate || !/^\d{4}-\d{2}-\d{2}$/.test(body.fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(body.toDate)) {
+      return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Valid fromDate and toDate (YYYY-MM-DD) are required' } }, 400);
+    }
+    if (body.fromDate > body.toDate) {
+      return c.json({ error: { code: 'VALIDATION_ERROR', message: 'fromDate must be on or before toDate' } }, 400);
+    }
+    if (currentBiz.lockedUntilDate && body.toDate <= currentBiz.lockedUntilDate) {
+      return c.json({ error: { code: 'PERIOD_LOCKED', message: `Period up to ${currentBiz.lockedUntilDate} is already locked/closed.` } }, 403);
+    }
+
+    const retainedAccount = memoryStore.accounts.find((a) => a.businessId === currentBiz.id && a.code === '3020');
+    if (!retainedAccount) {
+      return c.json({ error: { code: 'NOT_FOUND', message: 'Retained Earnings account (3020) not configured' } }, 404);
+    }
+
+    const closingLines: Array<{ accountId: string; debit: number; credit: number }> = [];
+    let totalIncomeNet = 0;
+    let totalExpenseNet = 0;
+
+    for (const acct of memoryStore.accounts) {
+      if (acct.businessId !== currentBiz.id || (acct.type !== 'income' && acct.type !== 'expense')) continue;
+      let debit = 0;
+      let credit = 0;
+      for (const je of memoryStore.journalEntries) {
+        if (je.businessId === currentBiz.id && !je.isVoid && je.entryDate >= body.fromDate && je.entryDate <= body.toDate) {
+          for (const l of je.lines) {
+            if (l.accountId === acct.id) {
+              debit += l.debit || 0;
+              credit += l.credit || 0;
+            }
+          }
+        }
+      }
+      if (acct.type === 'income') {
+        const netIncome = credit - debit;
+        if (netIncome > 0) {
+          closingLines.push({ accountId: acct.id, debit: netIncome, credit: 0 });
+          totalIncomeNet += netIncome;
+        } else if (netIncome < 0) {
+          closingLines.push({ accountId: acct.id, debit: 0, credit: -netIncome });
+          totalIncomeNet += netIncome;
+        }
+      } else {
+        const netExpense = debit - credit;
+        if (netExpense > 0) {
+          closingLines.push({ accountId: acct.id, debit: 0, credit: netExpense });
+          totalExpenseNet += netExpense;
+        } else if (netExpense < 0) {
+          closingLines.push({ accountId: acct.id, debit: -netExpense, credit: 0 });
+          totalExpenseNet += netExpense;
+        }
+      }
+    }
+
+    const netProfitTransferred = totalIncomeNet - totalExpenseNet;
+    if (netProfitTransferred > 0) {
+      closingLines.push({ accountId: retainedAccount.id, debit: 0, credit: netProfitTransferred });
+    } else if (netProfitTransferred < 0) {
+      closingLines.push({ accountId: retainedAccount.id, debit: -netProfitTransferred, credit: 0 });
+    }
+
+    let closingEntry: any = null;
+    await memoryStore.runAtomic(async (client) => {
+      if (closingLines.length >= 2) {
+        closingEntry = memoryStore.createJournalEntry({
+          businessId: currentBiz.id,
+          entryDate: body.toDate,
+          narration: body.narration?.trim() || `Financial Year Close (${body.fromDate} to ${body.toDate})`,
+          sourceType: 'year_close',
+          sourceId: currentBiz.id,
+          createdBy: user.id,
+          lines: closingLines,
+        });
+        if (client) await insertJournalEntryRel(client, closingEntry);
+      }
+
+      currentBiz.lockedUntilDate = body.toDate;
+      currentBiz.version = Number(currentBiz.version ?? 1) + 1;
+      if (client) await upsertBusinessRel(client, currentBiz);
+
+      recordAuditLog({
+        businessId: currentBiz.id,
+        userId: user.id,
+        action: 'CLOSE_FINANCIAL_YEAR',
+        entity: 'settings',
+        entityId: currentBiz.id,
+        details: { fromDate: body.fromDate, toDate: body.toDate, netProfitTransferred, entryNo: closingEntry?.entryNo || null },
+        client,
+      });
+    });
+
+    return c.json({
+      success: true,
+      closingEntry,
+      netProfitTransferred,
+      lockedUntilDate: currentBiz.lockedUntilDate,
+    });
+  }
+);
+
 // Audit Log Viewer (Full DB-backed history with pagination, no 500 cap)
 export const auditRoute = new Hono<AppContext>();
 auditRoute.use('/*', authMiddleware);

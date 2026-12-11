@@ -620,4 +620,380 @@ reports.get('/psr', requirePermission('reports', 'view'), async (c) => {
   });
 });
 
+// GET /reports/cash-flow - Cash & Bank Flow Statement (Operating, Investing, Financing)
+reports.get('/cash-flow', requirePermission('reports', 'view'), (c) => {
+  const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const queryBiz = c.req.query('businessId');
+  const isAll = isSuperAdmin && (queryBiz === 'all' || (!queryBiz && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000')));
+  const targetBizId = isAll ? 'all' : (isSuperAdmin && queryBiz && queryBiz !== 'all' ? queryBiz : businessId);
+  const fromDate = c.req.query('fromDate') || '';
+  const toDate = c.req.query('toDate') || '';
+
+  const scopedAccounts = isAll ? memoryStore.accounts : memoryStore.accounts.filter((a) => a.businessId === targetBizId);
+  const acctMap = new Map(scopedAccounts.map((a) => [a.id, a]));
+  const cashBankCodes = new Set(['1010', '1020']);
+
+  let openingBalance = 0;
+  let netOperating = 0;
+  let netInvesting = 0;
+  let netFinancing = 0;
+
+  const operatingMap = new Map<string, number>();
+  const investingMap = new Map<string, number>();
+  const financingMap = new Map<string, number>();
+
+  for (const entry of memoryStore.journalEntries) {
+    if ((!isAll && entry.businessId !== targetBizId) || entry.isVoid) continue;
+
+    let entryCashDelta = 0;
+    const counterTypes: Array<{ code: string; name: string; type: string }> = [];
+
+    for (const line of entry.lines) {
+      const acct = acctMap.get(line.accountId);
+      if (!acct) continue;
+      if (cashBankCodes.has(acct.code)) {
+        entryCashDelta += (line.debit || 0) - (line.credit || 0);
+      } else {
+        counterTypes.push({ code: acct.code, name: acct.name, type: acct.type });
+      }
+    }
+
+    if (entryCashDelta === 0) continue;
+
+    if (fromDate && entry.entryDate < fromDate) {
+      openingBalance += entryCashDelta;
+      continue;
+    }
+    if (toDate && entry.entryDate > toDate) continue;
+
+    const primaryCounter = counterTypes[0];
+    const label = primaryCounter
+      ? `${primaryCounter.code} — ${primaryCounter.name}`
+      : (entry.narration || 'Cash / Bank Movement');
+
+    if (primaryCounter?.type === 'equity' || /^3/.test(primaryCounter?.code || '')) {
+      netFinancing += entryCashDelta;
+      financingMap.set(label, (financingMap.get(label) || 0) + entryCashDelta);
+    } else if (
+      primaryCounter?.type === 'asset' &&
+      !['1010', '1020', '1030', '1040', '1050', '1051', '1052', '1060'].includes(primaryCounter.code)
+    ) {
+      netInvesting += entryCashDelta;
+      investingMap.set(label, (investingMap.get(label) || 0) + entryCashDelta);
+    } else {
+      netOperating += entryCashDelta;
+      operatingMap.set(label, (operatingMap.get(label) || 0) + entryCashDelta);
+    }
+  }
+
+  const toRows = (m: Map<string, number>) =>
+    Array.from(m.entries()).map(([label, amount]) => ({ label, amount }));
+
+  const netCashFlow = netOperating + netInvesting + netFinancing;
+  const closingBalance = openingBalance + netCashFlow;
+
+  return c.json({
+    period: { fromDate, toDate },
+    openingBalance,
+    operatingRows: toRows(operatingMap),
+    investingRows: toRows(investingMap),
+    financingRows: toRows(financingMap),
+    netOperating,
+    netInvesting,
+    netFinancing,
+    netCashFlow,
+    closingBalance,
+  });
+});
+
+// GET /reports/ageing - Outstanding Receivables & Payables Ageing (0-30, 31-60, 61-90, 90+ days)
+reports.get('/ageing', requirePermission('reports', 'view'), (c) => {
+  const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const queryBiz = c.req.query('businessId');
+  const isAll = isSuperAdmin && (queryBiz === 'all' || (!queryBiz && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000')));
+  const targetBizId = isAll ? 'all' : (isSuperAdmin && queryBiz && queryBiz !== 'all' ? queryBiz : businessId);
+  const kind = (c.req.query('kind') === 'payable' ? 'payable' : 'receivable') as 'receivable' | 'payable';
+  const asOfDate = c.req.query('asOfDate') || new Date().toISOString().split('T')[0];
+
+  const docType = kind === 'payable' ? 'purchase_bill' : 'sales_invoice';
+  const asOfMs = new Date(`${asOfDate}T00:00:00Z`).getTime();
+
+  const partyBucketMap = new Map<string, {
+    partyId: string;
+    partyName: string;
+    creditDays: number;
+    creditLimit: number;
+    current: number;
+    days1to30: number;
+    days31to60: number;
+    days61to90: number;
+    days90plus: number;
+    totalOutstanding: number;
+    invoiceCount: number;
+  }>();
+
+  const documentRows: any[] = [];
+  const totals = { current: 0, days1to30: 0, days31to60: 0, days61to90: 0, days90plus: 0, totalOutstanding: 0 };
+
+  for (const doc of memoryStore.documents) {
+    if ((!isAll && doc.businessId !== targetBizId) || doc.status !== 'posted' || doc.docType !== docType) continue;
+    if (doc.docDate > asOfDate) continue;
+    const outstanding = Math.max(0, (doc.total || 0) - (doc.paidAmount || 0));
+    if (outstanding <= 0) continue;
+
+    const party = memoryStore.parties.find((p) => p.id === doc.partyId);
+    const refDateStr = doc.dueDate || doc.docDate;
+    const refMs = new Date(`${refDateStr}T00:00:00Z`).getTime();
+    const ageDays = Math.floor((asOfMs - refMs) / (1000 * 60 * 60 * 24));
+
+    let bucketKey: 'current' | 'days1to30' | 'days31to60' | 'days61to90' | 'days90plus' = 'current';
+    if (ageDays > 90) bucketKey = 'days90plus';
+    else if (ageDays > 60) bucketKey = 'days61to90';
+    else if (ageDays > 30) bucketKey = 'days31to60';
+    else if (ageDays > 0) bucketKey = 'days1to30';
+
+    totals[bucketKey] += outstanding;
+    totals.totalOutstanding += outstanding;
+
+    const pEntry = partyBucketMap.get(doc.partyId) || {
+      partyId: doc.partyId,
+      partyName: party?.name || 'Unknown Party',
+      creditDays: party?.creditDays || 0,
+      creditLimit: party?.creditLimit || 0,
+      current: 0,
+      days1to30: 0,
+      days31to60: 0,
+      days61to90: 0,
+      days90plus: 0,
+      totalOutstanding: 0,
+      invoiceCount: 0,
+    };
+    pEntry[bucketKey] += outstanding;
+    pEntry.totalOutstanding += outstanding;
+    pEntry.invoiceCount += 1;
+    partyBucketMap.set(doc.partyId, pEntry);
+
+    documentRows.push({
+      documentId: doc.id,
+      docNo: doc.docNo,
+      docDate: doc.docDate,
+      dueDate: doc.dueDate || null,
+      partyId: doc.partyId,
+      partyName: party?.name || 'Unknown Party',
+      total: doc.total,
+      paidAmount: doc.paidAmount || 0,
+      outstanding,
+      daysOverdue: Math.max(0, ageDays),
+      bucket: bucketKey,
+    });
+  }
+
+  const partyRows = Array.from(partyBucketMap.values()).sort((a, b) => b.totalOutstanding - a.totalOutstanding);
+  documentRows.sort((a, b) => b.daysOverdue - a.daysOverdue);
+
+  return c.json({
+    kind,
+    asOfDate,
+    totals,
+    partyRows,
+    documentRows,
+  });
+});
+
+// GET /reports/stock-valuation - Weighted-Average Stock Valuation, COGS & Fast/Slow Moving Analytics
+reports.get('/stock-valuation', requirePermission('reports', 'view'), (c) => {
+  const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const queryBiz = c.req.query('businessId');
+  const isAll = isSuperAdmin && (queryBiz === 'all' || (!queryBiz && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000')));
+  const targetBizId = isAll ? 'all' : (isSuperAdmin && queryBiz && queryBiz !== 'all' ? queryBiz : businessId);
+  const fromDate = c.req.query('fromDate') || '';
+  const toDate = c.req.query('toDate') || '';
+
+  const today = new Date().toISOString().split('T')[0];
+  const soonDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+
+  const scopedItems = isAll
+    ? memoryStore.items
+    : memoryStore.items.filter((i) => i.businessId === targetBizId);
+
+  let totalUnits = 0;
+  let totalStockValue = 0;
+  let totalCogsPeriod = 0;
+  let lowStockCount = 0;
+  let expiringSoonCount = 0;
+
+  const rows = scopedItems.map((item) => {
+    const mvs = memoryStore.stockMovements.filter(
+      (m) =>
+        m.itemId === item.id &&
+        (!fromDate || m.movementDate >= fromDate) &&
+        (!toDate || m.movementDate <= toDate)
+    );
+
+    let inwardsQty = 0;
+    let outwardsQty = 0;
+    let soldQtyPeriod = 0;
+    let cogsPeriod = 0;
+
+    for (const m of mvs) {
+      if (m.movementType === 'transfer_in' || m.movementType === 'transfer_out') continue;
+      if (m.qtyDelta > 0) inwardsQty += m.qtyDelta;
+      else if (m.qtyDelta < 0) outwardsQty += Math.abs(m.qtyDelta);
+
+      if (m.movementType === 'sale') {
+        const q = Math.abs(m.qtyDelta);
+        soldQtyPeriod += q;
+        cogsPeriod += Math.round(q * (m.unitCost || item.avgCost || item.purchasePrice || 0));
+      } else if (m.movementType === 'sale_return') {
+        soldQtyPeriod -= m.qtyDelta;
+        cogsPeriod -= Math.round(m.qtyDelta * (m.unitCost || item.avgCost || item.purchasePrice || 0));
+      }
+    }
+
+    const closingQty = Number(item.stockQty || 0);
+    const avgCost = Number(item.avgCost ?? item.purchasePrice ?? 0);
+    const closingValue = Math.round(closingQty * avgCost);
+    const reorderLevel = Number(item.reorderLevel || 0);
+    const isLowStock = reorderLevel > 0 && closingQty <= reorderLevel;
+    const isExpired = Boolean(item.expiryDate && /^\d{4}-\d{2}-\d{2}$/.test(item.expiryDate) && item.expiryDate < today);
+    const isExpiringSoon = Boolean(
+      item.expiryDate &&
+        /^\d{4}-\d{2}-\d{2}$/.test(item.expiryDate) &&
+        item.expiryDate >= today &&
+        item.expiryDate <= soonDate
+    );
+
+    if (isLowStock) lowStockCount++;
+    if (isExpired || isExpiringSoon) expiringSoonCount++;
+    totalUnits += closingQty;
+    totalStockValue += closingValue;
+    totalCogsPeriod += Math.max(0, cogsPeriod);
+
+    const velocity = soldQtyPeriod >= 20 ? 'Fast Moving' : soldQtyPeriod > 0 ? 'Normal' : 'Slow / Dead Stock';
+
+    return {
+      id: item.id,
+      name: item.name,
+      skuCode: item.skuCode || null,
+      category: item.category || '-',
+      productBatch: item.productBatch || '-',
+      expiryDate: item.expiryDate || null,
+      unit: item.unit || 'PCS',
+      inwardsQty,
+      outwardsQty,
+      soldQtyPeriod,
+      closingQty,
+      avgCost,
+      salePrice: item.rlp ?? item.salePrice ?? 0,
+      closingValue,
+      cogsPeriod: Math.max(0, cogsPeriod),
+      reorderLevel,
+      isLowStock,
+      isExpired,
+      isExpiringSoon,
+      velocity,
+    };
+  });
+
+  rows.sort((a, b) => b.closingValue - a.closingValue);
+
+  return c.json({
+    period: { fromDate, toDate },
+    summary: {
+      totalSkus: rows.length,
+      totalUnits,
+      totalStockValue,
+      totalCogsPeriod,
+      lowStockCount,
+      expiringSoonCount,
+    },
+    items: rows,
+  });
+});
+
+// GET /reports/party-statement/:partyId - Customer or Vendor Statement of Account
+reports.get('/party-statement/:partyId', requirePermission('reports', 'view'), (c) => {
+  const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const partyId = c.req.param('partyId');
+  const fromDate = c.req.query('fromDate') || '';
+  const toDate = c.req.query('toDate') || '';
+
+  const party = memoryStore.parties.find((p) => p.id === partyId && (isSuperAdmin || p.businessId === businessId));
+  if (!party) {
+    return c.json({ error: { code: 'NOT_FOUND', message: 'Party not found' } }, 404);
+  }
+
+  let runningBalance = Number(party.openingBalance || 0);
+  const isCustomer = party.kind === 'customer';
+  const rows: any[] = [];
+  let totalDebit = 0;
+  let totalCredit = 0;
+
+  const sortedEntries = [...memoryStore.journalEntries]
+    .filter((e) => e.businessId === party.businessId && !e.isVoid)
+    .sort((a, b) => a.entryDate.localeCompare(b.entryDate) || a.createdAt.localeCompare(b.createdAt));
+
+  for (const entry of sortedEntries) {
+    let partyDebit = 0;
+    let partyCredit = 0;
+    for (const l of entry.lines) {
+      if (l.partyId === party.id) {
+        partyDebit += l.debit || 0;
+        partyCredit += l.credit || 0;
+      }
+    }
+    if (partyDebit === 0 && partyCredit === 0) continue;
+
+    const delta = isCustomer ? partyDebit - partyCredit : partyCredit - partyDebit;
+    if (fromDate && entry.entryDate < fromDate) {
+      runningBalance += delta;
+      continue;
+    }
+    if (toDate && entry.entryDate > toDate) continue;
+
+    totalDebit += partyDebit;
+    totalCredit += partyCredit;
+    runningBalance += delta;
+
+    rows.push({
+      entryId: entry.id,
+      date: entry.entryDate,
+      entryNo: entry.entryNo,
+      sourceType: entry.sourceType || 'journal',
+      narration: entry.narration || '-',
+      debit: partyDebit,
+      credit: partyCredit,
+      runningBalance,
+    });
+  }
+
+  const openingBalance = runningBalance - (isCustomer ? totalDebit - totalCredit : totalCredit - totalDebit);
+
+  return c.json({
+    party: {
+      id: party.id,
+      name: party.name,
+      kind: party.kind,
+      gstin: party.gstin || null,
+      phone: party.phone || party.mobileNumber || null,
+      creditDays: party.creditDays || 0,
+      creditLimit: party.creditLimit || 0,
+    },
+    period: { fromDate, toDate },
+    openingBalance,
+    totalDebit,
+    totalCredit,
+    closingBalance: runningBalance,
+    rows,
+  });
+});
+
 export { reports as reportRoutes };

@@ -4,7 +4,7 @@ import React, { useState, useEffect } from 'react';
 import { AppShell } from '@/components/layout/AppShell';
 import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
-import { Save, BellRing, Building, Lock, Download, Upload, ShieldAlert } from 'lucide-react';
+import { Save, BellRing, Building, Lock, Download, Upload, ShieldAlert, CalendarCheck2 } from 'lucide-react';
 
 export default function SettingsPage() {
   const { user, hasPermission } = useAuth();
@@ -24,6 +24,13 @@ export default function SettingsPage() {
   // Financial Period Locking state
   const [lockedUntilDate, setLockedUntilDate] = useState('');
   const [lockSaving, setLockSaving] = useState(false);
+
+  // Financial Year Closing state
+  const [closeFromDate, setCloseFromDate] = useState(() => `${new Date().getFullYear() - 1}-04-01`);
+  const [closeToDate, setCloseToDate] = useState(() => `${new Date().getFullYear()}-03-31`);
+  const [closeNarration, setCloseNarration] = useState('');
+  const [yearClosing, setYearClosing] = useState(false);
+  const [yearCloseResult, setYearCloseResult] = useState<any>(null);
 
   // Backup & Restore state
   const [backupBusy, setBackupBusy] = useState(false);
@@ -107,6 +114,35 @@ export default function SettingsPage() {
       alert(err.message || 'Failed to update period lock');
     } finally {
       setLockSaving(false);
+    }
+  };
+
+  const handleCloseFinancialYear = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!closeFromDate || !closeToDate) return;
+    if (
+      !confirm(
+        `Closing Financial Year (${closeFromDate} to ${closeToDate}) transfers net Profit & Loss into Retained Earnings (3020) and automatically locks the period up to ${closeToDate}. Continue?`
+      )
+    ) {
+      return;
+    }
+    setYearClosing(true);
+    setMessage('');
+    setYearCloseResult(null);
+    try {
+      const res = await api.post('/api/v1/settings/year-close', {
+        fromDate: closeFromDate,
+        toDate: closeToDate,
+        narration: closeNarration.trim() || undefined,
+      });
+      setYearCloseResult(res);
+      setLockedUntilDate(res.lockedUntilDate || closeToDate);
+      setMessage(`Financial Year closed up to ${res.lockedUntilDate}. Retained Earnings updated.`);
+    } catch (err: any) {
+      alert(err.message || 'Failed to close financial year');
+    } finally {
+      setYearClosing(false);
     }
   };
 
@@ -351,6 +387,66 @@ export default function SettingsPage() {
               </>
             )}
           </div>
+        </div>
+
+        {/* Financial Year Closing */}
+        <div className="bg-white dark:bg-slate-900 p-5 rounded-xl border border-amber-200 dark:border-amber-900/50 space-y-4 text-xs">
+          <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100 border-b pb-2 flex items-center space-x-2">
+            <CalendarCheck2 className="w-4 h-4 text-amber-600" />
+            <span>Financial Year Closing (Retained Earnings Transfer)</span>
+          </h3>
+          <p className="text-[11px] text-slate-500">
+            Zeroes out all Income and Expense ledgers for the selected fiscal year into Retained Earnings (3020) via a balanced closing journal entry, and automatically sets the period lock through the closing date.
+          </p>
+          <form onSubmit={handleCloseFinancialYear} className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+            <div>
+              <label className="block font-semibold mb-1">FY Start Date *</label>
+              <input
+                type="date"
+                required
+                disabled={!canLockOrRestore || yearClosing}
+                value={closeFromDate}
+                onChange={(e) => setCloseFromDate(e.target.value)}
+                className="w-full px-3 py-2 border rounded-lg font-mono disabled:opacity-60"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold mb-1">FY Closing Date *</label>
+              <input
+                type="date"
+                required
+                disabled={!canLockOrRestore || yearClosing}
+                value={closeToDate}
+                onChange={(e) => setCloseToDate(e.target.value)}
+                className="w-full px-3 py-2 border rounded-lg font-mono disabled:opacity-60"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold mb-1">Closing Narration</label>
+              <input
+                type="text"
+                disabled={!canLockOrRestore || yearClosing}
+                placeholder="Optional journal note"
+                value={closeNarration}
+                onChange={(e) => setCloseNarration(e.target.value)}
+                className="w-full px-3 py-2 border rounded-lg disabled:opacity-60"
+              />
+            </div>
+            {canLockOrRestore && (
+              <button
+                type="submit"
+                disabled={yearClosing}
+                className="px-4 py-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-lg font-bold"
+              >
+                {yearClosing ? 'Closing FY...' : 'Close Financial Year'}
+              </button>
+            )}
+          </form>
+          {yearCloseResult && (
+            <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-emerald-900 dark:text-emerald-200 font-medium">
+              Year-end entry <strong>{yearCloseResult.closingEntry?.entryNo}</strong> posted. Net Profit transferred: <strong>₹ {((yearCloseResult.netProfitTransferred || 0) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</strong>. Period locked until <strong>{yearCloseResult.lockedUntilDate}</strong>.
+            </div>
+          )}
         </div>
 
         {/* Backup & Restore */}
