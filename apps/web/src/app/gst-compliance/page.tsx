@@ -2,11 +2,13 @@
 
 import React, { useEffect, useState } from 'react';
 import { AppShell } from '@/components/layout/AppShell';
+import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
 import { formatPaise } from '@bizledger/shared';
 import { FileBadge2, QrCode, Truck, ShieldCheck, XCircle } from 'lucide-react';
 
 export default function GstCompliancePage() {
+  const { business } = useAuth();
   const [tab, setTab] = useState<'gstr3b' | 'gstr2b' | 'einvoice' | 'eway' | 'tds'>('gstr3b');
   const [gstr3b, setGstr3b] = useState<any>(null);
   const [records, setRecords] = useState<any[]>([]);
@@ -32,13 +34,13 @@ export default function GstCompliancePage() {
       setRecords(rec.records || []);
       const docList = (dRes.documents || []).filter((d: any) => d.status === 'posted');
       setDocs(docList);
-      if (!selectedDocId && docList[0]) setSelectedDocId(docList[0].id);
+      if (docList[0] && (!selectedDocId || !docList.some((d: any) => d.id === selectedDocId))) setSelectedDocId(docList[0].id);
     } catch (e: any) {
       setMsg({ type: 'err', text: e?.message || 'Failed to load GST compliance data' });
     }
   };
 
-  useEffect(() => { loadAll(); }, []);
+  useEffect(() => { loadAll(); }, [business?.id]);
 
   const run2bReconcile = async () => {
     try {
@@ -73,6 +75,14 @@ export default function GstCompliancePage() {
       await api.post(`/api/v1/finance-gst/gst/records/${id}/cancel`, {});
       await loadAll();
     } catch (e: any) { setMsg({ type: 'err', text: e?.message || 'Cancel failed' }); }
+  };
+
+  const syncRecord = async (id: string) => {
+    try {
+      await api.post(`/api/v1/finance-gst/gst/records/${id}/sync-status`, {});
+      setMsg({ type: 'ok', text: 'Synced status from GSP.' });
+      await loadAll();
+    } catch (e: any) { setMsg({ type: 'err', text: e?.message || 'Status sync failed' }); }
   };
 
   return (
@@ -151,10 +161,19 @@ export default function GstCompliancePage() {
               {records.filter((r) => r.recordType === (tab === 'einvoice' ? 'einvoice' : 'ewaybill')).map((r) => (
                 <div key={r.id} className="py-2 border-b border-slate-100 text-sm flex justify-between items-center">
                   <div>
-                    <div className="font-medium">{r.refNo} <span className="text-xs px-2 py-0.5 rounded bg-slate-100 ml-1">{r.status}</span></div>
-                    <div className="text-xs font-mono text-slate-500">{r.irn ? `IRN: ${r.irn.slice(0, 24)}...` : `EWB: ${r.ewbNo}`}</div>
+                    <div className="font-medium">
+                      {r.refNo}
+                      <span className="text-xs px-2 py-0.5 rounded bg-slate-100 ml-1">{r.status}</span>
+                      <span className={`text-[10px] px-2 py-0.5 rounded ml-1 uppercase font-semibold ${r.verificationStatus === 'verified' ? 'bg-emerald-100 text-emerald-800' : r.verificationStatus === 'failed' ? 'bg-red-100 text-red-800' : 'bg-amber-100 text-amber-800'}`}>
+                        {r.verificationStatus || 'unverified'}
+                      </span>
+                    </div>
+                    <div className="text-xs font-mono text-slate-500">{r.irn ? `IRN: ${r.irn.slice(0, 24)}...` : r.ewbNo ? `EWB: ${r.ewbNo}` : 'No verified GSP ID'}</div>
                   </div>
-                  {r.status !== 'cancelled' && <button onClick={() => cancelRecord(r.id)} className="text-xs text-red-600 flex items-center gap-1"><XCircle className="w-3.5 h-3.5" /> Cancel</button>}
+                  <div className="flex items-center gap-2">
+                    {r.verificationStatus === 'pending' && <button onClick={() => syncRecord(r.id)} className="text-xs text-indigo-600 font-medium">Sync Status</button>}
+                    {r.status !== 'cancelled' && <button onClick={() => cancelRecord(r.id)} className="text-xs text-red-600 flex items-center gap-1"><XCircle className="w-3.5 h-3.5" /> Cancel</button>}
+                  </div>
                 </div>
               ))}
             </div>

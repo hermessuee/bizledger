@@ -2,11 +2,13 @@
 
 import React, { useEffect, useState } from 'react';
 import { AppShell } from '@/components/layout/AppShell';
+import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
 import { formatPaise } from '@bizledger/shared';
 import { ShoppingBag, Plus, CheckCircle2, ArrowRightCircle, History, DollarSign } from 'lucide-react';
 
 export default function PurchaseOrdersPage() {
+  const { business } = useAuth();
   const [tab, setTab] = useState<'docs' | 'pending' | 'price_history'>('docs');
   const [kindFilter, setKindFilter] = useState<string>('');
   const [docs, setDocs] = useState<any[]>([]);
@@ -37,14 +39,36 @@ export default function PurchaseOrdersPage() {
       setPriceHistory(hRes.history || []);
       setVendors(vRes.parties || []);
       setItems(iRes.items || []);
-      if (!partyId && vRes.parties?.[0]) setPartyId(vRes.parties[0].id);
-      if (!itemId && iRes.items?.[0]) setItemId(iRes.items[0].id);
+      const vList = vRes.parties || [];
+      const iList = iRes.items || [];
+      const chosenVendor = vList.find((v: any) => v.id === partyId) || vList[0];
+      if (chosenVendor && (!partyId || !vList.some((v: any) => v.id === partyId))) {
+        setPartyId(chosenVendor.id);
+      }
+      const compatItems = chosenVendor ? iList.filter((i: any) => i.businessId === chosenVendor.businessId) : iList;
+      if (compatItems[0] && (!itemId || !compatItems.some((i: any) => i.id === itemId))) {
+        setItemId(compatItems[0].id);
+      }
     } catch (e: any) {
       setMsg({ type: 'err', text: e?.message || 'Failed to load procurement data' });
     }
   };
 
-  useEffect(() => { loadAll(); }, [kindFilter]);
+  useEffect(() => { loadAll(); }, [kindFilter, business?.id]);
+
+  const selectedVendorObj = vendors.find((v) => v.id === partyId);
+  const filteredItems = selectedVendorObj ? items.filter((it) => it.businessId === selectedVendorObj.businessId) : items;
+
+  const handleVendorChange = (nextPartyId: string) => {
+    setPartyId(nextPartyId);
+    const vObj = vendors.find((v) => v.id === nextPartyId);
+    if (vObj) {
+      const compat = items.filter((it) => it.businessId === vObj.businessId);
+      if (compat[0] && !compat.some((it) => it.id === itemId)) {
+        setItemId(compat[0].id);
+      }
+    }
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,7 +116,7 @@ export default function PurchaseOrdersPage() {
     if (!val || Number(val) <= 0) return;
     try {
       await api.post(`/api/v1/purchase-ops/documents/${id}/landed-cost`, { amount: Math.round(Number(val) * 100) });
-      setMsg({ type: 'ok', text: 'Landed cost allocated proportionally across lines.' });
+      setMsg({ type: 'ok', text: 'Landed cost adjustment & Inventory/COGS GL journal posted cleanly.' });
       await loadAll();
     } catch (e: any) {
       setMsg({ type: 'err', text: e?.message || 'Landed cost allocation failed' });
@@ -139,15 +163,15 @@ export default function PurchaseOrdersPage() {
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">Vendor</label>
-                <select value={partyId} onChange={(e) => setPartyId(e.target.value)} className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-sm">
+                <select value={partyId} onChange={(e) => handleVendorChange(e.target.value)} className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-sm">
                   <option value="">Optional / Internal</option>
-                  {vendors.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+                  {vendors.map((v) => <option key={v.id} value={v.id}>{v.name}{v.distributorName && business?.id === 'all' ? ` (${v.distributorName})` : ''}</option>)}
                 </select>
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">Item</label>
                 <select value={itemId} onChange={(e) => setItemId(e.target.value)} className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-sm" required>
-                  {items.map((it) => <option key={it.id} value={it.id}>{it.name}</option>)}
+                  {filteredItems.map((it) => <option key={it.id} value={it.id}>{it.name}</option>)}
                 </select>
               </div>
               <div>

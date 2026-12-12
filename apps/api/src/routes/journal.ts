@@ -61,9 +61,12 @@ journal.post('/', requirePermission('journal', 'create'), async (c) => {
     return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid journal voucher', details: parsed.error.format() } }, 400);
   }
 
+  const firstAcct = parsed.data.lines[0]?.accountId
+    ? memoryStore.accounts.find((a) => a.id === parsed.data.lines[0].accountId)
+    : null;
   const targetBusinessId =
     user.role === 'super_admin' && (body.businessId || businessId === 'all')
-      ? body.businessId || memoryStore.businesses[0]?.id
+      ? body.businessId || firstAcct?.businessId || memoryStore.businesses[0]?.id
       : businessId;
 
   const lockedUntil = memoryStore.isDateLocked(targetBusinessId, parsed.data.entryDate);

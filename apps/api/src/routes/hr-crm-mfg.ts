@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { AppContext } from '../types';
 import { authMiddleware } from '../middleware/auth';
-import { requirePermission, requireAnyPermission } from '../middleware/permissions';
+import { requirePermission, requireAnyPermission, requireRoles } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
 import {
@@ -23,6 +23,7 @@ import {
 import { upsertPartyRel, insertJournalEntryRel } from '../db-relational';
 import {
   resolveEffectiveBusinessId,
+  isGlobalSuperAdmin,
   filterByTenantAndBranch,
   allocateEntDocNo,
   getOrCreateDefaultWarehouse,
@@ -35,13 +36,16 @@ hrCrmMfg.use('/*', authMiddleware);
 
 // BL-076 CRM Pipeline & 1-Click Customer Conversion
 hrCrmMfg.get('/crm/leads', requirePermission('hr_crm_mfg', 'view'), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
-  return c.json({ leads: memoryStore.enterprise.crmLeads.filter((l) => l.businessId === businessId) });
+  return c.json({ leads: memoryStore.enterprise.crmLeads.filter((l) => isAll || l.businessId === businessId) });
 });
 
 hrCrmMfg.post('/crm/leads', requirePermission('hr_crm_mfg', 'create'), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
+  const validStages = new Set(['new', 'qualified', 'proposal', 'won', 'lost']);
+  const stage = validStages.has(body.stage) ? body.stage : 'new';
   const lead: CrmLead = {
     id: crypto.randomUUID(),
     businessId,
@@ -49,7 +53,7 @@ hrCrmMfg.post('/crm/leads', requirePermission('hr_crm_mfg', 'create'), async (c)
     company: body.company || null,
     phone: body.phone || null,
     email: body.email || null,
-    stage: body.stage || 'lead',
+    stage,
     estimatedValue: Number(body.estimatedValue || 0),
     nextFollowUp: body.nextFollowUp || null,
     notes: body.notes || null,
@@ -65,8 +69,9 @@ hrCrmMfg.post('/crm/leads', requirePermission('hr_crm_mfg', 'create'), async (c)
 hrCrmMfg.patch('/crm/leads/:id', requirePermission('hr_crm_mfg', 'edit'), async (c) => {
   const id = c.req.param('id');
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
-  const lead = memoryStore.enterprise.crmLeads.find((l) => l.id === id && l.businessId === businessId);
+  const isAll = isGlobalSuperAdmin(c);
+  const reqBizId = resolveEffectiveBusinessId(c);
+  const lead = memoryStore.enterprise.crmLeads.find((l) => l.id === id && (isAll || l.businessId === reqBizId));
   if (!lead) return c.json({ error: { code: 'NOT_FOUND', message: 'Lead not found' } }, 404);
   await memoryStore.runAtomic(async (client) => {
     if (body.stage) lead.stage = body.stage;
@@ -79,9 +84,11 @@ hrCrmMfg.patch('/crm/leads/:id', requirePermission('hr_crm_mfg', 'edit'), async 
 
 hrCrmMfg.post('/crm/leads/:id/convert', requirePermission('hr_crm_mfg', 'edit'), async (c) => {
   const id = c.req.param('id');
-  const businessId = resolveEffectiveBusinessId(c);
-  const lead = memoryStore.enterprise.crmLeads.find((l) => l.id === id && l.businessId === businessId);
+  const isAll = isGlobalSuperAdmin(c);
+  const reqBizId = resolveEffectiveBusinessId(c);
+  const lead = memoryStore.enterprise.crmLeads.find((l) => l.id === id && (isAll || l.businessId === reqBizId));
   if (!lead) return c.json({ error: { code: 'NOT_FOUND', message: 'Lead not found' } }, 404);
+  const businessId = lead.businessId;
   if (lead.convertedPartyId) {
     return c.json({ error: { code: 'ALREADY_CONVERTED', message: 'Lead already converted to customer' } }, 409);
   }
@@ -150,8 +157,9 @@ hrCrmMfg.post('/employees', requireAnyPermission([['hr_crm_mfg', 'create'], ['en
 
 // BL-078 Attendance & Leave Requests
 hrCrmMfg.get('/attendance-leaves', requirePermission('hr_crm_mfg', 'view'), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
-  const list = memoryStore.enterprise.attendanceLeaves.filter((a) => a.businessId === businessId);
+  const list = memoryStore.enterprise.attendanceLeaves.filter((a) => isAll || a.businessId === businessId);
   return c.json({
     records: list.map((r) => ({
       ...r,
@@ -162,7 +170,10 @@ hrCrmMfg.get('/attendance-leaves', requirePermission('hr_crm_mfg', 'view'), (c) 
 
 hrCrmMfg.post('/attendance-leaves', requirePermission('hr_crm_mfg', 'create'), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
+  if (!body.employeeId || !memoryStore.enterprise.employees.some((e) => e.id === body.employeeId && e.businessId === businessId)) {
+    return c.json({ error: { code: 'EMPLOYEE_NOT_FOUND', message: 'Valid employeeId is required' } }, 404);
+  }
   const rec: AttendanceLeave = {
     id: crypto.randomUUID(),
     businessId,
@@ -184,9 +195,10 @@ hrCrmMfg.post('/attendance-leaves', requirePermission('hr_crm_mfg', 'create'), a
 
 hrCrmMfg.post('/attendance-leaves/:id/approve', requirePermission('hr_crm_mfg', 'edit'), async (c) => {
   const id = c.req.param('id');
-  const businessId = resolveEffectiveBusinessId(c);
+  const isAll = isGlobalSuperAdmin(c);
+  const reqBizId = resolveEffectiveBusinessId(c);
   const user = c.get('user');
-  const rec = memoryStore.enterprise.attendanceLeaves.find((r) => r.id === id && r.businessId === businessId);
+  const rec = memoryStore.enterprise.attendanceLeaves.find((r) => r.id === id && (isAll || r.businessId === reqBizId));
   if (!rec) return c.json({ error: { code: 'NOT_FOUND', message: 'Record not found' } }, 404);
   if (rec.status === 'approved') return c.json({ error: { code: 'ALREADY_APPROVED', message: 'Leave already approved' } }, 400);
 
@@ -205,13 +217,14 @@ hrCrmMfg.post('/attendance-leaves/:id/approve', requirePermission('hr_crm_mfg', 
   return c.json({ record: rec });
 });
 
-// BL-079 Monthly Payroll Processing & GL Expense Posting
-hrCrmMfg.get('/payroll', requirePermission('hr_crm_mfg', 'view'), (c) => {
+// BL-079 Monthly Payroll Processing & GL Expense Posting (Restricted to Accountant/Owner/SuperAdmin; P2 statutory PF/ESI/PT pending confirmation)
+hrCrmMfg.get('/payroll', requireRoles(['super_admin', 'owner', 'accountant']), requirePermission('hr_crm_mfg', 'view'), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
-  return c.json({ runs: memoryStore.enterprise.payrollRuns.filter((p) => p.businessId === businessId) });
+  return c.json({ runs: memoryStore.enterprise.payrollRuns.filter((p) => isAll || p.businessId === businessId) });
 });
 
-hrCrmMfg.post('/payroll/run', requirePermission('hr_crm_mfg', 'create'), async (c) => {
+hrCrmMfg.post('/payroll/run', requireRoles(['super_admin', 'owner', 'accountant']), requirePermission('hr_crm_mfg', 'create'), async (c) => {
   const body = await c.req.json();
   const businessId = resolveEffectiveBusinessId(c);
   const user = c.get('user');
@@ -285,10 +298,11 @@ hrCrmMfg.post('/payroll/run', requirePermission('hr_crm_mfg', 'create'), async (
 
 // BL-080 & BL-081 Manufacturing BOM & Production Orders
 hrCrmMfg.get('/manufacturing/boms', requirePermission('hr_crm_mfg', 'view'), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
   return c.json({
     boms: memoryStore.enterprise.manufacturingBoms
-      .filter((b) => b.businessId === businessId)
+      .filter((b) => isAll || b.businessId === businessId)
       .map((b) => ({
         ...b,
         finishedItemName: memoryStore.items.find((i) => i.id === b.finishedItemId)?.name || 'Finished Good',
@@ -298,7 +312,10 @@ hrCrmMfg.get('/manufacturing/boms', requirePermission('hr_crm_mfg', 'view'), (c)
 
 hrCrmMfg.post('/manufacturing/boms', requirePermission('hr_crm_mfg', 'create'), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
+  if (!body.finishedItemId || !memoryStore.items.some((i) => i.id === body.finishedItemId && i.businessId === businessId)) {
+    return c.json({ error: { code: 'ITEM_NOT_FOUND', message: 'Valid finishedItemId for business is required' } }, 404);
+  }
   const bom: ManufacturingBom = {
     id: crypto.randomUUID(),
     businessId,
@@ -319,10 +336,11 @@ hrCrmMfg.post('/manufacturing/boms', requirePermission('hr_crm_mfg', 'create'), 
 });
 
 hrCrmMfg.get('/manufacturing/production-orders', requirePermission('hr_crm_mfg', 'view'), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
   return c.json({
     orders: memoryStore.enterprise.productionOrders
-      .filter((po) => po.businessId === businessId)
+      .filter((po) => isAll || po.businessId === businessId)
       .map((po) => {
         const bom = memoryStore.enterprise.manufacturingBoms.find((b) => b.id === po.bomId);
         return {
@@ -335,7 +353,10 @@ hrCrmMfg.get('/manufacturing/production-orders', requirePermission('hr_crm_mfg',
 
 hrCrmMfg.post('/manufacturing/production-orders', requirePermission('hr_crm_mfg', 'create'), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
+  if (!body.bomId || !memoryStore.enterprise.manufacturingBoms.some((b) => b.id === body.bomId && b.businessId === businessId)) {
+    return c.json({ error: { code: 'BOM_NOT_FOUND', message: 'Valid bomId is required' } }, 404);
+  }
   const plannedDate = body.plannedDate || new Date().toISOString().split('T')[0];
   const order = await memoryStore.runAtomic(async (client) => {
     const orderNo = body.orderNo || await allocateEntDocNo(businessId, 'MFG', plannedDate, client);
@@ -361,10 +382,12 @@ hrCrmMfg.post('/manufacturing/production-orders', requirePermission('hr_crm_mfg'
 hrCrmMfg.post('/manufacturing/production-orders/:id/complete', requirePermission('hr_crm_mfg', 'edit'), async (c) => {
   const id = c.req.param('id');
   const body = await c.req.json().catch(() => ({}));
-  const businessId = resolveEffectiveBusinessId(c);
+  const isAll = isGlobalSuperAdmin(c);
+  const reqBizId = resolveEffectiveBusinessId(c);
   const user = c.get('user');
-  const po = memoryStore.enterprise.productionOrders.find((p) => p.id === id && p.businessId === businessId);
+  const po = memoryStore.enterprise.productionOrders.find((p) => p.id === id && (isAll || p.businessId === reqBizId));
   if (!po) return c.json({ error: { code: 'NOT_FOUND', message: 'Production order not found' } }, 404);
+  const businessId = po.businessId;
   if (po.status === 'completed') return c.json({ error: { code: 'ALREADY_COMPLETED', message: 'Production order already completed' } }, 400);
 
   const bom = memoryStore.enterprise.manufacturingBoms.find((b) => b.id === po.bomId && b.businessId === businessId);

@@ -23,9 +23,30 @@ import {
 import { insertJournalEntryRel } from '../db-relational';
 import {
   resolveEffectiveBusinessId,
+  resolveEffectiveBranchId,
+  assertBranchAccess,
+  isGlobalSuperAdmin,
   filterByTenantAndBranch,
   ensureSystemAccount,
 } from '../enterprise-utils';
+
+const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
+
+function getGspConfig(env: any) {
+  const apiUrl = (env?.GST_GSP_API_URL || (typeof process !== 'undefined' ? process.env?.GST_GSP_API_URL : '') || '').trim();
+  const clientId = (env?.GST_GSP_CLIENT_ID || (typeof process !== 'undefined' ? process.env?.GST_GSP_CLIENT_ID : '') || '').trim();
+  const clientSecret = (env?.GST_GSP_CLIENT_SECRET || (typeof process !== 'undefined' ? process.env?.GST_GSP_CLIENT_SECRET : '') || '').trim();
+  const gspEnv = (env?.GST_GSP_ENV || (typeof process !== 'undefined' ? process.env?.GST_GSP_ENV : '') || 'sandbox') as string;
+  const providerName = (env?.GST_GSP_PROVIDER_NAME || (typeof process !== 'undefined' ? process.env?.GST_GSP_PROVIDER_NAME : '') || 'nic_gsp') as string;
+  return {
+    configured: Boolean(apiUrl && clientId && clientSecret),
+    apiUrl: apiUrl.replace(/\/+$/, ''),
+    clientId,
+    clientSecret,
+    gspEnv,
+    providerName,
+  };
+}
 
 const financeGst = new Hono<AppContext>();
 financeGst.use('/*', authMiddleware);
@@ -33,7 +54,7 @@ financeGst.use('/*', authMiddleware);
 // BL-047 Contra Voucher (Cash <-> Bank or Bank <-> Bank)
 financeGst.post('/contra', requireAnyPermission([['fixed_assets', 'create'], ['journal', 'create'], ['banking', 'create']]), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
   const user = c.get('user');
   const amount = Number(body.amount || 0);
   if (amount <= 0) return c.json({ error: { code: 'INVALID_AMOUNT', message: 'Amount must be > 0' } }, 400);
@@ -67,13 +88,14 @@ financeGst.post('/contra', requireAnyPermission([['fixed_assets', 'create'], ['j
 
 // BL-048 Cost Centres & Cost-Centre P&L
 financeGst.get('/cost-centres', requireAnyPermission([['fixed_assets', 'view'], ['reports', 'view']]), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
-  return c.json({ costCentres: memoryStore.enterprise.costCentres.filter((cc) => cc.businessId === businessId) });
+  return c.json({ costCentres: memoryStore.enterprise.costCentres.filter((cc) => isAll || cc.businessId === businessId) });
 });
 
 financeGst.post('/cost-centres', requireAnyPermission([['fixed_assets', 'create'], ['settings', 'edit']]), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
   const cc: CostCentre = {
     id: crypto.randomUUID(),
     businessId,
@@ -125,17 +147,20 @@ financeGst.get('/fixed-assets', requirePermission('fixed_assets', 'view'), (c) =
 
 financeGst.post('/fixed-assets', requirePermission('fixed_assets', 'create'), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
   const user = c.get('user');
+  const branchId = resolveEffectiveBranchId(c, body.branchId);
+  const cost = Number(body.cost || 0);
+  if (cost <= 0) return c.json({ error: { code: 'INVALID_COST', message: 'Asset cost must be > 0' } }, 400);
   const asset: FixedAsset = {
     id: crypto.randomUUID(),
     businessId,
-    branchId: body.branchId || user.branchId || null,
+    branchId,
     code: (body.code || `FA-${Date.now().toString().slice(-4)}`).trim().toUpperCase(),
     name: body.name || 'Fixed Asset',
     category: body.category || 'Equipment',
     purchaseDate: body.purchaseDate || new Date().toISOString().split('T')[0],
-    cost: Number(body.cost || 0),
+    cost,
     salvageValue: Number(body.salvageValue || 0),
     usefulLifeMonths: Math.max(1, Number(body.usefulLifeMonths || 60)),
     accumulatedDep: Number(body.accumulatedDep || 0),
@@ -226,9 +251,10 @@ financeGst.post('/fixed-assets/run-depreciation', requirePermission('fixed_asset
 
 // BL-051 Budgets vs Actual
 financeGst.get('/budgets', requireAnyPermission([['fixed_assets', 'view'], ['reports', 'view']]), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
   const periodYm = c.req.query('periodYm');
-  let list = memoryStore.enterprise.budgets.filter((b) => b.businessId === businessId);
+  let list = memoryStore.enterprise.budgets.filter((b) => isAll || b.businessId === businessId);
   if (periodYm) list = list.filter((b) => b.periodYm === periodYm);
 
   const rows = list.map((b) => {
@@ -254,7 +280,10 @@ financeGst.get('/budgets', requireAnyPermission([['fixed_assets', 'view'], ['rep
 
 financeGst.post('/budgets', requirePermission('fixed_assets', 'create'), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
+  if (!body.accountId || !memoryStore.accounts.some((a) => a.id === body.accountId && a.businessId === businessId)) {
+    return c.json({ error: { code: 'ACCOUNT_NOT_FOUND', message: 'Valid accountId for business is required' } }, 400);
+  }
   const b: BudgetItem = {
     id: crypto.randomUUID(),
     businessId,
@@ -265,10 +294,11 @@ financeGst.post('/budgets', requirePermission('fixed_assets', 'create'), async (
   };
   await memoryStore.runAtomic(async (client) => {
     const existing = memoryStore.enterprise.budgets.find(
-      (x) => x.businessId === businessId && x.accountId === b.accountId && (x.costCentreId || null) === b.costCentreId && x.periodYm === b.periodYm
+      (x) => x.businessId === businessId && x.accountId === b.accountId && x.periodYm === b.periodYm
     );
     if (existing) {
       existing.amount = b.amount;
+      existing.costCentreId = b.costCentreId;
       if (client) await upsertBudgetRel(client, existing);
     } else {
       memoryStore.enterprise.budgets.push(b);
@@ -280,13 +310,14 @@ financeGst.post('/budgets', requirePermission('fixed_assets', 'create'), async (
 
 // BL-052 Recurring Templates & Deduplicated Execution
 financeGst.get('/recurring', requirePermission('fixed_assets', 'view'), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
-  return c.json({ templates: memoryStore.enterprise.recurringTemplates.filter((t) => t.businessId === businessId) });
+  return c.json({ templates: memoryStore.enterprise.recurringTemplates.filter((t) => isAll || t.businessId === businessId) });
 });
 
 financeGst.post('/recurring', requirePermission('fixed_assets', 'create'), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
   const tpl: RecurringTemplate = {
     id: crypto.randomUUID(),
     businessId,
@@ -308,10 +339,12 @@ financeGst.post('/recurring', requirePermission('fixed_assets', 'create'), async
 
 financeGst.post('/recurring/:id/run', requirePermission('fixed_assets', 'edit'), async (c) => {
   const id = c.req.param('id');
-  const businessId = resolveEffectiveBusinessId(c);
+  const isAll = isGlobalSuperAdmin(c);
+  const reqBizId = resolveEffectiveBusinessId(c);
   const user = c.get('user');
-  const tpl = memoryStore.enterprise.recurringTemplates.find((t) => t.id === id && t.businessId === businessId);
+  const tpl = memoryStore.enterprise.recurringTemplates.find((t) => t.id === id && (isAll || t.businessId === reqBizId));
   if (!tpl) return c.json({ error: { code: 'NOT_FOUND', message: 'Recurring template not found' } }, 404);
+  const businessId = tpl.businessId;
   const periodKey = tpl.nextRunDate.slice(0, 7);
   if (tpl.lastRunPeriod === periodKey) {
     return c.json({ error: { code: 'ALREADY_EXECUTED', message: `Template already executed for period ${periodKey}` } }, 409);
@@ -364,15 +397,16 @@ financeGst.get('/expense-claims', requirePermission('fixed_assets', 'view'), (c)
 
 financeGst.post('/expense-claims', requirePermission('fixed_assets', 'create'), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
   const user = c.get('user');
+  const branchId = resolveEffectiveBranchId(c, body.branchId);
   const amount = Number(body.amount || 0);
   if (amount <= 0) return c.json({ error: { code: 'INVALID_AMOUNT', message: 'Amount must be > 0' } }, 400);
 
   const claim: ExpenseClaim = {
     id: crypto.randomUUID(),
     businessId,
-    branchId: body.branchId || user.branchId || null,
+    branchId,
     userId: body.userId || user.id,
     claimDate: body.claimDate || new Date().toISOString().split('T')[0],
     category: body.category || 'Travel',
@@ -393,10 +427,13 @@ financeGst.post('/expense-claims', requirePermission('fixed_assets', 'create'), 
 
 financeGst.post('/expense-claims/:id/approve', requireAnyPermission([['fixed_assets', 'edit'], ['enterprise_admin', 'edit']]), async (c) => {
   const id = c.req.param('id');
-  const businessId = resolveEffectiveBusinessId(c);
+  const isAll = isGlobalSuperAdmin(c);
+  const reqBizId = resolveEffectiveBusinessId(c);
   const user = c.get('user');
-  const claim = memoryStore.enterprise.expenseClaims.find((e) => e.id === id && e.businessId === businessId);
+  const claim = memoryStore.enterprise.expenseClaims.find((e) => e.id === id && (isAll || e.businessId === reqBizId));
   if (!claim) return c.json({ error: { code: 'NOT_FOUND', message: 'Expense claim not found' } }, 404);
+  assertBranchAccess(c, claim.branchId);
+  const businessId = claim.businessId;
   if (claim.status === 'paid' || claim.status === 'approved') {
     return c.json({ error: { code: 'ALREADY_PROCESSED', message: 'Expense claim already approved/paid' } }, 400);
   }
@@ -478,7 +515,7 @@ financeGst.get('/gst/gstr-3b', requireAnyPermission([['gst_compliance', 'view'],
   });
 });
 
-financeGst.post('/gst/gstr-2b/reconcile', requireAnyPermission([['gst_compliance', 'create'], ['gst', 'view']]), async (c) => {
+financeGst.post('/gst/gstr-2b/reconcile', requireAnyPermission([['gst_compliance', 'create'], ['gst', 'create'], ['gst', 'edit']]), async (c) => {
   const body = await c.req.json();
   const businessId = resolveEffectiveBusinessId(c);
   const portalRows: Array<{ invoiceNo: string; vendorGstin?: string; taxableValue?: number; totalTax: number }> = Array.isArray(body.portalRows) ? body.portalRows : [];
@@ -522,50 +559,68 @@ financeGst.post('/gst/gstr-2b/reconcile', requireAnyPermission([['gst_compliance
 });
 
 financeGst.get('/gst/records', requireAnyPermission([['gst_compliance', 'view'], ['gst', 'view']]), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
   const type = c.req.query('recordType');
-  let list = memoryStore.enterprise.gstComplianceRecords.filter((r) => r.businessId === businessId);
+  let list = memoryStore.enterprise.gstComplianceRecords.filter((r) => isAll || r.businessId === businessId);
   if (type) list = list.filter((r) => r.recordType === type);
   return c.json({ records: list });
 });
 
-// E-Invoice IRN / E-Way Bill / TDS / TCS / RCM Generator
-financeGst.post('/gst/records', requireAnyPermission([['gst_compliance', 'create'], ['gst', 'view']]), async (c) => {
+// Real GSP-backed E-Invoice IRN / E-Way Bill & Statutory TDS / TCS / RCM Ledger
+financeGst.post('/gst/records', requireAnyPermission([['gst_compliance', 'create'], ['gst', 'create'], ['gst', 'edit']]), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
   const user = c.get('user');
   const recordType = (body.recordType || 'einvoice') as GstComplianceRecord['recordType'];
+  if (!['einvoice', 'ewaybill', 'gstr2b', 'tds', 'tcs', 'rcm'].includes(recordType)) {
+    return c.json({ error: { code: 'INVALID_RECORD_TYPE', message: 'Invalid GST compliance recordType' } }, 400);
+  }
+
   const doc = body.documentId ? memoryStore.documents.find((d) => d.id === body.documentId && d.businessId === businessId) : null;
+  if (body.documentId && !doc) {
+    return c.json({ error: { code: 'DOCUMENT_NOT_FOUND', message: 'Referenced document not found in company' } }, 404);
+  }
+  if (doc) {
+    assertBranchAccess(c, doc.branchId);
+  }
 
-  const rec: GstComplianceRecord = {
-    id: crypto.randomUUID(),
-    businessId,
-    documentId: doc?.id || null,
-    recordType,
-    refNo: body.refNo || doc?.docNo || `${recordType.toUpperCase()}-${Date.now().toString().slice(-6)}`,
-    ackNo: recordType === 'einvoice' ? `ACK${Date.now()}` : null,
-    irn: recordType === 'einvoice' ? Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join('') : null,
-    ewbNo: recordType === 'ewaybill' ? String(Math.floor(100000000000 + Math.random() * 899999999999)) : null,
-    sectionCode: body.sectionCode || null,
-    ratePercent: Number(body.ratePercent || 0),
-    taxAmount: Number(body.taxAmount ?? doc?.taxTotal ?? 0),
-    status: 'generated',
-    meta: {
-      vehicleNo: body.vehicleNo || null,
-      transporterName: body.transporterName || null,
-      distanceKm: body.distanceKm || null,
-      qrData: doc ? `${doc.docNo}|${doc.docDate}|${doc.total}` : null,
-    },
-    createdAt: new Date().toISOString(),
-  };
+  // Statutory TDS / TCS / RCM entries post genuine GL liabilities
+  if (recordType === 'tds' || recordType === 'tcs' || recordType === 'rcm') {
+    const taxAmt = Math.round(Number(body.taxAmount ?? doc?.taxTotal ?? 0));
+    if (taxAmt <= 0) {
+      return c.json({ error: { code: 'INVALID_AMOUNT', message: 'Statutory tax amount must be greater than zero' } }, 400);
+    }
+    const entryDate = body.entryDate || new Date().toISOString().split('T')[0];
+    if (memoryStore.isDateLocked(businessId, entryDate)) {
+      return c.json({ error: { code: 'PERIOD_LOCKED', message: `Accounting period closed up to ${memoryStore.businesses.find((b) => b.id === businessId)?.lockedUntilDate}` } }, 403);
+    }
+    const rec: GstComplianceRecord = {
+      id: crypto.randomUUID(),
+      businessId,
+      documentId: doc?.id || null,
+      recordType,
+      refNo: body.refNo || doc?.docNo || `${recordType.toUpperCase()}-${Date.now().toString().slice(-6)}`,
+      ackNo: null,
+      irn: null,
+      ewbNo: null,
+      sectionCode: body.sectionCode || null,
+      ratePercent: Number(body.ratePercent || 0),
+      taxAmount: taxAmt,
+      status: 'recorded',
+      verificationStatus: 'verified',
+      providerName: 'internal_gl',
+      providerRequestId: null,
+      signedQrPayload: null,
+      validUpto: null,
+      providerResponse: {},
+      meta: { entryDate },
+      createdAt: new Date().toISOString(),
+    };
 
-  await memoryStore.runAtomic(async (client) => {
-    memoryStore.enterprise.gstComplianceRecords.push(rec);
-    if (client) await upsertGstComplianceRel(client, rec);
-
-    // Post GL liability when booking TDS / TCS / RCM
-    const taxAmt = Number(rec.taxAmount || 0);
-    if ((recordType === 'tds' || recordType === 'tcs' || recordType === 'rcm') && taxAmt > 0) {
+    await memoryStore.runAtomic(async (client) => {
+      memoryStore.enterprise.gstComplianceRecords.push(rec);
+      if (client) await upsertGstComplianceRel(client, rec);
       const taxAcc = recordType === 'tds'
         ? await ensureSystemAccount(businessId, '2040', 'TDS Payable', 'liability', client)
         : await ensureSystemAccount(businessId, '2050', 'TCS / RCM Payable', 'liability', client);
@@ -574,7 +629,7 @@ financeGst.post('/gst/records', requireAnyPermission([['gst_compliance', 'create
         : await ensureSystemAccount(businessId, '1030', 'Accounts Receivable (Sundry Debtors)', 'asset', client);
       const je = memoryStore.createJournalEntry({
         businessId,
-        entryDate: body.entryDate || new Date().toISOString().split('T')[0],
+        entryDate,
         narration: `${recordType.toUpperCase()} Compliance ${rec.refNo} (${rec.sectionCode || 'Std'})`,
         sourceType: `gst_${recordType}`,
         sourceId: rec.id,
@@ -585,22 +640,275 @@ financeGst.post('/gst/records', requireAnyPermission([['gst_compliance', 'create
         ],
       });
       if (client) await insertJournalEntryRel(client, je);
-    }
+      recordAuditLog({ businessId, userId: user.id, action: `COMPLIANCE_${recordType.toUpperCase()}`, entity: 'gst_compliance_records', entityId: rec.id, details: { refNo: rec.refNo, taxAmount: rec.taxAmount }, client });
+    });
+    return c.json({ record: rec }, 201);
+  }
 
-    recordAuditLog({ businessId, userId: user.id, action: `COMPLIANCE_${recordType.toUpperCase()}`, entity: 'gst_compliance_records', entityId: rec.id, details: { refNo: rec.refNo, irn: rec.irn, ewbNo: rec.ewbNo, taxAmount: rec.taxAmount }, client });
+  // Real E-Invoice / E-Way Bill Validation + GSP Integration (No simulated local IRN/EWB generation!)
+  if (!doc || doc.status !== 'posted') {
+    return c.json({ error: { code: 'POSTED_DOCUMENT_REQUIRED', message: 'A posted invoice/bill/credit note is required for E-Invoice or E-Way Bill submission.' } }, 400);
+  }
+  if (recordType === 'einvoice' && doc.docType !== 'sales_invoice' && doc.docType !== 'credit_note') {
+    return c.json({ error: { code: 'INVALID_DOC_TYPE', message: 'E-Invoice IRN applies only to posted Sales Invoices or Credit Notes.' } }, 400);
+  }
+
+  // Prevent duplicate active compliance record for same document unless cancelled/failed
+  const existingActive = memoryStore.enterprise.gstComplianceRecords.find(
+    (r) =>
+      r.businessId === businessId &&
+      r.documentId === doc.id &&
+      r.recordType === recordType &&
+      r.status !== 'cancelled' &&
+      r.verificationStatus !== 'failed' &&
+      r.verificationStatus !== 'unverified'
+  );
+  if (existingActive) {
+    return c.json({ error: { code: 'DUPLICATE_COMPLIANCE_RECORD', message: `Active ${recordType.toUpperCase()} already exists for ${doc.docNo}` }, record: existingActive }, 409);
+  }
+
+  const biz = memoryStore.businesses.find((b) => b.id === businessId);
+  const party = memoryStore.parties.find((p) => p.id === doc.partyId && p.businessId === businessId);
+  const sellerGstin = (biz?.gstin || '').trim().toUpperCase();
+  const buyerGstin = (party?.gstin || party?.gstNo || '').trim().toUpperCase();
+  if (!GSTIN_REGEX.test(sellerGstin)) {
+    return c.json({ error: { code: 'INVALID_SELLER_GSTIN', message: 'Valid 15-character supplier GSTIN is required in Company Settings before E-Invoice/EWB submission.' } }, 400);
+  }
+  if (recordType === 'einvoice' && buyerGstin && !GSTIN_REGEX.test(buyerGstin)) {
+    return c.json({ error: { code: 'INVALID_BUYER_GSTIN', message: 'Buyer GSTIN format is invalid.' } }, 400);
+  }
+  if (!doc.lines || doc.lines.length === 0 || doc.lines.some((l) => !l.hsnSac || String(l.hsnSac).trim().length < 4)) {
+    return c.json({ error: { code: 'INVALID_HSN_CODE', message: 'Every line item must have a valid HSN/SAC code (min 4 digits) for GST compliance.' } }, 400);
+  }
+
+  const gsp = getGspConfig(c.env);
+  if (!gsp.configured) {
+    return c.json(
+      {
+        error: {
+          code: 'GSP_PROVIDER_NOT_CONFIGURED',
+          message:
+            'Real GST GSP/IRP credentials (GST_GSP_API_URL, GST_GSP_CLIENT_ID, GST_GSP_CLIENT_SECRET) are not configured. Simulated local IRN/EWB generation is disabled.',
+        },
+      },
+      503
+    );
+  }
+
+  const idempotencyKey = c.req.header('Idempotency-Key') || `${businessId}:${doc.id}:${recordType}`;
+  const gspPayload = {
+    Version: '1.1',
+    Env: gsp.gspEnv,
+    TranDtls: { TaxSch: 'GST', SupTyp: buyerGstin ? 'B2B' : 'B2C', RegRev: 'N' },
+    DocDtls: {
+      Typ: doc.docType === 'credit_note' ? 'CRN' : doc.docType === 'debit_note' ? 'DBN' : 'INV',
+      No: doc.docNo,
+      Dt: doc.docDate,
+    },
+    SellerDtls: { Gstin: sellerGstin, LglNm: biz?.name || '', Stcd: biz?.stateCode || sellerGstin.slice(0, 2) },
+    BuyerDtls: { Gstin: buyerGstin || 'URP', LglNm: party?.name || '', Pos: doc.placeOfSupply || '32' },
+    ItemList: doc.lines.map((l, idx) => ({
+      SlNo: String(idx + 1),
+      PrdDesc: l.description,
+      HsnCd: String(l.hsnSac || '').trim(),
+      Qty: Number(l.qty || 0),
+      Unit: l.unit || 'PCS',
+      TotAmt: Number(l.rate || 0) * Number(l.qty || 0),
+      Discount: Number(l.discount || 0),
+      GstRt: Number(l.gstRate || 0),
+      CgstAmt: Number(l.cgst || 0),
+      SgstAmt: Number(l.sgst || 0),
+      IgstAmt: Number(l.igst || 0),
+      TotItemVal: Number(l.lineTotal || 0),
+    })),
+    ValDtls: { AssVal: doc.subtotal, TotInvVal: doc.total },
+    ...(recordType === 'ewaybill'
+      ? {
+          EwbDtls: {
+            TransId: body.transporterId || null,
+            TransName: body.transporterName || null,
+            Distance: Number(body.distanceKm || 0),
+            VehNo: body.vehicleNo || null,
+          },
+        }
+      : {}),
+  };
+
+  let respJson: any = {};
+  let httpOk = false;
+  let upstreamStatus = 0;
+  let fetchErr: string | null = null;
+  try {
+    const res = await fetch(`${gsp.apiUrl}/v1/${recordType}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Client-Id': gsp.clientId,
+        'X-Client-Secret': gsp.clientSecret,
+        'X-GSP-Env': gsp.gspEnv,
+        'Idempotency-Key': idempotencyKey,
+      },
+      body: JSON.stringify(gspPayload),
+    });
+    upstreamStatus = res.status;
+    httpOk = res.ok;
+    const text = await res.text();
+    try {
+      respJson = text ? JSON.parse(text) : {};
+    } catch {
+      respJson = { raw: text };
+    }
+  } catch (err: any) {
+    fetchErr = err?.message || 'Network failure contacting GST GSP endpoint';
+    respJson = { error: fetchErr };
+  }
+
+  const isPending = httpOk && (respJson.status === 'pending' || respJson.status === 'processing');
+  const hasRealId = recordType === 'einvoice' ? Boolean(respJson.irn) : Boolean(respJson.ewbNo);
+  const succeeded = httpOk && !isPending && hasRealId;
+
+  const rec: GstComplianceRecord = {
+    id: crypto.randomUUID(),
+    businessId,
+    documentId: doc.id,
+    recordType,
+    refNo: body.refNo || doc.docNo,
+    ackNo: succeeded ? (respJson.ackNo || null) : null,
+    irn: succeeded && recordType === 'einvoice' ? String(respJson.irn) : null,
+    ewbNo: succeeded ? (respJson.ewbNo ? String(respJson.ewbNo) : null) : null,
+    sectionCode: body.sectionCode || null,
+    ratePercent: Number(body.ratePercent || 0),
+    taxAmount: Number(doc.taxTotal || 0),
+    status: succeeded ? 'generated' : isPending ? 'pending' : 'failed',
+    verificationStatus: succeeded ? 'verified' : isPending ? 'pending' : 'failed',
+    providerName: gsp.providerName,
+    providerRequestId: respJson.requestId || respJson.providerRequestId || idempotencyKey,
+    signedQrPayload: succeeded ? (respJson.signedQrCode || respJson.signedQrPayload || null) : null,
+    validUpto: succeeded ? (respJson.validUpto || null) : null,
+    providerResponse: respJson,
+    meta: {
+      env: gsp.gspEnv,
+      upstreamStatus,
+      vehicleNo: body.vehicleNo || null,
+      transporterName: body.transporterName || null,
+      distanceKm: body.distanceKm || null,
+    },
+    createdAt: new Date().toISOString(),
+  };
+
+  await memoryStore.runAtomic(async (client) => {
+    memoryStore.enterprise.gstComplianceRecords.push(rec);
+    if (client) await upsertGstComplianceRel(client, rec);
+    recordAuditLog({
+      businessId,
+      userId: user.id,
+      action: succeeded ? `GSP_${recordType.toUpperCase()}_VERIFIED` : isPending ? `GSP_${recordType.toUpperCase()}_PENDING` : `GSP_${recordType.toUpperCase()}_FAILED`,
+      entity: 'gst_compliance_records',
+      entityId: rec.id,
+      details: { refNo: rec.refNo, provider: gsp.providerName, env: gsp.gspEnv, verificationStatus: rec.verificationStatus, irn: rec.irn, ewbNo: rec.ewbNo },
+      client,
+    });
   });
 
-  return c.json({ record: rec }, 201);
+  if (!succeeded && !isPending) {
+    return c.json(
+      {
+        error: {
+          code: 'GSP_SUBMISSION_FAILED',
+          message: fetchErr || respJson?.message || respJson?.error || `GSP returned status ${upstreamStatus} without a valid ${recordType.toUpperCase()} ID.`,
+        },
+        record: rec,
+      },
+      502
+    );
+  }
+
+  return c.json({ record: rec }, isPending ? 202 : 201);
 });
 
-financeGst.post('/gst/records/:id/cancel', requirePermission('gst_compliance', 'edit'), async (c) => {
+financeGst.post('/gst/records/:id/sync-status', requireAnyPermission([['gst_compliance', 'edit'], ['gst', 'edit']]), async (c) => {
   const id = c.req.param('id');
   const businessId = resolveEffectiveBusinessId(c);
   const rec = memoryStore.enterprise.gstComplianceRecords.find((r) => r.id === id && r.businessId === businessId);
   if (!rec) return c.json({ error: { code: 'NOT_FOUND', message: 'Record not found' } }, 404);
+  if (!['einvoice', 'ewaybill'].includes(rec.recordType)) {
+    return c.json({ error: { code: 'INVALID_OPERATION', message: 'Status sync only applies to E-Invoice and E-Way Bill records' } }, 400);
+  }
+  const gsp = getGspConfig(c.env);
+  if (!gsp.configured) {
+    return c.json({ error: { code: 'GSP_PROVIDER_NOT_CONFIGURED', message: 'GST GSP provider credentials not configured.' } }, 503);
+  }
+  const lookupKey = rec.providerRequestId || rec.irn || rec.ewbNo || rec.refNo;
+  const res = await fetch(`${gsp.apiUrl}/v1/${rec.recordType}/status/${encodeURIComponent(String(lookupKey || ''))}`, {
+    method: 'GET',
+    headers: {
+      'X-Client-Id': gsp.clientId,
+      'X-Client-Secret': gsp.clientSecret,
+      'X-GSP-Env': gsp.gspEnv,
+    },
+  });
+  const bodyText = await res.text();
+  let respJson: any = {};
+  try { respJson = bodyText ? JSON.parse(bodyText) : {}; } catch { respJson = { raw: bodyText }; }
+  if (!res.ok) {
+    return c.json({ error: { code: 'GSP_SYNC_FAILED', message: respJson?.message || `GSP status query failed (${res.status})` } }, 502);
+  }
+
+  await memoryStore.runAtomic(async (client) => {
+    if (respJson.status === 'cancelled') {
+      rec.status = 'cancelled';
+      rec.verificationStatus = 'cancelled';
+    } else if (respJson.irn || respJson.ewbNo) {
+      rec.irn = respJson.irn || rec.irn;
+      rec.ewbNo = respJson.ewbNo || rec.ewbNo;
+      rec.ackNo = respJson.ackNo || rec.ackNo;
+      rec.signedQrPayload = respJson.signedQrCode || respJson.signedQrPayload || rec.signedQrPayload;
+      rec.validUpto = respJson.validUpto || rec.validUpto;
+      rec.status = 'generated';
+      rec.verificationStatus = 'verified';
+    } else if (respJson.status === 'failed') {
+      rec.status = 'failed';
+      rec.verificationStatus = 'failed';
+    }
+    rec.providerResponse = respJson;
+    if (client) await upsertGstComplianceRel(client, rec);
+  });
+
+  return c.json({ record: rec });
+});
+
+financeGst.post('/gst/records/:id/cancel', requireAnyPermission([['gst_compliance', 'edit'], ['gst', 'edit']]), async (c) => {
+  const id = c.req.param('id');
+  const businessId = resolveEffectiveBusinessId(c);
+  const user = c.get('user');
+  const rec = memoryStore.enterprise.gstComplianceRecords.find((r) => r.id === id && r.businessId === businessId);
+  if (!rec) return c.json({ error: { code: 'NOT_FOUND', message: 'Record not found' } }, 404);
+
+  if (rec.verificationStatus === 'verified' && ['einvoice', 'ewaybill'].includes(rec.recordType) && rec.providerName && rec.providerName !== 'internal_gl') {
+    const gsp = getGspConfig(c.env);
+    if (!gsp.configured) {
+      return c.json({ error: { code: 'GSP_PROVIDER_NOT_CONFIGURED', message: 'Cannot cancel verified GSP IRN/EWB without configured GSP credentials.' } }, 503);
+    }
+    const cancelRes = await fetch(`${gsp.apiUrl}/v1/${rec.recordType}/cancel`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Client-Id': gsp.clientId,
+        'X-Client-Secret': gsp.clientSecret,
+        'X-GSP-Env': gsp.gspEnv,
+      },
+      body: JSON.stringify({ irn: rec.irn, ewbNo: rec.ewbNo, reason: 'Cancelled via BizLedger ERP' }),
+    });
+    if (!cancelRes.ok) {
+      return c.json({ error: { code: 'GSP_CANCEL_FAILED', message: `GSP cancellation rejected (${cancelRes.status})` } }, 502);
+    }
+  }
+
   await memoryStore.runAtomic(async (client) => {
     rec.status = 'cancelled';
+    if (rec.verificationStatus === 'verified') rec.verificationStatus = 'cancelled';
     if (client) await upsertGstComplianceRel(client, rec);
+    recordAuditLog({ businessId, userId: user.id, action: 'COMPLIANCE_CANCELLED', entity: 'gst_compliance_records', entityId: rec.id, details: { refNo: rec.refNo }, client });
   });
   return c.json({ record: rec });
 });

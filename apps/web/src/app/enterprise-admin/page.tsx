@@ -2,17 +2,21 @@
 
 import React, { useEffect, useState } from 'react';
 import { AppShell } from '@/components/layout/AppShell';
+import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
 import { formatPaise } from '@bizledger/shared';
 import { Network, ShieldCheck, CheckCircle, XCircle, KeyRound, Activity } from 'lucide-react';
 
 export default function EnterpriseAdminPage() {
+  const { business } = useAuth();
   const [branches, setBranches] = useState<any[]>([]);
   const [rules, setRules] = useState<any[]>([]);
   const [requests, setRequests] = useState<any[]>([]);
   const [tfaStatus, setTfaStatus] = useState<{ totpEnabled: boolean; recoveryCodesRemaining: number }>({ totpEnabled: false, recoveryCodesRemaining: 0 });
   const [tfaSetup, setTfaSetup] = useState<any>(null);
+  const [tfaPassword, setTfaPassword] = useState('');
   const [totpVerifyCode, setTotpVerifyCode] = useState('');
+  const [newRecoveryCodes, setNewRecoveryCodes] = useState<string[] | null>(null);
   const [drStatus, setDrStatus] = useState<any>(null);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -43,7 +47,7 @@ export default function EnterpriseAdminPage() {
     }
   };
 
-  useEffect(() => { loadAll(); }, []);
+  useEffect(() => { loadAll(); }, [business?.id]);
 
   const addBranch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -78,27 +82,30 @@ export default function EnterpriseAdminPage() {
 
   const start2faSetup = async () => {
     try {
-      const res = await api.post('/api/v1/enterprise/2fa/setup', {});
+      const res = await api.post('/api/v1/enterprise/2fa/setup', { currentPassword: tfaPassword });
       setTfaSetup(res);
+      setNewRecoveryCodes(null);
     } catch (e: any) { setMsg({ type: 'err', text: e?.message || '2FA setup error' }); }
   };
 
   const enable2fa = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await api.post('/api/v1/enterprise/2fa/enable', { code: totpVerifyCode });
-      setTfaSetup(null); setTotpVerifyCode('');
-      setMsg({ type: 'ok', text: 'Two-Factor Authentication enabled!' });
+      const res = await api.post('/api/v1/enterprise/2fa/enable', { code: totpVerifyCode });
+      setTfaSetup(null); setTotpVerifyCode(''); setTfaPassword('');
+      setNewRecoveryCodes(res.recoveryCodes || []);
+      setMsg({ type: 'ok', text: 'Two-Factor Authentication enabled! Save your recovery codes.' });
       await loadAll();
     } catch (e: any) { setMsg({ type: 'err', text: e?.message || 'Invalid TOTP code' }); }
   };
 
   const disable2fa = async () => {
     try {
-      await api.post('/api/v1/enterprise/2fa/disable', {});
+      await api.post('/api/v1/enterprise/2fa/disable', { currentPassword: tfaPassword, code: totpVerifyCode });
+      setTfaPassword(''); setTotpVerifyCode(''); setNewRecoveryCodes(null);
       setMsg({ type: 'ok', text: '2FA disabled.' });
       await loadAll();
-    } catch (e: any) { setMsg({ type: 'err', text: e?.message || 'Error' }); }
+    } catch (e: any) { setMsg({ type: 'err', text: e?.message || 'Error disabling 2FA' }); }
   };
 
   return (
@@ -133,19 +140,31 @@ export default function EnterpriseAdminPage() {
             <h2 className="font-semibold text-slate-800 flex items-center gap-2"><KeyRound className="w-4 h-4 text-purple-600" /> Two-Factor Authentication (TOTP 2FA)</h2>
             <p className="text-sm text-slate-600">Status: <strong>{tfaStatus.totpEnabled ? 'ENABLED' : 'DISABLED'}</strong> • Recovery Codes Remaining: {tfaStatus.recoveryCodesRemaining}</p>
             {!tfaStatus.totpEnabled ? (
-              <button onClick={start2faSetup} className="bg-slate-900 text-white px-4 py-2 rounded-lg text-sm font-medium">Configure 2FA Authenticator</button>
+              <div className="flex flex-wrap gap-2">
+                <input type="password" value={tfaPassword} onChange={(e) => setTfaPassword(e.target.value)} placeholder="Current Password" className="border border-slate-300 rounded-lg px-2.5 py-2 text-sm flex-1 min-w-[160px]" />
+                <button onClick={start2faSetup} className="bg-slate-900 text-white px-4 py-2 rounded-lg text-sm font-medium">Configure 2FA Authenticator</button>
+              </div>
             ) : (
-              <button onClick={disable2fa} className="bg-red-600 text-white px-4 py-2 rounded-lg text-sm font-medium">Disable 2FA</button>
+              <div className="flex flex-wrap gap-2">
+                <input type="password" value={tfaPassword} onChange={(e) => setTfaPassword(e.target.value)} placeholder="Current Password" className="border border-slate-300 rounded-lg px-2.5 py-2 text-sm" />
+                <input value={totpVerifyCode} onChange={(e) => setTotpVerifyCode(e.target.value)} placeholder="6-digit OTP / Recovery" className="border border-slate-300 rounded-lg px-2.5 py-2 text-sm" />
+                <button onClick={disable2fa} className="bg-red-600 text-white px-4 py-2 rounded-lg text-sm font-medium">Disable 2FA</button>
+              </div>
             )}
             {tfaSetup && (
               <form onSubmit={enable2fa} className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-2 text-xs">
                 <div>Secret Key: <code className="font-mono font-bold text-slate-900">{tfaSetup.secret}</code></div>
-                <div>Recovery Codes: <code className="font-mono">{(tfaSetup.recoveryCodes || []).join(', ')}</code></div>
                 <div className="flex gap-2">
                   <input value={totpVerifyCode} onChange={(e) => setTotpVerifyCode(e.target.value)} placeholder="6-digit OTP from Authenticator" className="border border-slate-300 rounded px-2.5 py-1.5 flex-1" required />
                   <button type="submit" className="bg-emerald-600 text-white px-3 py-1.5 rounded font-medium">Verify & Enable</button>
                 </div>
               </form>
+            )}
+            {newRecoveryCodes && newRecoveryCodes.length > 0 && (
+              <div className="p-3 bg-amber-50 rounded-lg border border-amber-200 text-xs space-y-1">
+                <div className="font-semibold text-amber-900">Save Recovery Codes Now (Shown Once):</div>
+                <code className="font-mono block text-amber-950">{newRecoveryCodes.join(', ')}</code>
+              </div>
             )}
           </div>
         </div>
@@ -191,9 +210,19 @@ export default function EnterpriseAdminPage() {
         </div>
 
         {drStatus && (
-          <div className="bg-white p-4 rounded-xl border border-slate-200 flex items-center justify-between text-sm">
-            <span className="flex items-center gap-2 font-medium text-slate-800"><Activity className="w-4 h-4 text-emerald-600" /> Automated DR Snapshot Verification: <strong>{drStatus.status?.toUpperCase()}</strong></span>
-            <span className="text-slate-600">Rev {drStatus.revision} • Docs: {drStatus.documentsCount} • Journals: {drStatus.journalEntriesCount}</span>
+          <div className={`bg-white p-4 rounded-xl border text-sm space-y-1 ${drStatus.status === 'passed' ? 'border-emerald-200' : 'border-red-200'}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="flex items-center gap-2 font-medium text-slate-800">
+                <Activity className={`w-4 h-4 ${drStatus.status === 'passed' ? 'text-emerald-600' : 'text-red-600'}`} />
+                DR & Ledger Integrity Verification: <strong>{drStatus.status?.toUpperCase()}</strong> ({drStatus.schemaVersion || 'unknown'})
+              </span>
+              <span className="text-slate-600">
+                Rev {drStatus.revision} • {drStatus.durationMs}ms • DB: {drStatus.checks?.dbConnected ? 'OK' : 'DOWN'} • TB Balanced: {drStatus.checks?.trialBalanceBalanced ? 'YES' : 'NO'}
+              </span>
+            </div>
+            {Array.isArray(drStatus.errors) && drStatus.errors.length > 0 && (
+              <div className="text-xs text-red-700">{drStatus.errors.join(' | ')}</div>
+            )}
           </div>
         )}
       </div>

@@ -22,6 +22,8 @@ import {
   upsertWarehouseRel,
   upsertItemWarehouseStockRel,
 } from '../db-relational';
+import { upsertSalesDocRel } from '../db-enterprise';
+import { filterByTenantAndBranch, resolveEffectiveBranchId, assertBranchAccess } from '../enterprise-utils';
 
 const documents = new Hono<AppContext>();
 documents.use('/*', authMiddleware);
@@ -67,7 +69,7 @@ documents.get(
     const isSuperAdmin = user.role === 'super_admin';
     const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
 
-    let list = isAll ? memoryStore.documents : memoryStore.documents.filter((d) => d.businessId === businessId);
+    let list = filterByTenantAndBranch(memoryStore.documents, c, { allowUnassignedBranch: true });
     if (type) {
       list = list.filter((d) => d.docType === type);
     }
@@ -122,10 +124,13 @@ documents.post(
       );
     }
 
-    // Target distributor resolution
+    // Target distributor resolution (infer from selected party when Super Admin is in Global Master View)
+    const partyLookup = data.partyId ? memoryStore.parties.find((p) => p.id === data.partyId) : null;
     const targetBusinessId = (isSuperAdmin && (body.businessId || body.targetBusinessId))
       ? (body.businessId || body.targetBusinessId)
-      : (businessId !== 'all' ? businessId : (memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111'));
+      : (businessId !== 'all'
+          ? businessId
+          : (partyLookup?.businessId || memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111'));
     const targetBiz = memoryStore.businesses.find((b) => b.id === targetBusinessId);
     const currentFy = memoryStore.getFinancialYear(data.docDate, targetBiz?.fyStartMonth || 4);
 
@@ -172,6 +177,9 @@ documents.post(
     const newDoc: any = {
       id: crypto.randomUUID(),
       businessId: targetBusinessId,
+      branchId: resolveEffectiveBranchId(c, body.branchId),
+      sourceDocId: body.sourceDocId || null,
+      sourceDocKind: body.sourceDocKind || null,
       docType: data.docType,
       docNo,
       docDate: data.docDate,
@@ -439,6 +447,7 @@ documents.put(
     if (!doc) {
       return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
     }
+    assertBranchAccess(c, doc.branchId);
     if (!hasExactDocPermission(user, doc.docType, 'edit')) {
       return c.json(
         { error: { code: 'FORBIDDEN', message: `Permission denied to edit ${doc.docType} documents.` } },
@@ -778,6 +787,7 @@ documents.post(
     if (!doc) {
       return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
     }
+    assertBranchAccess(c, doc.branchId);
     if (!hasExactDocPermission(user, doc.docType, 'edit')) {
       return c.json(
         { error: { code: 'FORBIDDEN', message: `Permission denied to post ${doc.docType} documents.` } },
@@ -872,6 +882,7 @@ documents.post(
     if (!doc) {
       return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
     }
+    assertBranchAccess(c, doc.branchId);
     if (!hasExactDocPermission(user, doc.docType, 'delete')) {
       return c.json(
         { error: { code: 'FORBIDDEN', message: `Permission denied to void ${doc.docType} documents.` } },
@@ -913,6 +924,27 @@ documents.post(
               const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === mv.warehouseId);
               if (iws) await upsertItemWarehouseStockRel(client, iws);
             }
+          }
+        }
+
+        // BL-V3-010: Restore source Sales Order / Challan fulfilledQty when a converted invoice is voided
+        if (doc.docType === 'sales_invoice' && doc.sourceDocId) {
+          const srcOrder = memoryStore.enterprise.salesDocuments.find(
+            (s) => s.id === doc.sourceDocId && s.businessId === doc.businessId
+          );
+          if (srcOrder) {
+            for (const invLine of doc.lines || []) {
+              const ordLine = srcOrder.lines.find(
+                (ol) => ol.id === invLine.sourceLineId || (invLine.itemId && ol.itemId === invLine.itemId)
+              );
+              if (ordLine) {
+                ordLine.fulfilledQty = Math.max(0, Number(((ordLine.fulfilledQty || 0) - Number(invLine.qty || 0)).toFixed(4)));
+              }
+            }
+            const anyFulfilled = srcOrder.lines.some((ol) => (ol.fulfilledQty || 0) > 0);
+            srcOrder.status = anyFulfilled ? 'partially_converted' : 'open';
+            srcOrder.version += 1;
+            if (client) await upsertSalesDocRel(client, srcOrder);
           }
         }
 

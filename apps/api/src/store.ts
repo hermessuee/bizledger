@@ -126,8 +126,13 @@ export class MemoryStore {
     lastLoginAt: string | null;
     createdAt: string;
     totpSecret?: string | null;
+    pendingTotpSecret?: string | null;
+    pendingTotpExpiresAt?: string | null;
     totpEnabled?: boolean;
     recoveryCodes?: string[];
+    totpFailedAttempts?: number;
+    totpLockedUntil?: Date | null;
+    lastTotpStep?: number | null;
     permissions: Record<MenuKey, {
       canView: boolean;
       canCreate: boolean;
@@ -182,6 +187,9 @@ export class MemoryStore {
     dueDate?: string | null;
     partyId: string;
     warehouseId?: string | null;
+    branchId?: string | null;
+    sourceDocId?: string | null;
+    sourceDocKind?: string | null;
     placeOfSupply: string;
     subtotal: number;
     taxTotal: number;
@@ -196,6 +204,7 @@ export class MemoryStore {
     lines: Array<{
       id: string;
       itemId?: string | null;
+      sourceLineId?: string | null;
       description: string;
       hsnSac?: string | null;
       qty: number;
@@ -532,13 +541,30 @@ export class MemoryStore {
 
   // Derive Indian/configured Financial Year from transaction date (e.g. '2027-02-15' -> '2026-27' for April start)
   getFinancialYear(dateStr?: string | null, fyStartMonth = 4): string {
+    const startMonth = Math.min(12, Math.max(1, Math.floor(Number(fyStartMonth || 4))));
     const clean = (dateStr || '').trim();
-    const match = /^(\d{4})-(\d{2})/.exec(clean);
+    const match = /^(\d{4})-(\d{2})(?:-(\d{2}))?$/.exec(clean);
     const now = new Date();
-    const year = match ? parseInt(match[1], 10) : now.getFullYear();
-    const month = match ? parseInt(match[2], 10) : (now.getMonth() + 1);
-    const startYear = month >= fyStartMonth ? year : year - 1;
+    let year = now.getFullYear();
+    let month = now.getMonth() + 1;
+    if (match) {
+      const parsedYear = parseInt(match[1], 10);
+      const parsedMonth = parseInt(match[2], 10);
+      if (parsedMonth >= 1 && parsedMonth <= 12) {
+        year = parsedYear;
+        month = parsedMonth;
+      }
+    }
+    const startYear = month >= startMonth ? year : year - 1;
+    if (startMonth === 1) {
+      return `${startYear}`;
+    }
     return `${startYear}-${String(startYear + 1).slice(-2)}`;
+  }
+
+  getCompanyFinancialYear(businessId: string, dateStr?: string | null): string {
+    const biz = this.businesses.find((b) => b.id === businessId);
+    return this.getFinancialYear(dateStr, biz?.fyStartMonth || 4);
   }
 
   // Tenant-isolated Doc Number Sequence (e.g. INV/2026-27/0001)
@@ -1164,7 +1190,10 @@ export class MemoryStore {
         if (this.dbPool) {
           this.dbPool.end().catch(() => {});
         }
-        this.dbPool = new Pool({ connectionString: url });
+        this.dbPool = new Pool({ connectionString: url, max: 5 });
+        this.dbPool.on('error', (err) => {
+          console.error('[MemoryStore] Neon Pool background error:', err);
+        });
       } catch (e) {
         console.error('[MemoryStore] Failed to create Neon Pool:', e);
       }
@@ -1183,9 +1212,13 @@ export class MemoryStore {
 
   public async runAtomic<T>(fn: (client: PoolClient | null) => Promise<T>): Promise<T> {
     const configuredDbUrl = this.databaseUrl || (typeof process !== 'undefined' ? process.env?.DATABASE_URL : null);
+    const isTestEnv =
+      (typeof process !== 'undefined' &&
+        (process.env?.ALLOW_MEMORY_STORE_FOR_TESTS === 'true' || process.env?.NODE_ENV === 'test')) ||
+      Boolean((globalThis as any).__vitest_worker__);
     const pool = this.getPool();
     if (!pool) {
-      if (configuredDbUrl) {
+      if (configuredDbUrl || !isTestEnv) {
         const err: any = new Error('Database connection unavailable. Write rejected to protect ledger integrity.');
         err.status = 503;
         err.code = 'DATABASE_UNAVAILABLE';
@@ -1193,9 +1226,25 @@ export class MemoryStore {
       }
       return await fn(null);
     }
-    const result = await withTransaction(pool, fn);
-    this.lastRevision = await getDbRevision(pool);
-    return result;
+    if (configuredDbUrl && !this.isHydrated && !isTestEnv) {
+      const err: any = new Error('Database store is not hydrated yet. Write rejected to prevent split-brain state.');
+      err.status = 503;
+      err.code = 'DATABASE_UNAVAILABLE';
+      throw err;
+    }
+    try {
+      const result = await withTransaction(pool, fn);
+      this.lastRevision = await getDbRevision(pool);
+      return result;
+    } catch (err) {
+      // Revert any partial in-memory mutations made before SQL failure/rollback
+      if (this.isHydrated) {
+        await this.hydrateFromDatabase().catch((rehydrateErr) => {
+          console.error('[MemoryStore] Failed to rehydrate after rolled-back transaction:', rehydrateErr);
+        });
+      }
+      throw err;
+    }
   }
 
   public async hydrateFromDatabase(url?: string): Promise<boolean> {

@@ -8,7 +8,7 @@ import { formatPaise } from '@bizledger/shared';
 import { Plus, CreditCard, Search, X, CheckCircle2, ArrowUpRight, Ban } from 'lucide-react';
 
 export default function PaymentsPage() {
-  const { hasPermission } = useAuth();
+  const { business, hasPermission } = useAuth();
   const [payments, setPayments] = useState<any[]>([]);
   const [vendors, setVendors] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -44,7 +44,7 @@ export default function PaymentsPage() {
   useEffect(() => {
     fetchPayments();
     fetchVendors();
-  }, []);
+  }, [business?.id]);
 
   const handleCreatePayment = async (e: React.FormEvent) => {
     e.preventDefault();

@@ -14,6 +14,7 @@ import {
 import { insertJournalEntryRel } from '../db-relational';
 import {
   resolveEffectiveBusinessId,
+  isGlobalSuperAdmin,
   getOrCreateDefaultWarehouse,
   adjustStockAndBatch,
   allocateFefoBatches,
@@ -25,9 +26,10 @@ inventoryOps.use('/*', authMiddleware);
 
 // Batches & Multi-MRP
 inventoryOps.get('/batches', requireAnyPermission([['inventory_ops', 'view'], ['items', 'view']]), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
   const itemId = c.req.query('itemId');
-  let batches = memoryStore.enterprise.itemBatches.filter((b) => b.businessId === businessId);
+  let batches = memoryStore.enterprise.itemBatches.filter((b) => isAll || b.businessId === businessId);
   if (itemId) batches = batches.filter((b) => b.itemId === itemId);
   const enriched = batches.map((b) => ({
     ...b,
@@ -40,19 +42,46 @@ inventoryOps.get('/batches', requireAnyPermission([['inventory_ops', 'view'], ['
 
 inventoryOps.post('/batches', requireAnyPermission([['inventory_ops', 'create'], ['items', 'edit']]), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
   const item = memoryStore.items.find((i) => i.id === body.itemId && i.businessId === businessId);
-  if (!item) return c.json({ error: { code: 'ITEM_NOT_FOUND', message: 'Item not found' } }, 404);
+  if (!item) return c.json({ error: { code: 'ITEM_NOT_FOUND', message: 'Selected item not found for business' } }, 404);
   const whId = body.warehouseId || getOrCreateDefaultWarehouse(businessId).id;
+  const cleanBatchNo = (body.batchNo || `B-${Date.now().toString().slice(-6)}`).trim();
+  const cleanMrp = Number(body.mrp || item.mrp || 0);
+  const initQty = Number(body.qty || 0);
+
+  const existingBatch = memoryStore.enterprise.itemBatches.find(
+    (b) => b.businessId === businessId && b.itemId === item.id && b.warehouseId === whId && b.batchNo === cleanBatchNo && b.mrp === cleanMrp
+  );
+  if (existingBatch) {
+    await memoryStore.runAtomic(async (client) => {
+      if (initQty > 0) {
+        await adjustStockAndBatch({
+          businessId,
+          itemId: item.id,
+          warehouseId: whId,
+          batchId: existingBatch.id,
+          deltaQty: initQty,
+          unitCost: existingBatch.purchaseCost,
+          refType: 'batch_topup',
+          refId: existingBatch.id,
+          notes: `Batch ${existingBatch.batchNo} top-up`,
+          client,
+        });
+      }
+      if (client) await upsertItemBatchRel(client, existingBatch);
+    });
+    return c.json({ batch: existingBatch }, 200);
+  }
 
   const batch: ItemBatch = {
     id: crypto.randomUUID(),
     businessId,
     itemId: item.id,
     warehouseId: whId,
-    batchNo: (body.batchNo || `B-${Date.now().toString().slice(-6)}`).trim(),
+    batchNo: cleanBatchNo,
     expiryDate: body.expiryDate || null,
-    mrp: Number(body.mrp || item.mrp || 0),
+    mrp: cleanMrp,
     purchaseCost: Number(body.purchaseCost || item.purchasePrice || 0),
     salePrice: Number(body.salePrice || item.salePrice || 0),
     qty: 0,
@@ -60,7 +89,6 @@ inventoryOps.post('/batches', requireAnyPermission([['inventory_ops', 'create'],
     isQuarantined: Boolean(body.isQuarantined),
     receivedDate: body.receivedDate || new Date().toISOString().split('T')[0],
   };
-  const initQty = Number(body.qty || 0);
 
   await memoryStore.runAtomic(async (client) => {
     memoryStore.enterprise.itemBatches.push(batch);
@@ -104,9 +132,10 @@ inventoryOps.post('/allocate-fefo', requireAnyPermission([['inventory_ops', 'vie
 
 // UOM Conversions
 inventoryOps.get('/uom-conversions', requirePermission('inventory_ops', 'view'), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
   const conversions = memoryStore.enterprise.uomConversions
-    .filter((u) => u.businessId === businessId)
+    .filter((u) => isAll || u.businessId === businessId)
     .map((u) => ({
       ...u,
       itemName: memoryStore.items.find((i) => i.id === u.itemId)?.name || 'Item',
@@ -116,7 +145,10 @@ inventoryOps.get('/uom-conversions', requirePermission('inventory_ops', 'view'),
 
 inventoryOps.post('/uom-conversions', requirePermission('inventory_ops', 'create'), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
+  if (!memoryStore.items.some((i) => i.id === body.itemId && i.businessId === businessId)) {
+    return c.json({ error: { code: 'ITEM_NOT_FOUND', message: 'Item not found for business' } }, 404);
+  }
   const multiplier = Number(body.multiplier || 1);
   if (multiplier <= 0) return c.json({ error: { code: 'INVALID_MULTIPLIER', message: 'Multiplier must be > 0' } }, 400);
   const conv: UomConversion = {
@@ -162,13 +194,14 @@ inventoryOps.get('/uom-convert', requirePermission('inventory_ops', 'view'), (c)
 
 // Barcode / UPC / EAN / SKU Lookup
 inventoryOps.get('/barcode-lookup', requireAnyPermission([['inventory_ops', 'view'], ['sales_invoices', 'create'], ['items', 'view']]), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
   const code = (c.req.query('code') || '').trim().toLowerCase();
   if (!code) return c.json({ error: { code: 'EMPTY_CODE', message: 'Barcode or SKU is required' } }, 400);
 
   const item = memoryStore.items.find(
     (i) =>
-      i.businessId === businessId &&
+      (isAll || i.businessId === businessId) &&
       ((i.upc || '').toLowerCase() === code ||
         (i.eanCode || '').toLowerCase() === code ||
         (i.skuCode || '').toLowerCase() === code)
@@ -177,7 +210,7 @@ inventoryOps.get('/barcode-lookup', requireAnyPermission([['inventory_ops', 'vie
     const batches = memoryStore.enterprise.itemBatches.filter((b) => b.itemId === item.id && !b.isQuarantined);
     return c.json({ matchedBy: 'item', item, batches });
   }
-  const batch = memoryStore.enterprise.itemBatches.find((b) => b.businessId === businessId && b.batchNo.toLowerCase() === code);
+  const batch = memoryStore.enterprise.itemBatches.find((b) => (isAll || b.businessId === businessId) && b.batchNo.toLowerCase() === code);
   if (batch) {
     const parentItem = memoryStore.items.find((i) => i.id === batch.itemId);
     return c.json({ matchedBy: 'batch', item: parentItem || null, batches: [batch] });
@@ -187,15 +220,16 @@ inventoryOps.get('/barcode-lookup', requireAnyPermission([['inventory_ops', 'vie
 
 // Physical Stock Count Verification & Variance GL Posting
 inventoryOps.get('/stock-counts', requirePermission('inventory_ops', 'view'), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
   return c.json({
-    stockCounts: memoryStore.enterprise.stockCounts.filter((s) => s.businessId === businessId),
+    stockCounts: memoryStore.enterprise.stockCounts.filter((s) => isAll || s.businessId === businessId),
   });
 });
 
 inventoryOps.post('/stock-counts', requirePermission('inventory_ops', 'create'), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
   const whId = body.warehouseId || getOrCreateDefaultWarehouse(businessId).id;
   const countLines = (Array.isArray(body.lines) ? body.lines : []).map((l: any) => {
     const item = memoryStore.items.find((i) => i.id === l.itemId && i.businessId === businessId);
@@ -238,11 +272,13 @@ inventoryOps.post('/stock-counts', requirePermission('inventory_ops', 'create'),
 
 inventoryOps.post('/stock-counts/:id/post', requirePermission('inventory_ops', 'edit'), async (c) => {
   const id = c.req.param('id');
-  const businessId = resolveEffectiveBusinessId(c);
+  const isAll = isGlobalSuperAdmin(c);
+  const reqBizId = resolveEffectiveBusinessId(c);
   const user = c.get('user');
-  const sc = memoryStore.enterprise.stockCounts.find((s) => s.id === id && s.businessId === businessId);
+  const sc = memoryStore.enterprise.stockCounts.find((s) => s.id === id && (isAll || s.businessId === reqBizId));
   if (!sc) return c.json({ error: { code: 'NOT_FOUND', message: 'Stock count not found' } }, 404);
   if (sc.status === 'posted') return c.json({ error: { code: 'ALREADY_POSTED', message: 'Stock count already posted' } }, 400);
+  const businessId = sc.businessId;
 
   await memoryStore.runAtomic(async (client) => {
     const invAcc = await ensureSystemAccount(businessId, '1060', 'Inventory Asset', 'asset', client);
@@ -299,13 +335,14 @@ inventoryOps.post('/stock-counts/:id/post', requirePermission('inventory_ops', '
 
 // Damaged / Expired Stock Quarantine & Write-Off
 inventoryOps.get('/quarantine', requirePermission('inventory_ops', 'view'), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
-  return c.json({ logs: memoryStore.enterprise.quarantineLogs.filter((q) => q.businessId === businessId) });
+  return c.json({ logs: memoryStore.enterprise.quarantineLogs.filter((q) => isAll || q.businessId === businessId) });
 });
 
 inventoryOps.post('/quarantine', requirePermission('inventory_ops', 'create'), async (c) => {
   const body = await c.req.json();
-  const businessId = resolveEffectiveBusinessId(c);
+  const businessId = resolveEffectiveBusinessId(c, body);
   const user = c.get('user');
   const action = (body.action || 'quarantine') as QuarantineLog['action'];
   const qty = Number(body.qty || 0);
@@ -381,14 +418,15 @@ inventoryOps.post('/quarantine', requirePermission('inventory_ops', 'create'), a
 
 // Stock Ageing Report (0-30, 31-60, 61-90, 90+ days reconciled to stock valuation)
 inventoryOps.get('/stock-ageing', requireAnyPermission([['inventory_ops', 'view'], ['reports', 'view']]), (c) => {
+  const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
   const asOf = c.req.query('asOf') || new Date().toISOString().split('T')[0];
   const asOfMs = new Date(asOf).getTime();
   const buckets: any[] = [];
   let grandValuation = 0;
 
-  for (const item of memoryStore.items.filter((i) => i.businessId === businessId && i.trackStock)) {
-    const itemBatches = memoryStore.enterprise.itemBatches.filter((b) => b.businessId === businessId && b.itemId === item.id && b.qty > 0);
+  for (const item of memoryStore.items.filter((i) => (isAll || i.businessId === businessId) && i.trackStock)) {
+    const itemBatches = memoryStore.enterprise.itemBatches.filter((b) => b.itemId === item.id && b.qty > 0);
     let b0_30 = 0, b31_60 = 0, b61_90 = 0, b90Plus = 0;
     let valTotal = 0;
 

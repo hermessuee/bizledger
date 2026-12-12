@@ -578,6 +578,7 @@ itemsRoute.post('/', requirePermission('items', 'create'), async (c) => {
     ...parsed.data,
     avgCost: normalizedBody.avgCost,
     reorderLevel: normalizedBody.reorderLevel,
+    unitWeightKg: body.unitWeightKg !== undefined && body.unitWeightKg !== null && String(body.unitWeightKg) !== '' ? Number(body.unitWeightKg) : null,
     version: 1,
   };
 
@@ -840,6 +841,9 @@ itemsRoute.put('/:id', requirePermission('items', 'edit'), async (c) => {
   if (body.purchasePrice !== undefined) updated.purchasePrice = Math.round(Number(body.purchasePrice));
   if (body.avgCost !== undefined) updated.avgCost = Math.max(0, Math.round(Number(body.avgCost)));
   if (body.reorderLevel !== undefined) updated.reorderLevel = Math.max(0, Number(body.reorderLevel) || 0);
+  if (body.unitWeightKg !== undefined) {
+    updated.unitWeightKg = body.unitWeightKg !== null && String(body.unitWeightKg) !== '' ? Number(body.unitWeightKg) : null;
+  }
   if (body.trackStock !== undefined) updated.trackStock = Boolean(body.trackStock);
   if (body.gstRate !== undefined || body.GSTRatePercent !== undefined) {
     updated.gstRate = Number(body.GSTRatePercent ?? body.gstRate ?? 0);

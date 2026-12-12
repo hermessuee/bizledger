@@ -1,10 +1,13 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterAll } from 'vitest';
 import { app } from '../src/index';
 import { MemoryStore, memoryStore } from '../src/store';
 
 const DEV_DB_URL = process.env.DEV_PHASE1_DATABASE_URL;
 
 describe.runIf(Boolean(DEV_DB_URL))('Live Neon PostgreSQL (dev-phase1) Relational Integration', () => {
+  afterAll(async () => {
+    await memoryStore.getPool()?.end().catch(() => {});
+  });
   it('hydrates relational data, executes atomic persisted transactions, enforces concurrency, and survives fresh store reload', async () => {
     process.env.JWT_SECRET = 'phase1-dev-test-secret-key-at-least-32-chars!!';
 
@@ -41,10 +44,14 @@ describe.runIf(Boolean(DEV_DB_URL))('Live Neon PostgreSQL (dev-phase1) Relationa
     const { item: createdItem } = await itemRes.json();
 
     const freshStore1 = new MemoryStore();
-    await freshStore1.hydrateFromDatabase(DEV_DB_URL);
-    const reloadedItem = freshStore1.items.find((i) => i.id === createdItem.id);
-    expect(reloadedItem).toBeDefined();
-    expect(reloadedItem?.stockQty).toBe(50);
+    try {
+      await freshStore1.hydrateFromDatabase(DEV_DB_URL);
+      const reloadedItem = freshStore1.items.find((i) => i.id === createdItem.id);
+      expect(reloadedItem).toBeDefined();
+      expect(reloadedItem?.stockQty).toBe(50);
+    } finally {
+      await freshStore1.getPool()?.end().catch(() => {});
+    }
 
     // 4. Test atomic rollback: deliberately throw inside runAtomic and verify nothing changed in Postgres
     let threw = false;
@@ -61,8 +68,12 @@ describe.runIf(Boolean(DEV_DB_URL))('Live Neon PostgreSQL (dev-phase1) Relationa
     expect(threw).toBe(true);
 
     const freshStore2 = new MemoryStore();
-    await freshStore2.hydrateFromDatabase(DEV_DB_URL);
-    expect(freshStore2.items.find((i) => i.id === createdItem.id)?.stockQty).toBe(50);
+    try {
+      await freshStore2.hydrateFromDatabase(DEV_DB_URL);
+      expect(freshStore2.items.find((i) => i.id === createdItem.id)?.stockQty).toBe(50);
+    } finally {
+      await freshStore2.getPool()?.end().catch(() => {});
+    }
 
     // 5. Optimistic concurrency check on DB-backed item
     const putOk = await app.request(`/api/v1/items/${createdItem.id}`, {
@@ -116,9 +127,13 @@ describe.runIf(Boolean(DEV_DB_URL))('Live Neon PostgreSQL (dev-phase1) Relationa
     const createdCcId = (await ccRes.json()).costCentre.id;
 
     const freshStore3 = new MemoryStore();
-    await freshStore3.hydrateFromDatabase(DEV_DB_URL);
-    expect(freshStore3.enterprise.branches.some((b) => b.id === createdBranchId)).toBe(true);
-    expect(freshStore3.enterprise.costCentres.some((c) => c.id === createdCcId)).toBe(true);
+    try {
+      await freshStore3.hydrateFromDatabase(DEV_DB_URL);
+      expect(freshStore3.enterprise.branches.some((b) => b.id === createdBranchId)).toBe(true);
+      expect(freshStore3.enterprise.costCentres.some((c) => c.id === createdCcId)).toBe(true);
+    } finally {
+      await freshStore3.getPool()?.end().catch(() => {});
+    }
 
     // 9. Clean up the smoke-test branch, cost centre, and item cleanly from Postgres & memory
     await memoryStore.runAtomic(async (client) => {
@@ -132,5 +147,5 @@ describe.runIf(Boolean(DEV_DB_URL))('Live Neon PostgreSQL (dev-phase1) Relationa
       headers: { Authorization: `Bearer ${saToken}`, 'X-Business-Id': targetBiz.id },
     });
     expect(delItemRes.status).toBe(200);
-  }, 120000);
+  }, 240000);
 });

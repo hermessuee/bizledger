@@ -7,7 +7,7 @@ import { memoryStore } from '../store';
 import { authMiddleware } from '../middleware/auth';
 import { recordAuditLog } from '../audit';
 import { upsertBusinessRel, upsertAccountRel, upsertUserRel } from '../db-relational';
-import { verifyTotpCode } from '../enterprise-utils';
+import { verifyTotpWithStep, decryptTotpSecret, matchAndConsumeRecoveryCode } from '../enterprise-utils';
 import { updateUserEnterpriseRel } from '../db-enterprise';
 
 const auth = new Hono<AppContext>();
@@ -82,8 +82,15 @@ auth.post('/login', async (c) => {
   user.failedAttempts = 0;
   user.lockedUntil = null;
 
-  // Enforce TOTP 2FA if enabled for this user
+  // Enforce TOTP 2FA if enabled for this user (replay protection + hashed recovery + rate limit)
   if (user.totpEnabled && user.totpSecret) {
+    if (user.totpLockedUntil && new Date(user.totpLockedUntil) > new Date()) {
+      const minutesLeft = Math.ceil((new Date(user.totpLockedUntil).getTime() - Date.now()) / (60 * 1000));
+      return c.json({
+        error: { code: 'TOTP_LOCKED', message: `2FA locked due to failed attempts. Try again in ${minutesLeft} minute(s).` },
+      }, 429);
+    }
+
     const providedCode = String(body?.totpCode || '').trim();
     if (!providedCode) {
       return c.json({
@@ -91,15 +98,36 @@ auth.post('/login', async (c) => {
         message: 'Two-factor authentication code required',
       });
     }
-    const totpOk = await verifyTotpCode(user.totpSecret, providedCode);
-    if (!totpOk) {
-      const recoveryList = Array.isArray(user.recoveryCodes) ? user.recoveryCodes : [];
-      const recoveryIdx = recoveryList.indexOf(providedCode.toUpperCase());
-      if (recoveryIdx === -1) {
-        return c.json({ error: { code: 'INVALID_2FA_CODE', message: 'Invalid authenticator or recovery code' } }, 401);
+
+    const plainSecret = await decryptTotpSecret(user.totpSecret, c.env);
+    const otpCheck = await verifyTotpWithStep(plainSecret, providedCode, user.lastTotpStep);
+    if (otpCheck.valid) {
+      user.lastTotpStep = otpCheck.matchedStep ?? null;
+      user.totpFailedAttempts = 0;
+      user.totpLockedUntil = null;
+      await memoryStore.runAtomic(async (client) => {
+        if (client) await updateUserEnterpriseRel(client, user);
+      });
+    } else {
+      const recCheck = await matchAndConsumeRecoveryCode(user.recoveryCodes, providedCode);
+      if (!recCheck.matched) {
+        user.totpFailedAttempts = Number(user.totpFailedAttempts || 0) + 1;
+        if (user.totpFailedAttempts >= 5) {
+          user.totpLockedUntil = new Date(Date.now() + 15 * 60 * 1000);
+        }
+        await memoryStore.runAtomic(async (client) => {
+          if (client) await updateUserEnterpriseRel(client, user);
+        });
+        return c.json({
+          error: {
+            code: otpCheck.replayed ? 'TOTP_REPLAYED' : 'INVALID_2FA_CODE',
+            message: otpCheck.replayed ? '2FA OTP already used. Wait for the next 30-second code.' : 'Invalid authenticator or recovery code',
+          },
+        }, 401);
       }
-      recoveryList.splice(recoveryIdx, 1);
-      user.recoveryCodes = recoveryList;
+      user.recoveryCodes = recCheck.remainingCodes;
+      user.totpFailedAttempts = 0;
+      user.totpLockedUntil = null;
       await memoryStore.runAtomic(async (client) => {
         if (client) await updateUserEnterpriseRel(client, user);
       });
