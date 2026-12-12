@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { AppContext } from '../types';
 import { authMiddleware } from '../middleware/auth';
-import { requirePermission, requireAnyPermission } from '../middleware/permissions';
+import { requirePermission, requireAnyPermission, hasMenuPermission } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
 import {
@@ -12,6 +12,7 @@ import {
   Vehicle,
   VanLoad,
   DeliveryRecord,
+  KpiConfig,
 } from '@bizledger/shared';
 import {
   upsertSalesPersonRel,
@@ -27,6 +28,7 @@ import {
   insertPaymentRel,
   upsertDocumentRel,
   upsertChequeRel,
+  upsertBusinessRel,
 } from '../db-relational';
 import {
   resolveEffectiveBusinessId,
@@ -34,12 +36,22 @@ import {
   assertBranchAccess,
   withEntityLock,
   isGlobalSuperAdmin,
+  isBranchRestrictedUser,
   filterByTenantAndBranch,
   allocateEntDocNo,
   getOrCreateDefaultWarehouse,
   adjustStockAndBatch,
   ensureSystemAccount,
 } from '../enterprise-utils';
+
+const DEFAULT_KPI_CONFIG: KpiConfig = {
+  dgpMode: 'delivered_invoices',
+  sbdMode: 'billed_retailers_pct',
+  sbdTargetOutlets: 0,
+  srnMode: 'net_deduct_from_dse',
+  volumeUnit: 'inr',
+  periodDays: 30,
+};
 
 const distribution = new Hono<AppContext>();
 distribution.use('/*', authMiddleware);
@@ -227,9 +239,12 @@ distribution.post('/vehicles', requirePermission('distribution', 'create'), asyn
   return c.json({ vehicle }, 201);
 });
 
-// BL-072 + BL-V3-005 Van Loading, Weight Capacity & Warehouse Stock Reconciliation
+// BL-072, BL-V3-005 & BL-V4-004 Van Loading, Warehouse Stock Locking & Settlement Integrity
 distribution.get('/van-loads', requirePermission('distribution', 'view'), (c) => {
-  const loads = filterByTenantAndBranch(memoryStore.enterprise.vanLoads, c, { allowUnassignedBranch: true });
+  const user = c.get('user');
+  const loads = filterByTenantAndBranch(memoryStore.enterprise.vanLoads, c, {
+    allowUnassignedBranch: !isBranchRestrictedUser(user),
+  });
   return c.json({
     vanLoads: loads.map((vl) => ({
       ...vl,
@@ -242,29 +257,32 @@ distribution.get('/van-loads', requirePermission('distribution', 'view'), (c) =>
 distribution.post('/van-loads', requirePermission('distribution', 'create'), async (c) => {
   const body = await c.req.json();
   const businessId = resolveEffectiveBusinessId(c, body);
+  const user = c.get('user');
   const vehicle = memoryStore.enterprise.vehicles.find((v) => v.id === body.vehicleId && v.businessId === businessId);
   if (!vehicle) return c.json({ error: { code: 'VEHICLE_NOT_FOUND', message: 'Vehicle not found' } }, 404);
-  assertBranchAccess(c, vehicle.branchId);
+  if (vehicle.branchId) assertBranchAccess(c, vehicle.branchId);
   const branchId = resolveEffectiveBranchId(c, body.branchId || vehicle.branchId);
 
   const rawItems: Array<{ itemId: string; description?: string; loadedQty: number; returnedQty?: number }> =
     Array.isArray(body.items) ? body.items : [];
 
   let computedWeightKg = 0;
-  let missingItemWeight = false;
+  let allItemsHaveWeight = rawItems.length > 0;
+  const aggLoadedByItem = new Map<string, number>();
   for (const li of rawItems) {
     const qty = Number(li.loadedQty || 0);
-    if (qty <= 0) {
+    if (!Number.isFinite(qty) || qty <= 0) {
       return c.json({ error: { code: 'INVALID_QTY', message: 'Loaded item quantity must be > 0' } }, 400);
     }
     const item = memoryStore.items.find((it) => it.id === li.itemId && it.businessId === businessId);
     if (!item) {
       return c.json({ error: { code: 'ITEM_NOT_FOUND', message: 'Loaded item does not belong to this business' } }, 400);
     }
+    aggLoadedByItem.set(li.itemId, Number(((aggLoadedByItem.get(li.itemId) || 0) + qty).toFixed(4)));
     if (item.unitWeightKg !== null && item.unitWeightKg !== undefined && Number(item.unitWeightKg) > 0) {
       computedWeightKg += qty * Number(item.unitWeightKg);
     } else {
-      missingItemWeight = true;
+      allItemsHaveWeight = false;
     }
   }
 
@@ -274,7 +292,7 @@ distribution.post('/van-loads', requirePermission('distribution', 'create'), asy
       ? Number(body.totalWeightKg)
       : null;
 
-  if (rawItems.length > 0 && missingItemWeight && explicitWeight === null) {
+  if (rawItems.length > 0 && !allItemsHaveWeight && explicitWeight === null) {
     return c.json({
       error: {
         code: 'MISSING_ITEM_WEIGHT',
@@ -282,6 +300,19 @@ distribution.post('/van-loads', requirePermission('distribution', 'create'), asy
       },
     }, 400);
   }
+  if (rawItems.length > 0 && allItemsHaveWeight && explicitWeight !== null && computedWeightKg > 0) {
+    const variancePct = Math.abs(explicitWeight - computedWeightKg) / computedWeightKg;
+    const canApproveVariance = user.role === 'owner' || user.role === 'super_admin' || hasMenuPermission(user, 'distribution', 'delete');
+    if (variancePct > 0.05 && !(body.weightVarianceApproved && canApproveVariance && body.discrepancyNotes)) {
+      return c.json({
+        error: {
+          code: 'WEIGHT_VARIANCE_UNAUTHORIZED',
+          message: `Measured weight (${explicitWeight} kg) differs >5% from calculated SKU weight (${computedWeightKg.toFixed(2)} kg) without manager approval & notes.`,
+        },
+      }, 403);
+    }
+  }
+
   const totalWeightKg = explicitWeight !== null ? explicitWeight : computedWeightKg;
   if (totalWeightKg > vehicle.capacityKg) {
     return c.json({ error: { code: 'CAPACITY_EXCEEDED', message: `Load (${totalWeightKg} kg) exceeds vehicle capacity (${vehicle.capacityKg} kg)` } }, 400);
@@ -290,75 +321,119 @@ distribution.post('/van-loads', requirePermission('distribution', 'create'), asy
     return c.json({ error: { code: 'EMPTY_VAN_LOAD', message: 'At least one item must be loaded onto the van' } }, 400);
   }
 
-  const loadDate = body.loadDate || new Date().toISOString().split('T')[0];
   const whId = body.warehouseId || getOrCreateDefaultWarehouse(businessId).id;
+  if (!memoryStore.warehouses.some((w) => w.id === whId && w.businessId === businessId)) {
+    return c.json({ error: { code: 'WAREHOUSE_NOT_FOUND', message: 'Selected warehouse does not belong to this business' } }, 404);
+  }
 
-  // Validate warehouse stock before loading unless explicitly referencing pre-invoiced documentIds
-  const hasLinkedInvoices = Array.isArray(body.documentIds) && body.documentIds.length > 0;
-  if (!hasLinkedInvoices) {
-    for (const li of rawItems) {
-      const item = memoryStore.items.find((it) => it.id === li.itemId && it.businessId === businessId);
-      if (item?.trackStock && (item.stockQty || 0) < Number(li.loadedQty || 0)) {
+  // Validate linked posted invoices & line quantities when documentIds are supplied
+  const docIds: string[] = Array.isArray(body.documentIds) ? body.documentIds : [];
+  const hasLinkedInvoices = docIds.length > 0;
+  if (hasLinkedInvoices) {
+    const invoicedQtyByItem = new Map<string, number>();
+    for (const dId of docIds) {
+      const invDoc = memoryStore.documents.find((d) => d.id === dId && d.businessId === businessId && d.docType === 'sales_invoice' && d.status === 'posted');
+      if (!invDoc) {
+        return c.json({ error: { code: 'INVALID_LINKED_INVOICE', message: `Linked invoice ${dId} not found or not posted` } }, 400);
+      }
+      if (isBranchRestrictedUser(user)) assertBranchAccess(c, invDoc.branchId);
+      for (const l of invDoc.lines || []) {
+        if (l.itemId) {
+          invoicedQtyByItem.set(l.itemId, Number(((invoicedQtyByItem.get(l.itemId) || 0) + Number(l.qty || 0)).toFixed(4)));
+        }
+      }
+    }
+    for (const [itemIdKey, loadedQty] of aggLoadedByItem.entries()) {
+      const billedQty = invoicedQtyByItem.get(itemIdKey) || 0;
+      if (loadedQty > billedQty + 0.0001) {
         return c.json({
           error: {
-            code: 'INSUFFICIENT_STOCK',
-            message: `Insufficient stock for ${item.name}: available ${item.stockQty || 0}, requested ${li.loadedQty}`,
+            code: 'VAN_INVOICE_QTY_MISMATCH',
+            message: `Loaded qty (${loadedQty}) exceeds linked invoice billed qty (${billedQty}) for item ${itemIdKey}`,
           },
         }, 400);
       }
     }
   }
 
-  const vanLoad = await memoryStore.runAtomic(async (client) => {
-    const loadNo = body.loadNo || await allocateEntDocNo(businessId, 'VAN', loadDate, client);
-    const vl: VanLoad = {
-      id: crypto.randomUUID(),
-      businessId,
-      branchId,
-      loadNo,
-      loadDate,
-      vehicleId: vehicle.id,
-      routeId: body.routeId || null,
-      dseId: body.dseId || null,
-      status: 'dispatched',
-      measuredWeightKg: Number(totalWeightKg.toFixed(4)),
-      settledAt: null,
-      discrepancyNotes: null,
-      items: rawItems.map((i) => ({
-        itemId: i.itemId,
-        itemName: i.description || memoryStore.items.find((it) => it.id === i.itemId)?.name || 'Item',
-        loadedQty: Number(i.loadedQty || 0),
-        deliveredQty: 0,
-        returnedQty: Number(i.returnedQty || 0),
-        damagedQty: 0,
-      })),
-      documentIds: Array.isArray(body.documentIds) ? body.documentIds : [],
-    };
-    memoryStore.enterprise.vanLoads.push(vl);
-    if (client) await upsertVanLoadRel(client, vl);
+  const loadDate = body.loadDate || new Date().toISOString().split('T')[0];
 
-    if (!hasLinkedInvoices) {
-      for (const li of vl.items) {
-        const item = memoryStore.items.find((it) => it.id === li.itemId && it.businessId === businessId);
-        if (item?.trackStock) {
-          await adjustStockAndBatch({
-            businessId,
-            itemId: li.itemId,
-            warehouseId: whId,
-            deltaQty: -li.loadedQty,
-            unitCost: item.avgCost || item.purchasePrice || 0,
-            refType: 'van_load',
-            refId: vl.id,
-            notes: `Van dispatch ${vl.loadNo}`,
-            client,
-          });
+  const vanLoad = await withEntityLock(`warehouse_van:${whId}`, () =>
+    memoryStore.runAtomic(async (client) => {
+      if (!hasLinkedInvoices) {
+        for (const [itemIdKey, neededQty] of aggLoadedByItem.entries()) {
+          const item = memoryStore.items.find((it) => it.id === itemIdKey && it.businessId === businessId);
+          if (!item?.trackStock) continue;
+          let whAvail = memoryStore.itemWarehouseStock.find((s) => s.itemId === itemIdKey && s.warehouseId === whId)?.qty ?? 0;
+          if (client) {
+            const whLockRes = await client.query(
+              `SELECT qty FROM item_warehouse_stock WHERE item_id = $1 AND warehouse_id = $2 FOR UPDATE`,
+              [itemIdKey, whId]
+            );
+            if (whLockRes.rowCount && whLockRes.rows[0]) {
+              whAvail = Number(whLockRes.rows[0].qty || 0);
+            }
+          }
+          if (whAvail < neededQty) {
+            throw Object.assign(
+              new Error(`Insufficient stock in selected warehouse for ${item.name}: available ${whAvail}, requested ${neededQty}`),
+              { status: 400, code: 'INSUFFICIENT_WAREHOUSE_STOCK' }
+            );
+          }
         }
       }
-    }
 
-    recordAuditLog({ businessId, userId: c.get('user').id, action: 'VAN_LOAD_DISPATCHED', entity: 'van_loads', entityId: vl.id, details: { loadNo: vl.loadNo, vehicle: vehicle.regNo, totalWeightKg }, client });
-    return vl;
-  });
+      const loadNo = body.loadNo || await allocateEntDocNo(businessId, 'VAN', loadDate, client);
+      const vl: VanLoad = {
+        id: crypto.randomUUID(),
+        businessId,
+        branchId,
+        loadNo,
+        loadDate,
+        vehicleId: vehicle.id,
+        routeId: body.routeId || null,
+        dseId: body.dseId || null,
+        status: 'dispatched',
+        measuredWeightKg: Number(totalWeightKg.toFixed(4)),
+        settledAt: null,
+        discrepancyNotes: body.discrepancyNotes || null,
+        discrepancyApprovedBy: body.weightVarianceApproved ? user.id : null,
+        items: rawItems.map((i) => ({
+          itemId: i.itemId,
+          itemName: i.description || memoryStore.items.find((it) => it.id === i.itemId)?.name || 'Item',
+          loadedQty: Number(i.loadedQty || 0),
+          deliveredQty: 0,
+          returnedQty: Number(i.returnedQty || 0),
+          damagedQty: 0,
+        })),
+        documentIds: docIds,
+      };
+      memoryStore.enterprise.vanLoads.push(vl);
+      if (client) await upsertVanLoadRel(client, vl);
+
+      if (!hasLinkedInvoices) {
+        for (const li of vl.items) {
+          const item = memoryStore.items.find((it) => it.id === li.itemId && it.businessId === businessId);
+          if (item?.trackStock) {
+            await adjustStockAndBatch({
+              businessId,
+              itemId: li.itemId,
+              warehouseId: whId,
+              deltaQty: -li.loadedQty,
+              unitCost: item.avgCost || item.purchasePrice || 0,
+              refType: 'van_load',
+              refId: vl.id,
+              notes: `Van dispatch ${vl.loadNo}`,
+              client,
+            });
+          }
+        }
+      }
+
+      recordAuditLog({ businessId, userId: user.id, action: 'VAN_LOAD_DISPATCHED', entity: 'van_loads', entityId: vl.id, details: { loadNo: vl.loadNo, vehicle: vehicle.regNo, warehouseId: whId, totalWeightKg }, client });
+      return vl;
+    })
+  );
 
   return c.json({ vanLoad }, 201);
 });
@@ -368,66 +443,101 @@ distribution.post('/van-loads/:id/settle', requirePermission('distribution', 'ed
   const body = await c.req.json().catch(() => ({}));
   const isAll = isGlobalSuperAdmin(c);
   const reqBizId = resolveEffectiveBusinessId(c);
+  const user = c.get('user');
   const vl = memoryStore.enterprise.vanLoads.find((v) => v.id === id && (isAll || v.businessId === reqBizId));
   if (!vl) return c.json({ error: { code: 'NOT_FOUND', message: 'Van load not found' } }, 404);
-  assertBranchAccess(c, vl.branchId);
-  if (vl.status === 'settled') return c.json({ error: { code: 'ALREADY_SETTLED', message: 'Van load already settled' } }, 400);
+  if (vl.branchId || isBranchRestrictedUser(user)) assertBranchAccess(c, vl.branchId);
 
   const settledLines: Array<{ itemId: string; deliveredQty: number; returnedQty: number; damagedQty?: number }> =
     Array.isArray(body.items) ? body.items : [];
+  if (settledLines.length === 0) {
+    return c.json({ error: { code: 'EXPLICIT_SETTLEMENT_REQUIRED', message: 'Explicit settlement item quantities (deliveredQty, returnedQty, damagedQty) are required.' } }, 400);
+  }
   const whId = body.warehouseId || getOrCreateDefaultWarehouse(vl.businessId).id;
+  if (!memoryStore.warehouses.some((w) => w.id === whId && w.businessId === vl.businessId)) {
+    return c.json({ error: { code: 'WAREHOUSE_NOT_FOUND', message: 'Selected warehouse does not belong to this business' } }, 404);
+  }
 
-  await memoryStore.runAtomic(async (client) => {
-    for (const loaded of vl.items) {
-      const sLine = settledLines.find((s) => s.itemId === loaded.itemId);
-      const delivered = sLine ? Number(sLine.deliveredQty || 0) : loaded.loadedQty;
-      const returned = sLine ? Number(sLine.returnedQty || 0) : 0;
-      const damaged = sLine ? Number(sLine.damagedQty || 0) : 0;
-      if (delivered < 0 || returned < 0 || damaged < 0) {
-        throw Object.assign(new Error('Settlement quantities cannot be negative'), { status: 400, code: 'INVALID_QTY' });
-      }
-      const totalAccounted = Number((delivered + returned + damaged).toFixed(4));
-      if (Math.abs(totalAccounted - loaded.loadedQty) > 0.0001 && !body.discrepancyNotes) {
-        throw Object.assign(
-          new Error(`Quantity mismatch for ${loaded.itemName}: loaded ${loaded.loadedQty}, accounted ${totalAccounted}. Provide discrepancyNotes.`),
-          { status: 400, code: 'RECONCILIATION_MISMATCH' }
-        );
-      }
-      loaded.deliveredQty = delivered;
-      loaded.returnedQty = returned;
-      loaded.damagedQty = damaged;
-
-      if (returned > 0 && vl.documentIds.length === 0) {
-        const item = memoryStore.items.find((it) => it.id === loaded.itemId && it.businessId === vl.businessId);
-        if (item?.trackStock) {
-          await adjustStockAndBatch({
-            businessId: vl.businessId,
-            itemId: loaded.itemId,
-            warehouseId: whId,
-            deltaQty: returned,
-            unitCost: item.avgCost || item.purchasePrice || 0,
-            refType: 'van_return',
-            refId: vl.id,
-            notes: `Van return ${vl.loadNo}`,
-            client,
-          });
+  await withEntityLock(`van_load:${vl.id}`, () =>
+    memoryStore.runAtomic(async (client) => {
+      if (client) {
+        const lockRes = await client.query(`SELECT status, items FROM van_loads WHERE id = $1 FOR UPDATE`, [vl.id]);
+        if (lockRes.rowCount && lockRes.rows[0]) {
+          vl.status = lockRes.rows[0].status;
+          vl.items = Array.isArray(lockRes.rows[0].items) ? lockRes.rows[0].items : vl.items;
         }
       }
-    }
+      if (vl.status === 'settled') {
+        throw Object.assign(new Error('Van load already settled'), { status: 400, code: 'ALREADY_SETTLED' });
+      }
 
-    vl.status = 'settled';
-    vl.settledAt = new Date().toISOString();
-    vl.discrepancyNotes = body.discrepancyNotes || null;
-    if (client) await upsertVanLoadRel(client, vl);
-    recordAuditLog({ businessId: vl.businessId, userId: c.get('user').id, action: 'VAN_LOAD_SETTLED', entity: 'van_loads', entityId: vl.id, details: { loadNo: vl.loadNo, discrepancyNotes: vl.discrepancyNotes }, client });
-  });
+      const canApproveDiscrepancy = user.role === 'owner' || user.role === 'super_admin' || hasMenuPermission(user, 'distribution', 'delete');
+      let hasDiscrepancy = false;
+
+      for (const loaded of vl.items) {
+        const sLine = settledLines.find((s) => s.itemId === loaded.itemId);
+        if (!sLine || sLine.deliveredQty === undefined || sLine.returnedQty === undefined) {
+          throw Object.assign(
+            new Error(`Missing explicit settlement quantities for item ${loaded.itemName}`),
+            { status: 400, code: 'EXPLICIT_SETTLEMENT_REQUIRED' }
+          );
+        }
+        const delivered = Number(sLine.deliveredQty);
+        const returned = Number(sLine.returnedQty);
+        const damaged = Number(sLine.damagedQty || 0);
+        if (delivered < 0 || returned < 0 || damaged < 0 || !Number.isFinite(delivered + returned + damaged)) {
+          throw Object.assign(new Error('Settlement quantities must be valid non-negative numbers'), { status: 400, code: 'INVALID_QTY' });
+        }
+        const totalAccounted = Number((delivered + returned + damaged).toFixed(4));
+        if (Math.abs(totalAccounted - loaded.loadedQty) > 0.0001) {
+          hasDiscrepancy = true;
+          if (!body.discrepancyNotes || !canApproveDiscrepancy) {
+            throw Object.assign(
+              new Error(`Quantity mismatch for ${loaded.itemName} (loaded ${loaded.loadedQty}, accounted ${totalAccounted}): authorized discrepancy approval & notes required.`),
+              { status: canApproveDiscrepancy ? 400 : 403, code: 'DISCREPANCY_APPROVAL_REQUIRED' }
+            );
+          }
+        }
+        loaded.deliveredQty = delivered;
+        loaded.returnedQty = returned;
+        loaded.damagedQty = damaged;
+
+        if (returned > 0 && vl.documentIds.length === 0) {
+          const item = memoryStore.items.find((it) => it.id === loaded.itemId && it.businessId === vl.businessId);
+          if (item?.trackStock) {
+            await adjustStockAndBatch({
+              businessId: vl.businessId,
+              itemId: loaded.itemId,
+              warehouseId: whId,
+              deltaQty: returned,
+              unitCost: item.avgCost || item.purchasePrice || 0,
+              refType: 'van_return',
+              refId: vl.id,
+              notes: `Van return ${vl.loadNo}`,
+              client,
+            });
+          }
+        }
+      }
+
+      vl.status = 'settled';
+      vl.settledAt = new Date().toISOString();
+      vl.discrepancyNotes = body.discrepancyNotes || null;
+      vl.discrepancyApprovedBy = hasDiscrepancy ? user.id : null;
+      if (client) await upsertVanLoadRel(client, vl);
+      recordAuditLog({ businessId: vl.businessId, userId: user.id, action: 'VAN_LOAD_SETTLED', entity: 'van_loads', entityId: vl.id, details: { loadNo: vl.loadNo, hasDiscrepancy, discrepancyNotes: vl.discrepancyNotes }, client });
+    })
+  );
 
   return c.json({ vanLoad: vl });
 });
 
-// BL-073, BL-074 & BL-V3-006 Delivery POD Tracking & Integrated AR Receipt / PDC Posting
+// BL-073, BL-074, BL-V3-006 & BL-V4-001 Delivery POD Tracking & Row-Locked AR Receipt / PDC Posting
 distribution.get('/deliveries', requirePermission('distribution', 'view'), (c) => {
-  const deliveries = filterByTenantAndBranch(memoryStore.enterprise.deliveries, c, { allowUnassignedBranch: true });
+  const user = c.get('user');
+  const deliveries = filterByTenantAndBranch(memoryStore.enterprise.deliveries, c, {
+    allowUnassignedBranch: !isBranchRestrictedUser(user),
+  });
   const totalCash = deliveries.reduce((s, d) => s + d.collectedCash, 0);
   const totalCheque = deliveries.reduce((s, d) => s + d.collectedCheque, 0);
   const totalUpi = deliveries.reduce((s, d) => s + d.collectedUpi, 0);
@@ -458,53 +568,97 @@ distribution.post('/deliveries', requirePermission('distribution', 'create'), as
   if (!doc) {
     return c.json({ error: { code: 'DOCUMENT_NOT_FOUND', message: 'Valid invoice documentId for business is required' } }, 404);
   }
-  assertBranchAccess(c, doc.branchId);
+  if (doc.branchId || isBranchRestrictedUser(user)) assertBranchAccess(c, doc.branchId);
   if (doc.docType !== 'sales_invoice' || doc.status !== 'posted') {
     return c.json({ error: { code: 'POSTED_INVOICE_REQUIRED', message: 'Delivery collection requires a posted Sales Invoice' } }, 400);
   }
-  if (body.vanLoadId && !memoryStore.enterprise.vanLoads.some((v) => v.id === body.vanLoadId && v.businessId === businessId)) {
-    return c.json({ error: { code: 'VAN_LOAD_NOT_FOUND', message: 'vanLoadId does not belong to this business' } }, 400);
+  if (body.vanLoadId) {
+    const vl = memoryStore.enterprise.vanLoads.find((v) => v.id === body.vanLoadId && v.businessId === businessId);
+    if (!vl) return c.json({ error: { code: 'VAN_LOAD_NOT_FOUND', message: 'vanLoadId does not belong to this business' } }, 400);
+    if (isBranchRestrictedUser(user)) assertBranchAccess(c, vl.branchId);
   }
-  if (body.vehicleId && !memoryStore.enterprise.vehicles.some((v) => v.id === body.vehicleId && v.businessId === businessId)) {
-    return c.json({ error: { code: 'VEHICLE_NOT_FOUND', message: 'vehicleId does not belong to this business' } }, 400);
+  if (body.vehicleId) {
+    const veh = memoryStore.enterprise.vehicles.find((v) => v.id === body.vehicleId && v.businessId === businessId);
+    if (!veh) return c.json({ error: { code: 'VEHICLE_NOT_FOUND', message: 'vehicleId does not belong to this business' } }, 400);
+    if (veh.branchId && isBranchRestrictedUser(user)) assertBranchAccess(c, veh.branchId);
   }
 
   const collectedCash = Math.round(Number(body.collectedCash || 0));
   const collectedCheque = Math.round(Number(body.collectedCheque || 0));
   const collectedUpi = Math.round(Number(body.collectedUpi || 0));
-  if (collectedCash < 0 || collectedCheque < 0 || collectedUpi < 0) {
-    return c.json({ error: { code: 'INVALID_AMOUNT', message: 'Collection amounts cannot be negative' } }, 400);
+  if (!Number.isFinite(collectedCash + collectedCheque + collectedUpi) || collectedCash < 0 || collectedCheque < 0 || collectedUpi < 0) {
+    return c.json({ error: { code: 'INVALID_AMOUNT', message: 'Collection amounts must be non-negative' } }, 400);
   }
 
-  const idemKey = String(body.idempotencyKey || c.req.header('Idempotency-Key') || '').trim() || null;
-  if (idemKey) {
-    const existing = memoryStore.enterprise.deliveries.find((d) => d.businessId === businessId && d.idempotencyKey === idemKey);
-    if (existing) {
-      return c.json({ delivery: existing, idempotentReplay: true }, 200);
-    }
+  const idemKey = String(body.idempotencyKey || c.req.header('Idempotency-Key') || '').trim();
+  if (!idemKey) {
+    return c.json({ error: { code: 'IDEMPOTENCY_KEY_REQUIRED', message: 'An Idempotency-Key header or body.idempotencyKey is required for delivery collection.' } }, 400);
   }
 
   const collectionDate = body.collectionDate || new Date().toISOString().split('T')[0];
+  const deliveredAt = body.deliveredAt || collectionDate;
   if (memoryStore.isDateLocked(businessId, collectionDate)) {
     return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period locked through ${memoryStore.businesses.find((b) => b.id === businessId)?.lockedUntilDate}` } }, 403);
   }
 
-  const cashUpiTotal = collectedCash + collectedUpi;
-  const remainingUnpaid = Math.max(0, Number(doc.total || 0) - Number(doc.paidAmount || 0));
-  if (cashUpiTotal > remainingUnpaid) {
-    return c.json({
-      error: {
-        code: 'OVERPAYMENT_BLOCKED',
-        message: `Cash+UPI collection (${cashUpiTotal}) exceeds remaining unpaid invoice balance (${remainingUnpaid})`,
-      },
-    }, 400);
-  }
-
-  const { delivery, postedReceipts, createdCheque } = await withEntityLock(`delivery:${doc.id}`, () =>
+  const { delivery, postedReceipts, createdCheque, idempotentReplay } = await withEntityLock(`invoice_payment:${doc.id}`, () =>
     memoryStore.runAtomic(async (client) => {
-      if (idemKey) {
-        const dup = memoryStore.enterprise.deliveries.find((d) => d.businessId === businessId && d.idempotencyKey === idemKey);
-        if (dup) return { delivery: dup, postedReceipts: [], createdCheque: null };
+      if (client) {
+        const dbDup = await client.query(
+          `SELECT id FROM deliveries WHERE business_id = $1 AND idempotency_key = $2`,
+          [businessId, idemKey]
+        );
+        if (dbDup.rowCount && dbDup.rows[0]) {
+          const existingMem = memoryStore.enterprise.deliveries.find((d) => d.id === dbDup.rows[0].id);
+          if (existingMem) return { delivery: existingMem, postedReceipts: [], createdCheque: null, idempotentReplay: true };
+        }
+      }
+      const dup = memoryStore.enterprise.deliveries.find((d) => d.businessId === businessId && d.idempotencyKey === idemKey);
+      if (dup) return { delivery: dup, postedReceipts: [], createdCheque: null, idempotentReplay: true };
+
+      // Row-lock the invoice and reload current total / paidAmount inside transaction (BL-V4-001)
+      if (client) {
+        const invLock = await client.query(
+          `SELECT total, paid_amount, status, version FROM documents WHERE id = $1 FOR UPDATE`,
+          [doc.id]
+        );
+        if (!invLock.rowCount || !invLock.rows[0]) {
+          throw Object.assign(new Error('Invoice not found inside transaction'), { status: 404, code: 'DOCUMENT_NOT_FOUND' });
+        }
+        const row = invLock.rows[0];
+        if (row.status !== 'posted') {
+          throw Object.assign(new Error('Invoice is no longer posted'), { status: 400, code: 'POSTED_INVOICE_REQUIRED' });
+        }
+        doc.total = Number(row.total || doc.total);
+        doc.paidAmount = Number(row.paid_amount || 0);
+        doc.version = Number(row.version || doc.version);
+      }
+
+      // Calculate pending uncleared cheque exposure linked to this invoice
+      const linkedDeliveryChequeIds = new Set(
+        memoryStore.enterprise.deliveries
+          .filter((d) => d.businessId === businessId && d.documentId === doc.id && d.chequeId)
+          .map((d) => d.chequeId!)
+      );
+      const pendingChequeExposure = memoryStore.cheques
+        .filter((ch) => linkedDeliveryChequeIds.has(ch.id) && (ch.status === 'pending' || ch.status === 'deposited'))
+        .reduce((s, ch) => s + Number(ch.amount || 0), 0);
+
+      const remainingUnpaid = Math.max(0, Number(doc.total || 0) - Number(doc.paidAmount || 0));
+      const cashUpiTotal = collectedCash + collectedUpi;
+      if (cashUpiTotal > remainingUnpaid) {
+        throw Object.assign(
+          new Error(`Cash+UPI collection (${cashUpiTotal}) exceeds remaining unpaid invoice balance (${remainingUnpaid})`),
+          { status: 400, code: 'OVERPAYMENT_BLOCKED' }
+        );
+      }
+      if (cashUpiTotal + collectedCheque + pendingChequeExposure > remainingUnpaid) {
+        throw Object.assign(
+          new Error(
+            `Combined collection (${cashUpiTotal + collectedCheque}) plus pending cheques (${pendingChequeExposure}) exceeds remaining unpaid balance (${remainingUnpaid})`
+          ),
+          { status: 400, code: 'OVERPAYMENT_WITH_PENDING_CHEQUES' }
+        );
       }
 
       const arAcc = await ensureSystemAccount(businessId, '1030', 'Accounts Receivable (Sundry Debtors)', 'asset', client);
@@ -554,7 +708,7 @@ distribution.post('/deliveries', requirePermission('distribution', 'create'), as
       await postReceipt('upi', collectedUpi, bankAcc.id);
 
       if (cashUpiTotal > 0) {
-        doc.paidAmount = Math.min(doc.total, Number(doc.paidAmount || 0) + cashUpiTotal);
+        doc.paidAmount = Number(doc.paidAmount || 0) + cashUpiTotal;
         doc.version = Number(doc.version || 1) + 1;
         if (client) await upsertDocumentRel(client, doc);
       }
@@ -601,6 +755,7 @@ distribution.post('/deliveries', requirePermission('distribution', 'create'), as
         chequeId: chqRecord?.id || null,
         settlementStatus: cashUpiTotal > 0 ? 'receipt_posted' : collectedCheque > 0 ? 'pdc_pending' : 'settled',
         idempotencyKey: idemKey,
+        deliveredAt,
         podNote: body.podNote || null,
         failureReason: body.failureReason || null,
       };
@@ -616,20 +771,61 @@ distribution.post('/deliveries', requirePermission('distribution', 'create'), as
         details: { docNo: doc.docNo, collectedCash, collectedUpi, collectedCheque, receiptIds: receipts.map((r) => r.id), chequeId: chqRecord?.id || null },
         client,
       });
-      return { delivery: del, postedReceipts: receipts, createdCheque: chqRecord };
+      return { delivery: del, postedReceipts: receipts, createdCheque: chqRecord, idempotentReplay: false };
     })
   );
 
+  if (idempotentReplay) {
+    return c.json({ delivery, idempotentReplay: true }, 200);
+  }
   return c.json({ delivery, receipts: postedReceipts, cheque: createdCheque }, 201);
 });
 
-// BL-075 & BL-V3-016 Salesperson Target & Productivity KPI Dashboard (Strictly Posted + Date/Branch Filtered)
+// BL-V4-008 Configurable FMCG KPI Master Settings
+distribution.get('/kpi-config', requireAnyPermission([['distribution', 'view'], ['settings', 'view']]), (c) => {
+  const businessId = resolveEffectiveBusinessId(c);
+  const biz = memoryStore.businesses.find((b) => b.id === businessId);
+  const cfg: KpiConfig = { ...DEFAULT_KPI_CONFIG, ...(biz?.settings?.kpiConfig || {}) };
+  return c.json({ kpiConfig: cfg });
+});
+
+distribution.put('/kpi-config', requireAnyPermission([['distribution', 'edit'], ['settings', 'edit']]), async (c) => {
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c, body);
+  const biz = memoryStore.businesses.find((b) => b.id === businessId);
+  if (!biz) return c.json({ error: { code: 'NOT_FOUND', message: 'Business not found' } }, 404);
+
+  const nextCfg: KpiConfig = {
+    dgpMode: body.dgpMode === 'productive_calls' ? 'productive_calls' : 'delivered_invoices',
+    sbdMode: body.sbdMode === 'target_outlets' ? 'target_outlets' : 'billed_retailers_pct',
+    sbdTargetOutlets: Math.max(0, Number(body.sbdTargetOutlets || 0)),
+    srnMode: body.srnMode === 'value_pct' ? 'value_pct' : 'net_deduct_from_dse',
+    volumeUnit: ['qty', 'kg'].includes(body.volumeUnit) ? body.volumeUnit : 'inr',
+    periodDays: Math.max(1, Math.min(366, Number(body.periodDays || 30))),
+  };
+
+  await memoryStore.runAtomic(async (client) => {
+    biz.settings = { ...(biz.settings || {}), kpiConfig: nextCfg };
+    biz.version = Number(biz.version || 1) + 1;
+    if (client) await upsertBusinessRel(client, biz);
+    recordAuditLog({ businessId, userId: c.get('user').id, action: 'KPI_CONFIG_UPDATED', entity: 'businesses', entityId: biz.id, details: nextCfg, client });
+  });
+
+  return c.json({ kpiConfig: nextCfg });
+});
+
+// BL-075, BL-V3-016 & BL-V4-008 Salesperson Target & Configurable FMCG KPI Dashboard
 distribution.get('/kpi', requireAnyPermission([['distribution', 'view'], ['reports', 'view'], ['dashboard', 'view']]), (c) => {
+  const user = c.get('user');
   const businessId = resolveEffectiveBusinessId(c);
   const fromDate = c.req.query('fromDate') || '2000-01-01';
   const toDate = c.req.query('toDate') || '2099-12-31';
+  const biz = memoryStore.businesses.find((b) => b.id === businessId);
+  const cfg: KpiConfig = { ...DEFAULT_KPI_CONFIG, ...(biz?.settings?.kpiConfig || {}) };
 
-  const branchDocs = filterByTenantAndBranch(memoryStore.documents, c, { allowUnassignedBranch: true });
+  const branchDocs = filterByTenantAndBranch(memoryStore.documents, c, {
+    allowUnassignedBranch: !isBranchRestrictedUser(user),
+  });
   const invoices = branchDocs.filter(
     (d) => d.businessId === businessId && d.docType === 'sales_invoice' && d.status === 'posted' && d.docDate >= fromDate && d.docDate <= toDate
   );
@@ -640,53 +836,113 @@ distribution.get('/kpi', requireAnyPermission([['distribution', 'view'], ['repor
   const totalSales = invoices.reduce((s, d) => s + d.total, 0);
   const totalReturns = returns.reduce((s, d) => s + d.total, 0);
   const netSales = totalSales - totalReturns;
+
+  // Configurable Sales Volume measurement (INR paise, unit QTY, or weight KG)
+  const itemMap = new Map(memoryStore.items.filter((i) => i.businessId === businessId).map((i) => [i.id, i]));
+  let totalVolume = netSales;
+  if (cfg.volumeUnit === 'qty') {
+    totalVolume = invoices.reduce((s, d) => s + (d.lines || []).reduce((ls, l) => ls + Number(l.qty || 0), 0), 0);
+  } else if (cfg.volumeUnit === 'kg') {
+    totalVolume = invoices.reduce(
+      (s, d) =>
+        s +
+        (d.lines || []).reduce((ls, l) => {
+          const wt = l.itemId ? Number(itemMap.get(l.itemId)?.unitWeightKg || 0) : 0;
+          return ls + Number(l.qty || 0) * wt;
+        }, 0),
+      0
+    );
+  }
+
   const distinctBilledRetailers = new Set(invoices.map((d) => d.partyId)).size;
-  const totalCustomers = memoryStore.parties.filter((p) => p.businessId === businessId && p.kind === 'customer' && p.isActive !== false).length;
+  const activeCustomers = memoryStore.parties.filter((p) => p.businessId === businessId && p.kind === 'customer' && p.isActive !== false).length;
+  const sbdDenominator = cfg.sbdMode === 'target_outlets' && (cfg.sbdTargetOutlets || 0) > 0 ? Number(cfg.sbdTargetOutlets) : activeCustomers;
+  const sbdCoveragePct = sbdDenominator > 0 ? Number(((distinctBilledRetailers / sbdDenominator) * 100).toFixed(1)) : 0;
+
+  // Productivity = productive posted calls / planned DRCP calls in period
+  const plannedStops = memoryStore.enterprise.drcpPlans
+    .filter((dp) => dp.businessId === businessId && dp.planDate >= fromDate && dp.planDate <= toDate)
+    .reduce((s, dp) => s + (dp.stops?.length || 0), 0);
+  const productiveCalls = distinctBilledRetailers;
+  const productivityPct = plannedStops > 0 ? Number(((productiveCalls / plannedStops) * 100).toFixed(1)) : 0;
 
   const docDateMap = new Map(memoryStore.documents.map((d) => [d.id, d.docDate]));
   const vanLoadDateMap = new Map(memoryStore.enterprise.vanLoads.map((vl) => [vl.id, vl.loadDate]));
-  const deliveries = filterByTenantAndBranch(memoryStore.enterprise.deliveries, c, { allowUnassignedBranch: true });
+  const deliveries = filterByTenantAndBranch(memoryStore.enterprise.deliveries, c, {
+    allowUnassignedBranch: !isBranchRestrictedUser(user),
+  });
   const deliveredCount = deliveries.filter((d) => {
     if (d.businessId !== businessId || d.status !== 'delivered') return false;
-    const refDate = (d.vanLoadId ? vanLoadDateMap.get(d.vanLoadId) : null) || docDateMap.get(d.documentId) || '';
-    if (!refDate) return true;
-    return refDate >= fromDate && refDate <= toDate;
+    const actualDate = d.deliveredAt || (d.vanLoadId ? vanLoadDateMap.get(d.vanLoadId) : null) || docDateMap.get(d.documentId) || '';
+    if (!actualDate) return true;
+    return actualDate >= fromDate && actualDate <= toDate;
   }).length;
+  const dgpScore = cfg.dgpMode === 'productive_calls' ? productiveCalls : deliveredCount;
 
-  // Map posted invoices to DSE via sourceDocId -> sales_documents.dseId
+  // Map posted invoices & returns to DSE via sourceDocId -> sales_documents.dseId & originalDocId
   const salesDocDseMap = new Map<string, string>();
   for (const sd of memoryStore.enterprise.salesDocuments) {
     if (sd.businessId === businessId && sd.dseId) salesDocDseMap.set(sd.id, sd.dseId);
   }
+  const invoiceDseByDocId = new Map<string, string>();
+  for (const inv of invoices) {
+    if (inv.sourceDocId && salesDocDseMap.has(inv.sourceDocId)) {
+      invoiceDseByDocId.set(inv.id, salesDocDseMap.get(inv.sourceDocId)!);
+    }
+  }
 
-  const dseList = filterByTenantAndBranch(memoryStore.enterprise.salesPersons, c, { allowUnassignedBranch: true });
+  // Reporting period target proration
+  let periodDays = cfg.periodDays || 30;
+  const msDiff = Date.parse(toDate) - Date.parse(fromDate);
+  if (Number.isFinite(msDiff) && msDiff >= 0 && msDiff <= 366 * 86400000) {
+    periodDays = Math.max(1, Math.round(msDiff / 86400000) + 1);
+  }
+
+  const dseList = filterByTenantAndBranch(memoryStore.enterprise.salesPersons, c, {
+    allowUnassignedBranch: !isBranchRestrictedUser(user),
+  });
   const dseBreakdown = dseList.map((dse) => {
-    const dseInvoices = invoices.filter((inv) => inv.sourceDocId && salesDocDseMap.get(inv.sourceDocId) === dse.id);
-    const achieved = dseInvoices.reduce((s, inv) => s + inv.total, 0);
+    const dseInvoices = invoices.filter((inv) => invoiceDseByDocId.get(inv.id) === dse.id);
+    const grossAchieved = dseInvoices.reduce((s, inv) => s + inv.total, 0);
+    const dseReturns = returns
+      .filter((cn: any) => cn.originalDocId && invoiceDseByDocId.get(cn.originalDocId) === dse.id)
+      .reduce((s, cn) => s + cn.total, 0);
+    const netAchieved = cfg.srnMode === 'net_deduct_from_dse' ? grossAchieved - dseReturns : grossAchieved;
+    const proratedTarget = Math.round((dse.monthlyTarget * periodDays) / 30);
     return {
       dseId: dse.id,
       name: dse.name,
       territory: dse.territory || 'General',
       monthlyTarget: dse.monthlyTarget,
-      achieved,
-      attainmentPct: dse.monthlyTarget > 0 ? Number(((achieved / dse.monthlyTarget) * 100).toFixed(1)) : 0,
+      proratedTarget,
+      grossAchieved,
+      returnsDeducted: dseReturns,
+      achieved: netAchieved,
+      attainmentPct: proratedTarget > 0 ? Number(((netAchieved / proratedTarget) * 100).toFixed(1)) : 0,
       invoiceCount: dseInvoices.length,
     };
   });
 
   return c.json({
-    period: { fromDate, toDate },
+    period: { fromDate, toDate, periodDays },
+    kpiConfig: cfg,
     metrics: {
       totalSales,
       totalReturns,
       netSales,
+      volumeTotal: Number(totalVolume.toFixed(2)),
+      volumeUnit: cfg.volumeUnit,
       invoiceCount: invoices.length,
       billedRetailers: distinctBilledRetailers,
-      sbdCoveragePct: totalCustomers > 0 ? Number(((distinctBilledRetailers / totalCustomers) * 100).toFixed(1)) : 0,
+      sbdDenominator,
+      sbdCoveragePct,
       srnReturnRatePct: totalSales > 0 ? Number(((totalReturns / totalSales) * 100).toFixed(2)) : 0,
       dgpDeliveredCount: deliveredCount,
+      dgpScore,
+      plannedStops,
+      productiveCalls,
+      productivityPct,
     },
-    formulaConfirmationPending: ['DGP', 'SBD'],
     dseBreakdown,
   });
 });

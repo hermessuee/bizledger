@@ -454,6 +454,7 @@ export interface GstComplianceRecord {
   taxAmount?: number;
   status: string;
   verificationStatus?: 'unverified' | 'pending' | 'verified' | 'cancelled' | 'failed';
+  gspEnvironment?: 'sandbox' | 'production' | null;
   providerName?: string | null;
   providerRequestId?: string | null;
   signedQrPayload?: string | null;
@@ -475,7 +476,7 @@ export interface LandedCostAdjustment {
   totalAmount: number;
   inventoryAmount: number;
   cogsAmount: number;
-  allocations: Array<{ itemId: string; description: string; allocatedAmount: number; inventoryPortion: number; cogsPortion: number }>;
+  allocations: Array<{ itemId: string; description: string; allocatedAmount: number; inventoryPortion: number; cogsPortion: number; qtyInStockAtPosting?: number }>;
   journalId?: string | null;
   reversalJournalId?: string | null;
   status: 'posted' | 'reversed';
@@ -588,8 +589,18 @@ export interface VanLoad {
   measuredWeightKg?: number | null;
   settledAt?: string | null;
   discrepancyNotes?: string | null;
+  discrepancyApprovedBy?: string | null;
   items: Array<{ itemId: string; itemName: string; loadedQty: number; deliveredQty?: number; returnedQty?: number; damagedQty?: number }>;
   documentIds: string[];
+}
+
+export interface KpiConfig {
+  dgpMode: 'delivered_invoices' | 'productive_calls';
+  sbdMode: 'billed_retailers_pct' | 'target_outlets';
+  sbdTargetOutlets?: number;
+  srnMode: 'value_pct' | 'net_deduct_from_dse';
+  volumeUnit: 'inr' | 'qty' | 'kg';
+  periodDays?: number;
 }
 
 export interface DeliveryRecord {
@@ -608,6 +619,7 @@ export interface DeliveryRecord {
   chequeId?: string | null;
   settlementStatus?: string;
   idempotencyKey?: string | null;
+  deliveredAt?: string | null;
   podNote?: string | null;
   failureReason?: string | null;
 }
@@ -630,10 +642,22 @@ export interface Employee {
   id: string;
   businessId: string;
   branchId?: string | null;
+  userId?: string | null;
   empCode: string;
   name: string;
   department?: string | null;
+  departmentId?: string | null;
   designation?: string | null;
+  designationId?: string | null;
+  gradeId?: string | null;
+  costCentreId?: string | null;
+  managerId?: string | null;
+  workLocation?: string | null;
+  employmentType?: string;
+  employmentStatus?: 'active' | 'probation' | 'notice' | 'exited' | 'terminated';
+  dob?: string | null;
+  address?: string | null;
+  emergencyContact?: string | null;
   phone?: string | null;
   email?: string | null;
   basicSalary: number;
@@ -642,6 +666,26 @@ export interface Employee {
   leaveBalance: number;
   isActive: boolean;
   joinedDate?: string | null;
+  probationEndDate?: string | null;
+  confirmationDate?: string | null;
+  exitDate?: string | null;
+  exitReason?: string | null;
+  stateCode?: string | null;
+  panMasked?: string | null;
+  uan?: string | null;
+  esicNo?: string | null;
+  bankName?: string | null;
+  bankIfsc?: string | null;
+  bankAccountMasked?: string | null;
+  bankAccountEncrypted?: string | null;
+  bankMakerId?: string | null;
+  bankVerifiedBy?: string | null;
+  bankVerifiedStatus?: 'unverified' | 'pending' | 'verified' | 'rejected';
+  pfEligible?: boolean;
+  esiEligible?: boolean;
+  ptEligible?: boolean;
+  taxRegime?: 'new' | 'old';
+  version?: number;
 }
 
 export interface AttendanceLeave {
@@ -649,26 +693,342 @@ export interface AttendanceLeave {
   businessId: string;
   employeeId: string;
   recordType: 'attendance' | 'leave';
+  leaveTypeCode?: string;
   fromDate: string;
   toDate: string;
   days: number;
+  isHalfDay?: boolean;
+  halfDaySlot?: 'first_half' | 'second_half' | null;
+  isUnpaid?: boolean;
   status: string;
   reason?: string | null;
+  rejectionReason?: string | null;
   approvedBy?: string | null;
+  cancelledAt?: string | null;
+  idempotencyKey?: string | null;
+  version?: number;
 }
 
 export interface PayrollRun {
   id: string;
   businessId: string;
+  branchId?: string | null;
+  runScope?: string;
   periodYm: string;
   runDate: string;
   totalGross: number;
   totalDeductions: number;
   totalNet: number;
-  payslips: Array<{ employeeId: string; empCode: string; name: string; gross: number; deductions: number; net: number }>;
+  employerCost?: number;
+  paidAmount?: number;
+  payslips: Array<{
+    employeeId: string;
+    empCode: string;
+    name: string;
+    payableDays?: number;
+    lopDays?: number;
+    gross: number;
+    deductions: number;
+    net: number;
+    employerCost?: number;
+    components?: Record<string, number>;
+    statutory?: { pfEe?: number; pfEr?: number; esiEe?: number; esiEr?: number; pt?: number; tds?: number; loanRecovery?: number };
+  }>;
+  statutoryBreakdown?: Record<string, number>;
+  ruleSnapshot?: Record<string, any>;
   journalId?: string | null;
+  reversalJournalId?: string | null;
   paymentId?: string | null;
+  approvalStatus?: 'draft' | 'approved';
+  approvedBy?: string | null;
+  approvedAt?: string | null;
+  preparedBy?: string | null;
+  paymentState?: 'unverified_legacy' | 'unpaid' | 'partially_paid' | 'paid' | 'reversed';
+  idempotencyKey?: string | null;
+  version?: number;
   status: string;
+}
+
+export interface HrDepartment {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  code: string;
+  name: string;
+  isActive: boolean;
+}
+
+export interface HrDesignation {
+  id: string;
+  businessId: string;
+  code: string;
+  name: string;
+  isActive: boolean;
+}
+
+export interface HrGrade {
+  id: string;
+  businessId: string;
+  code: string;
+  name: string;
+  levelOrder: number;
+  isActive: boolean;
+}
+
+export interface EmployeeEvent {
+  id: string;
+  businessId: string;
+  employeeId: string;
+  eventType: 'joined' | 'probation_confirmed' | 'transfer' | 'promotion' | 'salary_revision' | 'bank_update' | 'resignation' | 'exit' | 'rehire';
+  effectiveDate: string;
+  payload: Record<string, any>;
+  createdBy?: string | null;
+  createdAt: string;
+}
+
+export interface LeaveTypeConfig {
+  id: string;
+  businessId: string;
+  code: string;
+  name: string;
+  isPaid: boolean;
+  allowHalfDay: boolean;
+  excludeWeekends: boolean;
+  excludeHolidays: boolean;
+  accrualPerMonth: number;
+  maxCarryForward: number;
+  probationAllowed: boolean;
+  isActive: boolean;
+}
+
+export interface LeaveLedgerEntry {
+  id: string;
+  businessId: string;
+  employeeId: string;
+  leaveTypeCode: string;
+  entryType: 'opening' | 'accrual' | 'usage' | 'reversal' | 'adjustment' | 'expiry' | 'encashment';
+  unitDays: number;
+  balanceAfter: number;
+  refId?: string | null;
+  idempotencyKey?: string | null;
+  notes?: string | null;
+  createdBy?: string | null;
+  createdAt: string;
+}
+
+export interface ShiftTemplate {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  code: string;
+  name: string;
+  startMin: number;
+  endMin: number;
+  breakMins: number;
+  graceMins: number;
+  isOvernight: boolean;
+  weeklyOffs: number[];
+  timezone: string;
+  isActive: boolean;
+}
+
+export interface HrHoliday {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  holidayDate: string;
+  name: string;
+  isOptional: boolean;
+}
+
+export interface AttendancePunch {
+  id: string;
+  businessId: string;
+  employeeId: string;
+  punchTime: string;
+  punchType: 'in' | 'out';
+  source: string;
+  sourceEventId?: string | null;
+  workMode: 'office' | 'wfh' | 'field';
+}
+
+export interface AttendanceDailyRecord {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  employeeId: string;
+  attendanceDate: string;
+  shiftId?: string | null;
+  status: 'present' | 'absent' | 'half_day' | 'holiday' | 'weekly_off' | 'leave' | 'missing_punch' | 'wfh';
+  workMinutes: number;
+  overtimeMinutes: number;
+  lateMinutes: number;
+  notes?: string | null;
+  locked: boolean;
+}
+
+export interface AttendancePeriodRecord {
+  id: string;
+  businessId: string;
+  periodYm: string;
+  status: 'open' | 'closed';
+  closedBy?: string | null;
+  closedAt?: string | null;
+  snapshot: Record<string, any>;
+}
+
+export interface SalaryComponent {
+  id: string;
+  businessId: string;
+  code: string;
+  name: string;
+  category: 'earning' | 'deduction' | 'employer_contrib' | 'reimbursement';
+  formula?: string | null;
+  fixedAmount: number;
+  isTaxable: boolean;
+  isPfWage: boolean;
+  isEsiWage: boolean;
+  isProrated: boolean;
+  accountCode?: string | null;
+  sortOrder: number;
+  isActive: boolean;
+}
+
+export interface EmployeeSalaryAssignment {
+  id: string;
+  businessId: string;
+  employeeId: string;
+  effectiveFrom: string;
+  payableDaysMode: 'calendar' | 'fixed_30' | 'working_days';
+  components: Array<{ code: string; amount?: number; formula?: string | null }>;
+  createdBy?: string | null;
+  createdAt: string;
+}
+
+export interface PayrollPaymentBatch {
+  id: string;
+  businessId: string;
+  payrollRunId: string;
+  payDate: string;
+  bankAccountId: string;
+  totalAmount: number;
+  status: 'paid' | 'failed' | 'reversed';
+  bankReference?: string | null;
+  exportChecksum?: string | null;
+  journalId?: string | null;
+  reversalJournalId?: string | null;
+  idempotencyKey?: string | null;
+  allocations: Array<{ employeeId: string; empCode: string; name: string; amount: number }>;
+  createdBy?: string | null;
+  createdAt: string;
+}
+
+export interface StatutoryRemittance {
+  id: string;
+  businessId: string;
+  periodYm: string;
+  statutoryType: 'epf' | 'esic' | 'pt' | 'tds' | 'lwf';
+  stateCode?: string | null;
+  dueDate: string;
+  amountDue: number;
+  amountPaid: number;
+  challanNo?: string | null;
+  paidDate?: string | null;
+  bankAccountId?: string | null;
+  journalId?: string | null;
+  status: 'due' | 'paid';
+}
+
+export interface EmployeeLoan {
+  id: string;
+  businessId: string;
+  employeeId: string;
+  loanType: 'advance' | 'loan';
+  principalAmount: number;
+  emiAmount: number;
+  recoveredAmount: number;
+  disburseDate: string;
+  journalId?: string | null;
+  status: 'active' | 'closed' | 'cancelled';
+}
+
+export interface EmployeeTaxDeclaration {
+  id: string;
+  businessId: string;
+  employeeId: string;
+  financialYear: string;
+  regime: 'new' | 'old';
+  sec80c: number;
+  sec80d: number;
+  hraRentAnnual: number;
+  otherExemptions: number;
+  prevEmployerIncome: number;
+  prevEmployerTds: number;
+  status: 'submitted' | 'verified' | 'rejected';
+}
+
+export interface FinalSettlement {
+  id: string;
+  businessId: string;
+  employeeId: string;
+  exitDate: string;
+  salaryDue: number;
+  leaveEncashment: number;
+  gratuityBonus: number;
+  loanRecovery: number;
+  noticeAdjustment: number;
+  netPayable: number;
+  status: 'draft' | 'approved' | 'paid';
+  journalId?: string | null;
+  paymentJournalId?: string | null;
+  createdBy?: string | null;
+}
+
+export interface RecruitmentRequisition {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  title: string;
+  departmentId?: string | null;
+  vacancies: number;
+  status: 'open' | 'approved' | 'closed' | 'cancelled';
+  createdBy?: string | null;
+}
+
+export interface HrCandidate {
+  id: string;
+  businessId: string;
+  requisitionId?: string | null;
+  name: string;
+  email?: string | null;
+  phone?: string | null;
+  stage: 'applied' | 'shortlisted' | 'interview' | 'offered' | 'hired' | 'rejected';
+  offeredBasic: number;
+  offeredHra: number;
+  convertedEmployeeId?: string | null;
+  retentionUntil?: string | null;
+  notes?: string | null;
+}
+
+export interface OnboardingTask {
+  id: string;
+  businessId: string;
+  employeeId: string;
+  title: string;
+  completed: boolean;
+  completedAt?: string | null;
+}
+
+export interface IncentiveAward {
+  id: string;
+  businessId: string;
+  employeeId: string;
+  periodYm: string;
+  metricSummary: Record<string, any>;
+  amount: number;
+  status: 'draft' | 'approved' | 'included_in_payroll';
+  payrollRunId?: string | null;
+  approvedBy?: string | null;
 }
 
 export interface ManufacturingBom {

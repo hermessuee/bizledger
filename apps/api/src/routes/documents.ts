@@ -23,7 +23,7 @@ import {
   upsertItemWarehouseStockRel,
 } from '../db-relational';
 import { upsertSalesDocRel } from '../db-enterprise';
-import { filterByTenantAndBranch, resolveEffectiveBranchId, assertBranchAccess } from '../enterprise-utils';
+import { filterByTenantAndBranch, resolveEffectiveBranchId, assertBranchAccess, isBranchRestrictedUser } from '../enterprise-utils';
 
 const documents = new Hono<AppContext>();
 documents.use('/*', authMiddleware);
@@ -69,7 +69,7 @@ documents.get(
     const isSuperAdmin = user.role === 'super_admin';
     const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
 
-    let list = filterByTenantAndBranch(memoryStore.documents, c, { allowUnassignedBranch: true });
+    let list = filterByTenantAndBranch(memoryStore.documents, c, { allowUnassignedBranch: !isBranchRestrictedUser(user) });
     if (type) {
       list = list.filter((d) => d.docType === type);
     }
@@ -980,14 +980,42 @@ documents.get('/:id/pdf-data', async (c) => {
   if (!doc) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
   }
+  assertBranchAccess(c, doc.branchId);
 
   const party = memoryStore.parties.find((p) => p.id === doc.partyId);
   const currentBiz = memoryStore.businesses.find((b) => b.id === doc.businessId) || memoryStore.business;
+
+  // BL-V4-002: Only include verified PRODUCTION E-Invoice / E-Way Bill credentials on official document print payloads
+  const prodGstRecords = memoryStore.enterprise.gstComplianceRecords.filter(
+    (r) =>
+      r.businessId === doc.businessId &&
+      r.documentId === doc.id &&
+      r.status !== 'cancelled' &&
+      r.verificationStatus === 'verified' &&
+      (r.gspEnvironment === 'production' || r.meta?.env === 'production')
+  );
+  const verifiedEinvoice = prodGstRecords.find((r) => r.recordType === 'einvoice') || null;
+  const verifiedEwayBill = prodGstRecords.find((r) => r.recordType === 'ewaybill') || null;
 
   return c.json({
     business: currentBiz,
     document: doc,
     party,
+    einvoice: verifiedEinvoice
+      ? {
+          irn: verifiedEinvoice.irn,
+          ackNo: verifiedEinvoice.ackNo,
+          signedQrPayload: verifiedEinvoice.signedQrPayload,
+          gspEnvironment: 'production',
+        }
+      : null,
+    ewaybill: verifiedEwayBill
+      ? {
+          ewbNo: verifiedEwayBill.ewbNo,
+          validUpto: verifiedEwayBill.validUpto,
+          gspEnvironment: 'production',
+        }
+      : null,
     amountInWords: paiseToWords(doc.total),
     formattedTotal: formatPaise(doc.total, { showSymbol: true }),
   });
@@ -1004,6 +1032,7 @@ documents.post('/:id/email', async (c) => {
   if (!doc) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
   }
+  assertBranchAccess(c, doc.branchId);
 
   const party = memoryStore.parties.find((p) => p.id === doc.partyId);
   const recipientEmail = body.toEmail || party?.email;

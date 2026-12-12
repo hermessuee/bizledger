@@ -15,6 +15,10 @@ import { insertJournalEntryRel } from '../db-relational';
 import {
   resolveEffectiveBusinessId,
   isGlobalSuperAdmin,
+  isBranchRestrictedUser,
+  resolveEffectiveBranchId,
+  assertBranchAccess,
+  filterByTenantAndBranch,
   getOrCreateDefaultWarehouse,
   adjustStockAndBatch,
   allocateFefoBatches,
@@ -220,17 +224,20 @@ inventoryOps.get('/barcode-lookup', requireAnyPermission([['inventory_ops', 'vie
 
 // Physical Stock Count Verification & Variance GL Posting
 inventoryOps.get('/stock-counts', requirePermission('inventory_ops', 'view'), (c) => {
-  const isAll = isGlobalSuperAdmin(c);
-  const businessId = resolveEffectiveBusinessId(c);
-  return c.json({
-    stockCounts: memoryStore.enterprise.stockCounts.filter((s) => isAll || s.businessId === businessId),
+  const user = c.get('user');
+  const stockCounts = filterByTenantAndBranch(memoryStore.enterprise.stockCounts, c, {
+    allowUnassignedBranch: !isBranchRestrictedUser(user),
   });
+  return c.json({ stockCounts });
 });
 
 inventoryOps.post('/stock-counts', requirePermission('inventory_ops', 'create'), async (c) => {
   const body = await c.req.json();
   const businessId = resolveEffectiveBusinessId(c, body);
   const whId = body.warehouseId || getOrCreateDefaultWarehouse(businessId).id;
+  if (isBranchRestrictedUser(c.get('user'))) {
+    assertBranchAccess(c, resolveEffectiveBranchId(c, body.branchId));
+  }
   const countLines = (Array.isArray(body.lines) ? body.lines : []).map((l: any) => {
     const item = memoryStore.items.find((i) => i.id === l.itemId && i.businessId === businessId);
     const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === l.itemId && s.warehouseId === whId);
@@ -253,7 +260,7 @@ inventoryOps.post('/stock-counts', requirePermission('inventory_ops', 'create'),
   const sc: StockCount = {
     id: crypto.randomUUID(),
     businessId,
-    branchId: body.branchId || c.get('user').branchId || null,
+    branchId: resolveEffectiveBranchId(c, body.branchId),
     warehouseId: whId,
     countDate: body.countDate || new Date().toISOString().split('T')[0],
     status: 'draft',
@@ -277,6 +284,7 @@ inventoryOps.post('/stock-counts/:id/post', requirePermission('inventory_ops', '
   const user = c.get('user');
   const sc = memoryStore.enterprise.stockCounts.find((s) => s.id === id && (isAll || s.businessId === reqBizId));
   if (!sc) return c.json({ error: { code: 'NOT_FOUND', message: 'Stock count not found' } }, 404);
+  assertBranchAccess(c, sc.branchId);
   if (sc.status === 'posted') return c.json({ error: { code: 'ALREADY_POSTED', message: 'Stock count already posted' } }, 400);
   const businessId = sc.businessId;
 

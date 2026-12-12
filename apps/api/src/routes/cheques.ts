@@ -12,6 +12,7 @@ import { requirePermission } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
 import { insertJournalEntryRel, upsertChequeRel } from '../db-relational';
+import { assertBranchAccess, isBranchRestrictedUser } from '../enterprise-utils';
 
 const cheques = new Hono<AppContext>();
 cheques.use('/*', authMiddleware);
@@ -267,6 +268,13 @@ cheques.post('/:id/status', requirePermission('cheques', 'edit'), async (c) => {
   const chq = memoryStore.cheques.find((ch) => ch.id === id && (isSuperAdmin || ch.businessId === businessId));
   if (!chq) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Cheque not found' } }, 404);
+  }
+  if (isBranchRestrictedUser(user)) {
+    const linkedDel = memoryStore.enterprise.deliveries.find((d) => d.chequeId === chq.id);
+    if (linkedDel) {
+      const linkedDoc = memoryStore.documents.find((d) => d.id === linkedDel.documentId);
+      if (linkedDoc) assertBranchAccess(c, linkedDoc.branchId);
+    }
   }
 
   const expectedVersion = body.version !== undefined ? Number(body.version) : undefined;

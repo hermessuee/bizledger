@@ -8,7 +8,7 @@ import { formatPaise } from '@bizledger/shared';
 import { Briefcase, UserPlus, CalendarCheck, Wallet, Factory } from 'lucide-react';
 
 export default function HrCrmManufacturingPage() {
-  const { business } = useAuth();
+  const { business, hasPermission } = useAuth();
   const [tab, setTab] = useState<'crm' | 'employees' | 'leaves' | 'payroll' | 'mfg'>('crm');
   const [leads, setLeads] = useState<any[]>([]);
   const [employees, setEmployees] = useState<any[]>([]);
@@ -18,6 +18,7 @@ export default function HrCrmManufacturingPage() {
   const [prodOrders, setProdOrders] = useState<any[]>([]);
   const [items, setItems] = useState<any[]>([]);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [moduleErrors, setModuleErrors] = useState<Record<string, string>>({});
 
   // Forms
   const [leadName, setLeadName] = useState('');
@@ -36,38 +37,58 @@ export default function HrCrmManufacturingPage() {
   const [rawItemId, setRawItemId] = useState('');
   const [rawQty, setRawQty] = useState('2');
 
-  const loadAll = async () => {
-    try {
-      const [cRes, eRes, lRes, pRes, bRes, poRes, iRes] = await Promise.all([
-        api.get('/api/v1/hr-crm-mfg/crm/leads'),
-        api.get('/api/v1/hr-crm-mfg/employees'),
-        api.get('/api/v1/hr-crm-mfg/attendance-leaves'),
-        api.get('/api/v1/hr-crm-mfg/payroll'),
-        api.get('/api/v1/hr-crm-mfg/manufacturing/boms'),
-        api.get('/api/v1/hr-crm-mfg/manufacturing/production-orders'),
-        api.get('/api/v1/items'),
-      ]);
-      setLeads(cRes.leads || []);
-      setEmployees(eRes.employees || []);
-      setLeaves(lRes.records || []);
-      setPayrollRuns(pRes.runs || []);
-      setBoms(bRes.boms || []);
-      setProdOrders(poRes.orders || []);
-      const itList = iRes.items || [];
-      setItems(itList);
-      const empList = eRes.employees || [];
+  const loadAll = async (expectedBizId?: string) => {
+    const activeBiz = expectedBizId ?? business?.id;
+    const errs: Record<string, string> = {};
+    const canCrmMfg = hasPermission('hr_crm_mfg', 'view');
+    const canDir = canCrmMfg || hasPermission('hr_directory', 'view');
+    const canLeave = canCrmMfg || hasPermission('hr_leave', 'view');
+    const canPay = canCrmMfg || hasPermission('payroll_prepare', 'view');
+
+    const [cRes, eRes, lRes, pRes, bRes, poRes, iRes] = await Promise.allSettled([
+      canCrmMfg ? api.get('/api/v1/hr-crm-mfg/crm/leads') : Promise.resolve({ leads: [] }),
+      canDir ? api.get('/api/v1/hr-crm-mfg/employees') : Promise.resolve({ employees: [] }),
+      canLeave ? api.get('/api/v1/hr-crm-mfg/attendance-leaves') : Promise.resolve({ records: [] }),
+      canPay ? api.get('/api/v1/hr-crm-mfg/payroll') : Promise.resolve({ runs: [] }),
+      canCrmMfg ? api.get('/api/v1/hr-crm-mfg/manufacturing/boms') : Promise.resolve({ boms: [] }),
+      canCrmMfg ? api.get('/api/v1/hr-crm-mfg/manufacturing/production-orders') : Promise.resolve({ orders: [] }),
+      canCrmMfg ? api.get('/api/v1/items') : Promise.resolve({ items: [] }),
+    ]);
+
+    if (activeBiz && business?.id && activeBiz !== business.id) return;
+
+    if (cRes.status === 'fulfilled') setLeads(cRes.value.leads || []); else errs.crm = 'CRM restricted';
+    if (eRes.status === 'fulfilled') {
+      const empList = eRes.value.employees || [];
+      setEmployees(empList);
       if (empList[0] && (!selEmp || !empList.some((e: any) => e.id === selEmp))) setSelEmp(empList[0].id);
+    } else errs.employees = 'Employees restricted';
+    if (lRes.status === 'fulfilled') setLeaves(lRes.value.records || []); else errs.leaves = 'Leave restricted';
+    if (pRes.status === 'fulfilled') setPayrollRuns(pRes.value.runs || []); else errs.payroll = 'Payroll restricted';
+    if (bRes.status === 'fulfilled') setBoms(bRes.value.boms || []);
+    if (poRes.status === 'fulfilled') setProdOrders(poRes.value.orders || []);
+    if (iRes.status === 'fulfilled') {
+      const itList = iRes.value.items || [];
+      setItems(itList);
       if (itList[0] && (!finItemId || !itList.some((i: any) => i.id === finItemId))) setFinItemId(itList[0].id);
       const finObj = itList.find((i: any) => i.id === finItemId) || itList[0];
       const sameBizItems = finObj ? itList.filter((i: any) => i.businessId === finObj.businessId) : itList;
       if (sameBizItems[1] && (!rawItemId || !sameBizItems.some((i: any) => i.id === rawItemId))) setRawItemId(sameBizItems[1].id);
       else if (sameBizItems[0] && (!rawItemId || !sameBizItems.some((i: any) => i.id === rawItemId))) setRawItemId(sameBizItems[0].id);
-    } catch (e: any) {
-      setMsg({ type: 'err', text: e?.message || 'Failed to load CRM/HR/Manufacturing data' });
     }
+    setModuleErrors(errs);
   };
 
-  useEffect(() => { loadAll(); }, [business?.id]);
+  useEffect(() => {
+    setLeads([]);
+    setEmployees([]);
+    setLeaves([]);
+    setPayrollRuns([]);
+    setBoms([]);
+    setProdOrders([]);
+    setSelEmp('');
+    loadAll(business?.id);
+  }, [business?.id]);
 
   const addLead = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -160,6 +181,7 @@ export default function HrCrmManufacturingPage() {
         </div>
 
         {msg && <div className={`p-3 rounded-lg text-sm border ${msg.type === 'ok' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-red-50 border-red-200 text-red-800'}`}>{msg.text}</div>}
+        {moduleErrors[tab] && <div className="p-2.5 rounded-lg text-xs bg-amber-50 border border-amber-200 text-amber-800">Limited view: {moduleErrors[tab]}</div>}
 
         {tab === 'crm' && (
           <div className="space-y-4">
@@ -196,7 +218,7 @@ export default function HrCrmManufacturingPage() {
               {employees.map((e) => (
                 <div key={e.id} className="py-2 border-b border-slate-100 text-sm flex justify-between">
                   <span>{e.empCode} — {e.name}</span>
-                  <span>Gross: {formatPaise(e.basicSalary + e.hra)} | Leave Bal: {e.leaveBalance}d</span>
+                  <span>{e.basicSalary !== undefined ? `Gross: ${formatPaise(e.basicSalary + (e.hra || 0))} | ` : ''}Leave Bal: {e.leaveBalance}d</span>
                 </div>
               ))}
             </div>
@@ -233,7 +255,7 @@ export default function HrCrmManufacturingPage() {
               {payrollRuns.map((pr) => (
                 <div key={pr.id} className="py-2 border-b border-slate-100 text-sm flex justify-between">
                   <span className="font-medium">{pr.periodYm} ({pr.payslips?.length || 0} employees)</span>
-                  <span>Gross: {formatPaise(pr.totalGross)} | Net Paid: {formatPaise(pr.totalNet)}</span>
+                  <span>Gross: {formatPaise(pr.totalGross)} | Payable/Paid: {formatPaise(pr.paidAmount || 0)} / {formatPaise(pr.totalNet)} ({pr.paymentState || pr.status})</span>
                 </div>
               ))}
             </div>
