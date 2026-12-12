@@ -25,7 +25,7 @@ import {
 } from 'lucide-react';
 
 export default function UsersPage() {
-  const { hasPermission } = useAuth();
+  const { business, hasPermission } = useAuth();
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -69,8 +69,9 @@ export default function UsersPage() {
   };
 
   useEffect(() => {
+    setUsers([]);
     fetchUsers();
-  }, []);
+  }, [business?.id]);
 
   const generateSecurePassword = () => {
     const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';

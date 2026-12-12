@@ -111,7 +111,7 @@ function parseBankStatementCsv(csvText: string): StatementRowInput[] {
 }
 
 export default function BankingPage() {
-  const { hasPermission } = useAuth();
+  const { business, hasPermission } = useAuth();
   const [accounts, setAccounts] = useState<any[]>([]);
   const [tb, setTb] = useState<any>(null);
   const [statements, setStatements] = useState<any[]>([]);
@@ -158,8 +158,9 @@ export default function BankingPage() {
   };
 
   useEffect(() => {
-    loadData();
-  }, []);
+    setSelectedAccountId('');
+    loadData('');
+  }, [business?.id]);
 
   const getBalance = (acctId: string) => {
     const row = tb?.rows?.find((r: any) => r.id === acctId);

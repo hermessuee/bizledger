@@ -8,7 +8,7 @@ import { ACCOUNT_TYPES, AccountType } from '@bizledger/shared';
 import { Plus, PieChart, X } from 'lucide-react';
 
 export default function ChartOfAccountsPage() {
-  const { hasPermission } = useAuth();
+  const { business, hasPermission } = useAuth();
   const [accounts, setAccounts] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -30,8 +30,9 @@ export default function ChartOfAccountsPage() {
   };
 
   useEffect(() => {
+    setAccounts([]);
     fetchAccounts();
-  }, []);
+  }, [business?.id]);
 
   const handleCreateAccount = async (e: React.FormEvent) => {
     e.preventDefault();

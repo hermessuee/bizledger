@@ -7,7 +7,7 @@ import { api } from '@/lib/api';
 import { Save, BellRing, Building, Lock, Download, Upload, ShieldAlert, CalendarCheck2 } from 'lucide-react';
 
 export default function SettingsPage() {
-  const { user, hasPermission } = useAuth();
+  const { user, business, hasPermission } = useAuth();
   const [name, setName] = useState('');
   const [gstin, setGstin] = useState('');
   const [address, setAddress] = useState('');
@@ -60,7 +60,7 @@ export default function SettingsPage() {
         }
       }
     });
-  }, []);
+  }, [business?.id]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();

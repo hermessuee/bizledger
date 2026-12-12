@@ -334,15 +334,19 @@ hrV1.patch('/employees/:id', requirePermission('hr_directory', 'edit'), async (c
     if (body.designationId !== undefined) emp.designationId = body.designationId;
     if (body.gradeId !== undefined) emp.gradeId = body.gradeId;
     if (body.costCentreId !== undefined) emp.costCentreId = body.costCentreId;
-    if (body.managerId !== undefined) emp.managerId = body.managerId;
+    if (body.managerId !== undefined) emp.managerId = body.managerId || null;
     if (body.workLocation !== undefined) emp.workLocation = body.workLocation;
+    if (body.employmentType !== undefined) emp.employmentType = body.employmentType;
+    if (body.dob !== undefined) emp.dob = body.dob || null;
+    if (body.joinedDate !== undefined) emp.joinedDate = body.joinedDate || emp.joinedDate;
+    if (body.probationEndDate !== undefined) emp.probationEndDate = body.probationEndDate || null;
     if (body.phone !== undefined) emp.phone = body.phone;
     if (body.email !== undefined) emp.email = body.email;
     if (body.address !== undefined) emp.address = body.address;
     if (body.emergencyContact !== undefined) emp.emergencyContact = body.emergencyContact;
     if (body.userId !== undefined) emp.userId = body.userId;
     if (body.stateCode !== undefined) emp.stateCode = body.stateCode;
-    if (body.pan !== undefined) emp.panMasked = maskPan(body.pan);
+    if (body.pan !== undefined && String(body.pan).trim()) emp.panMasked = maskPan(body.pan);
     if (body.uan !== undefined) emp.uan = body.uan;
     if (body.esicNo !== undefined) emp.esicNo = body.esicNo;
     if (body.pfEligible !== undefined) emp.pfEligible = Boolean(body.pfEligible);
@@ -353,18 +357,26 @@ hrV1.patch('/employees/:id', requirePermission('hr_directory', 'edit'), async (c
     if (body.basicSalary !== undefined) emp.basicSalary = Math.max(0, Math.round(Number(body.basicSalary)));
     if (body.hra !== undefined) emp.hra = Math.max(0, Math.round(Number(body.hra)));
     if (body.deductions !== undefined) emp.deductions = Math.max(0, Math.round(Number(body.deductions)));
+    if (body.leaveBalance !== undefined && canViewSalary(user)) emp.leaveBalance = Math.max(0, Number(body.leaveBalance));
 
-    if (body.exitDate) {
-      emp.exitDate = body.exitDate;
-      emp.exitReason = body.exitReason || 'Resigned';
+    if (body.exitDate || body.isActive === false) {
+      const exDate = body.exitDate || new Date().toISOString().split('T')[0];
+      emp.exitDate = exDate;
+      emp.exitReason = body.exitReason || 'Marked Inactive / Exited';
       emp.employmentStatus = body.employmentStatus || 'exited';
       emp.isActive = false;
-      eventsToLog.push({ eventType: 'exit', effectiveDate: body.exitDate, payload: { reason: emp.exitReason } });
-    } else if (body.rehire === true) {
+      eventsToLog.push({ eventType: 'exit', effectiveDate: exDate, payload: { reason: emp.exitReason } });
+    } else if (body.rehire === true || body.isActive === true) {
+      const wasInactive = !emp.isActive;
       emp.exitDate = null;
-      emp.employmentStatus = 'active';
+      emp.exitReason = null;
+      emp.employmentStatus = body.employmentStatus && body.employmentStatus !== 'exited' ? body.employmentStatus : 'active';
       emp.isActive = true;
-      eventsToLog.push({ eventType: 'rehire', effectiveDate: body.effectiveDate || new Date().toISOString().split('T')[0], payload: {} });
+      if (wasInactive) {
+        eventsToLog.push({ eventType: 'rehire', effectiveDate: body.effectiveDate || new Date().toISOString().split('T')[0], payload: {} });
+      }
+    } else if (body.employmentStatus !== undefined) {
+      emp.employmentStatus = body.employmentStatus;
     }
 
     emp.version = Number(emp.version || 1) + 1;
@@ -433,26 +445,29 @@ hrV1.post('/employees/:id/bank/verify', requirePermission('hr_sensitive', 'edit'
   return c.json({ employee: toSensitiveEmployeeDto(emp) });
 });
 
-// Delete guard: Never delete employees referenced by payroll
+// Delete guard: Permanently delete unused employees, or block if referenced in payroll
 hrV1.delete('/employees/:id', requirePermission('hr_directory', 'delete'), async (c) => {
   const id = c.req.param('id');
   const businessId = resolveEffectiveBusinessId(c);
-  const emp = memoryStore.enterprise.employees.find((e) => e.id === id && e.businessId === businessId);
-  if (!emp) return c.json({ error: { code: 'NOT_FOUND', message: 'Employee not found' } }, 404);
+  const empIdx = memoryStore.enterprise.employees.findIndex((e) => e.id === id && e.businessId === businessId);
+  if (empIdx < 0) return c.json({ error: { code: 'NOT_FOUND', message: 'Employee not found' } }, 404);
+  const emp = memoryStore.enterprise.employees[empIdx];
   assertBranchAccess(c, emp.branchId);
 
   const referenced = memoryStore.enterprise.payrollRuns.some(
     (r) => r.businessId === businessId && (r.payslips || []).some((p) => p.employeeId === emp.id)
   );
   if (referenced) {
-    return c.json({ error: { code: 'EMPLOYEE_HAS_PAYROLL', message: 'Employees referenced in payroll cannot be deleted; mark exited instead' } }, 409);
+    return c.json({ error: { code: 'EMPLOYEE_HAS_PAYROLL', message: 'Employees referenced in payroll cannot be deleted; mark inactive / exited instead' } }, 409);
   }
   await memoryStore.runAtomic(async (client) => {
-    emp.isActive = false;
-    emp.employmentStatus = 'terminated';
-    if (client) await upsertEmployeeRel(client, emp);
+    memoryStore.enterprise.employees.splice(empIdx, 1);
+    if (client) {
+      await client.query(`DELETE FROM employees WHERE id = $1 AND business_id = $2`, [emp.id, businessId]);
+    }
+    recordAuditLog({ businessId, userId: c.get('user').id, action: 'HR_EMPLOYEE_DELETED', entity: 'employees', entityId: emp.id, details: { empCode: emp.empCode, name: emp.name }, client });
   });
-  return c.json({ success: true });
+  return c.json({ success: true, deleted: true });
 });
 
 // Bulk Employee Import Preview (validates rows cleanly before commit)

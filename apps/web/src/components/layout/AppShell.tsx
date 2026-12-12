@@ -218,6 +218,7 @@ export function AppShell({
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [openCollapsedGroup, setOpenCollapsedGroup] = useState<string | null>(null);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -226,6 +227,7 @@ export function AppShell({
   }, []);
 
   const toggleSidebarCollapse = () => {
+    setOpenCollapsedGroup(null);
     setSidebarCollapsed((prev) => {
       const next = !prev;
       if (typeof window !== 'undefined') {
@@ -353,8 +355,14 @@ export function AppShell({
       )}
 
       {/* Sidebar */}
+      {openCollapsedGroup && sidebarCollapsed && (
+        <div
+          className="fixed inset-0 z-40 hidden lg:block"
+          onClick={() => setOpenCollapsedGroup(null)}
+        />
+      )}
       <aside
-        className={`fixed lg:static inset-y-0 left-0 z-50 ${
+        className={`fixed lg:sticky lg:top-0 lg:h-screen inset-y-0 left-0 z-50 ${
           sidebarCollapsed ? 'lg:w-[74px] w-64' : 'w-64'
         } bg-slate-900 text-slate-100 flex flex-col transition-all duration-200 ease-in-out border-r border-slate-800 shrink-0 ${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
@@ -428,7 +436,7 @@ export function AppShell({
         )}
 
         {/* Tree View Navigation list (or Compact Icon Rail when collapsed) */}
-        <nav className={`flex-1 overflow-y-auto py-3 ${sidebarCollapsed ? 'lg:px-1.5 px-2.5' : 'px-2.5'} space-y-2`}>
+        <nav className={`flex-1 py-3 ${sidebarCollapsed ? 'lg:px-1.5 lg:overflow-visible px-2.5 overflow-y-auto' : 'px-2.5 overflow-y-auto'} space-y-2`}>
           {NAV_GROUPS.map((group) => {
             const visibleItems = group.itemKeys.filter((menuKey) => {
               if (menuKey === 'admin_portal' && user.role !== 'super_admin') return false;
@@ -449,39 +457,69 @@ export function AppShell({
             const hasActiveChild = visibleItems.some((key) => currentMenu === key || pathname === MENU_ROUTES[key]);
 
             if (sidebarCollapsed && !sidebarOpen) {
+              const isFlyoutOpen = openCollapsedGroup === group.id;
               return (
-                <div key={group.id} className="hidden lg:flex flex-col items-center space-y-1 pb-2 border-b border-slate-800/70 last:border-b-0">
-                  {visibleItems.map((menuKey) => {
-                    const Icon = MENU_ICONS[menuKey];
-                    const route = MENU_ROUTES[menuKey];
-                    const label = MENU_LABELS[menuKey];
-                    const isActive = currentMenu === menuKey || pathname === route;
+                <div key={group.id} className="hidden lg:flex flex-col items-center relative">
+                  <button
+                    type="button"
+                    title={group.label}
+                    aria-label={group.label}
+                    onClick={() => setOpenCollapsedGroup((prev) => (prev === group.id ? null : group.id))}
+                    className={`relative w-11 h-11 flex items-center justify-center rounded-xl transition-all ${
+                      hasActiveChild || isFlyoutOpen
+                        ? 'bg-gradient-to-br from-amber-500/25 to-blue-600/35 border border-amber-500/50 text-amber-300 shadow-xs'
+                        : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
+                    }`}
+                  >
+                    <GroupIcon className={`w-5 h-5 ${hasActiveChild || isFlyoutOpen ? 'text-amber-400' : ''}`} />
+                    {group.id === 'banking' && alerts.totalCount > 0 && (
+                      <span className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] px-0.5 rounded-full text-[9px] font-bold bg-amber-500 text-slate-950 flex items-center justify-center">
+                        {alerts.totalCount}
+                      </span>
+                    )}
+                  </button>
 
-                    return (
-                      <a
-                        key={menuKey}
-                        href={route}
-                        title={label}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          router.push(route);
-                          setSidebarOpen(false);
-                        }}
-                        className={`relative w-10 h-10 flex items-center justify-center rounded-xl transition-all ${
-                          isActive
-                            ? 'bg-gradient-to-br from-amber-500/25 to-blue-600/35 border border-amber-500/50 text-amber-300 shadow-xs'
-                            : 'text-slate-400 hover:text-white hover:bg-slate-800/70'
-                        }`}
-                      >
-                        <Icon className={`w-4 h-4 ${isActive ? 'text-amber-400' : ''}`} />
-                        {menuKey === 'cheques' && alerts.totalCount > 0 && (
-                          <span className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] px-0.5 rounded-full text-[9px] font-bold bg-amber-500 text-slate-950 flex items-center justify-center">
-                            {alerts.totalCount}
-                          </span>
-                        )}
-                      </a>
-                    );
-                  })}
+                  {isFlyoutOpen && (
+                    <div className="absolute left-full top-0 ml-2.5 w-60 bg-slate-900 border border-slate-700/90 rounded-xl shadow-2xl p-2 z-50 space-y-1">
+                      <div className="px-2.5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-400 border-b border-slate-800">
+                        {group.label}
+                      </div>
+                      {visibleItems.map((menuKey) => {
+                        const Icon = MENU_ICONS[menuKey];
+                        const route = MENU_ROUTES[menuKey];
+                        const label = MENU_LABELS[menuKey];
+                        const isActive = currentMenu === menuKey || pathname === route;
+
+                        return (
+                          <a
+                            key={menuKey}
+                            href={route}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              setOpenCollapsedGroup(null);
+                              router.push(route);
+                              setSidebarOpen(false);
+                            }}
+                            className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
+                              isActive
+                                ? 'bg-gradient-to-r from-amber-500/20 to-blue-600/30 border border-amber-500/40 text-amber-300 font-semibold'
+                                : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
+                            }`}
+                          >
+                            <div className="flex items-center space-x-2.5 truncate">
+                              <Icon className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-amber-400' : 'text-slate-400'}`} />
+                              <span className="truncate">{label}</span>
+                            </div>
+                            {menuKey === 'cheques' && alerts.totalCount > 0 && (
+                              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-500 text-slate-950">
+                                {alerts.totalCount}
+                              </span>
+                            )}
+                          </a>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             }

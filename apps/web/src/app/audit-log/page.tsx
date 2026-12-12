@@ -95,8 +95,9 @@ export default function AuditLogPage() {
   };
 
   useEffect(() => {
+    setOffset(0);
     fetchLogs(0);
-  }, []);
+  }, [business?.id]);
 
   const handleFilterSubmit = (e: React.FormEvent) => {
     e.preventDefault();

@@ -358,9 +358,26 @@ describe('Indian HRMS V4 Upgrade (HR-001 through HR-016)', () => {
     expect(remPayRes.status).toBe(200);
     expect((await remPayRes.json()).remittance.status).toBe('paid');
 
-    // Historical delete of employee in payroll must be rejected (409)
+    // Historical delete of employee in payroll must be rejected (409), while inactive & unused delete succeed
     const delEmp = await app.request(`/api/v1/hr/employees/${empAId}`, { method: 'DELETE', headers: h() });
     expect(delEmp.status).toBe(409);
+
+    const tempEmpRes = await app.request('/api/v1/hr/employees', {
+      method: 'POST',
+      headers: h(),
+      body: JSON.stringify({ empCode: `TMP-${Date.now().toString().slice(-4)}`, name: 'Unused Temp', basicSalary: 1000000 }),
+    });
+    const tempEmpId = (await tempEmpRes.json()).employee.id;
+    const inactRes = await app.request(`/api/v1/hr/employees/${tempEmpId}`, {
+      method: 'PATCH',
+      headers: h(),
+      body: JSON.stringify({ isActive: false }),
+    });
+    expect(inactRes.status).toBe(200);
+    expect((await inactRes.json()).employee.isActive).toBe(false);
+    const delUnused = await app.request(`/api/v1/hr/employees/${tempEmpId}`, { method: 'DELETE', headers: h() });
+    expect(delUnused.status).toBe(200);
+    expect(memoryStore.enterprise.employees.some((e) => e.id === tempEmpId)).toBe(false);
   });
 
   it('HR-013..HR-016: ESS self-scope, single candidate hire & CSV formula injection neutralization', async () => {

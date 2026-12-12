@@ -48,7 +48,7 @@ export default function DiscountSettingsPage() {
   useEffect(() => {
     fetchItems();
     fetchRetailers();
-  }, []);
+  }, [business?.id]);
 
   const showNotification = (type: 'success' | 'error', message: string) => {
     setNotification({ type, message });
