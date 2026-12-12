@@ -33,6 +33,17 @@ export const MENU_KEYS = [
   'distribution',
   'enterprise_admin',
   'hr_crm_mfg',
+  'hr_directory',
+  'hr_sensitive',
+  'hr_attendance',
+  'hr_leave',
+  'payroll_prepare',
+  'payroll_approve',
+  'payroll_pay',
+  'hr_ess',
+  'hr_recruitment',
+  'hr_performance',
+  'hr_reports',
 ] as const;
 export type MenuKey = typeof MENU_KEYS[number];
 
@@ -67,7 +78,18 @@ export const MENU_LABELS: Record<MenuKey, string> = {
   gst_compliance: 'GST E-Invoice, 3B & TDS',
   distribution: 'DSE, Routes & Delivery',
   enterprise_admin: 'Branches, Approvals & 2FA',
-  hr_crm_mfg: 'CRM, HR, Payroll & BOM',
+  hr_crm_mfg: 'CRM & Manufacturing',
+  hr_directory: 'HR Dashboard & Employees',
+  hr_sensitive: 'Employee Bank & KYC',
+  hr_attendance: 'Shifts & Attendance',
+  hr_leave: 'Leave Management',
+  payroll_prepare: 'Payroll Processing',
+  payroll_approve: 'Payroll Approvals',
+  payroll_pay: 'Salary Payments & Statutory',
+  hr_ess: 'Employee Self-Service',
+  hr_recruitment: 'Recruitment & Onboarding',
+  hr_performance: 'Performance & Incentives',
+  hr_reports: 'HR & Statutory Reports',
 };
 
 export const ITEM_UNITS = [

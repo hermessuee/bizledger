@@ -30,6 +30,14 @@ export default function DistributionDmsPage() {
   const [selCust, setSelCust] = useState('');
   const [vehReg, setVehReg] = useState('');
   const [vehCap, setVehCap] = useState('1000');
+  const [kpiCfg, setKpiCfg] = useState({
+    dgpMode: 'delivered_invoices',
+    sbdMode: 'billed_retailers_pct',
+    sbdTargetOutlets: 0,
+    srnMode: 'net_deduct_from_dse',
+    volumeUnit: 'inr',
+    periodDays: 30,
+  });
 
   const loadAll = async () => {
     try {
@@ -45,6 +53,7 @@ export default function DistributionDmsPage() {
         api.get('/api/v1/parties?kind=customer'),
       ]);
       setKpi(kRes);
+      if (kRes?.kpiConfig) setKpiCfg(kRes.kpiConfig);
       setDses(dRes.dses || []);
       setRoutes(rRes.routes || []);
       setMappings(mRes.mappings || []);
@@ -110,6 +119,15 @@ export default function DistributionDmsPage() {
     } catch (e: any) { setMsg({ type: 'err', text: e?.message || 'Error' }); }
   };
 
+  const saveKpiConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await api.put('/api/v1/distribution/kpi-config', kpiCfg);
+      setMsg({ type: 'ok', text: 'KPI calculation rules updated.' });
+      await loadAll();
+    } catch (e: any) { setMsg({ type: 'err', text: e?.message || 'Failed to update KPI config' }); }
+  };
+
   return (
     <AppShell currentMenu="distribution">
       <div className="space-y-6">
@@ -129,18 +147,57 @@ export default function DistributionDmsPage() {
 
         {tab === 'kpi' && kpi && (
           <div className="space-y-4">
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
               <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Net Sales</div><div className="text-xl font-bold mt-1">{formatPaise(kpi.metrics?.netSales || 0)}</div></div>
+              <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Sales Volume ({String(kpi.metrics?.volumeUnit || 'inr').toUpperCase()})</div><div className="text-xl font-bold mt-1 text-indigo-700">{kpi.metrics?.volumeUnit === 'inr' ? formatPaise(kpi.metrics?.volumeTotal || 0) : kpi.metrics?.volumeTotal || 0}</div></div>
               <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">SBD Coverage</div><div className="text-xl font-bold mt-1 text-sky-700">{kpi.metrics?.sbdCoveragePct || 0}%</div></div>
               <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">SRN Return Rate</div><div className="text-xl font-bold mt-1 text-amber-700">{kpi.metrics?.srnReturnRatePct || 0}%</div></div>
-              <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">DGP Deliveries</div><div className="text-xl font-bold mt-1 text-emerald-700">{kpi.metrics?.dgpDeliveredCount || 0}</div></div>
+              <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">DGP / Productivity</div><div className="text-xl font-bold mt-1 text-emerald-700">{kpi.metrics?.dgpScore || 0} • {kpi.metrics?.productivityPct || 0}%</div></div>
             </div>
+            <form onSubmit={saveKpiConfig} className="bg-white p-4 rounded-xl border border-slate-200 flex flex-wrap gap-3 items-end text-xs">
+              <div>
+                <label className="block text-slate-500 mb-1">DGP Basis</label>
+                <select value={kpiCfg.dgpMode} onChange={(e) => setKpiCfg({ ...kpiCfg, dgpMode: e.target.value })} className="border border-slate-300 rounded px-2 py-1.5">
+                  <option value="delivered_invoices">Delivered Invoices</option>
+                  <option value="productive_calls">Productive Outlets</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-500 mb-1">SBD Target Basis</label>
+                <select value={kpiCfg.sbdMode} onChange={(e) => setKpiCfg({ ...kpiCfg, sbdMode: e.target.value })} className="border border-slate-300 rounded px-2 py-1.5">
+                  <option value="billed_retailers_pct">Active Retailers %</option>
+                  <option value="target_outlets">Fixed Target Outlets</option>
+                </select>
+              </div>
+              {kpiCfg.sbdMode === 'target_outlets' && (
+                <div>
+                  <label className="block text-slate-500 mb-1">Target Outlets</label>
+                  <input type="number" min={0} value={kpiCfg.sbdTargetOutlets} onChange={(e) => setKpiCfg({ ...kpiCfg, sbdTargetOutlets: Number(e.target.value || 0) })} className="border border-slate-300 rounded px-2 py-1.5 w-24" />
+                </div>
+              )}
+              <div>
+                <label className="block text-slate-500 mb-1">Volume Unit</label>
+                <select value={kpiCfg.volumeUnit} onChange={(e) => setKpiCfg({ ...kpiCfg, volumeUnit: e.target.value })} className="border border-slate-300 rounded px-2 py-1.5">
+                  <option value="inr">INR Value</option>
+                  <option value="qty">Unit Qty</option>
+                  <option value="kg">Weight (KG)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-500 mb-1">SRN DSE Rule</label>
+                <select value={kpiCfg.srnMode} onChange={(e) => setKpiCfg({ ...kpiCfg, srnMode: e.target.value })} className="border border-slate-300 rounded px-2 py-1.5">
+                  <option value="net_deduct_from_dse">Deduct Returns from DSE</option>
+                  <option value="value_pct">Gross DSE + Rate %</option>
+                </select>
+              </div>
+              <button type="submit" className="bg-sky-600 text-white rounded px-3 py-1.5 font-medium">Save KPI Rules</button>
+            </form>
             <div className="bg-white p-4 rounded-xl border border-slate-200">
               <h2 className="font-semibold text-slate-800 mb-2 flex items-center gap-2"><TrendingUp className="w-4 h-4 text-sky-600" /> DSE Target Attainment</h2>
               {(kpi.dseBreakdown || []).map((d: any) => (
                 <div key={d.dseId} className="py-2 border-b border-slate-100 text-sm flex justify-between">
                   <span className="font-medium">{d.name} ({d.territory})</span>
-                  <span>Achieved: {formatPaise(d.achieved)} / Target: {formatPaise(d.monthlyTarget)} ({d.attainmentPct}%)</span>
+                  <span>Net Achieved: {formatPaise(d.achieved)} / Target: {formatPaise(d.proratedTarget ?? d.monthlyTarget)} ({d.attainmentPct}%)</span>
                 </div>
               ))}
             </div>

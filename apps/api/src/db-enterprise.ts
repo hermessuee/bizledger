@@ -34,6 +34,7 @@ import {
   ManufacturingBom,
   ProductionOrder,
 } from '@bizledger/shared';
+import { HrmsSnapshotFields, createEmptyHrmsState, loadHrmsSnapshot } from './db-hrms';
 
 function fmtDate(val: any): string | null {
   if (!val) return null;
@@ -41,7 +42,7 @@ function fmtDate(val: any): string | null {
   return String(val).slice(0, 10);
 }
 
-export interface EnterpriseSnapshot {
+export interface EnterpriseSnapshot extends HrmsSnapshotFields {
   branches: Branch[];
   salesDocuments: SalesDocument[];
   stockReservations: StockReservation[];
@@ -112,6 +113,7 @@ export function createEmptyEnterpriseState(): EnterpriseSnapshot {
     payrollRuns: [],
     manufacturingBoms: [],
     productionOrders: [],
+    ...createEmptyHrmsState(),
   };
 }
 
@@ -157,10 +159,14 @@ export async function loadEnterpriseSnapshot(pool: Pool): Promise<EnterpriseSnap
     const pr = await q(`SELECT * FROM payroll_runs ORDER BY period_ym DESC`);
     const mb = await q(`SELECT * FROM manufacturing_boms ORDER BY created_at DESC`);
     const po = await q(`SELECT * FROM production_orders ORDER BY planned_date DESC`);
+    const hrmsData = await loadHrmsSnapshot(client);
 
-    return buildEnterpriseSnapshot({
-      br, sd, sr, pl, ps, pd, ib, uc, sc, ql, cc, fa, bg, rt, ec, gcr, lca, drl, ar, areq, sp, ro, rr, dp, vh, vl, dl, cl, emp, al, pr, mb, po,
-    });
+    return {
+      ...buildEnterpriseSnapshot({
+        br, sd, sr, pl, ps, pd, ib, uc, sc, ql, cc, fa, bg, rt, ec, gcr, lca, drl, ar, areq, sp, ro, rr, dp, vh, vl, dl, cl, emp, al, pr, mb, po,
+      }),
+      ...hrmsData,
+    };
   } finally {
     client.release();
   }
@@ -382,6 +388,7 @@ function buildEnterpriseSnapshot(rows: Record<string, any[]>): EnterpriseSnapsho
       taxAmount: Number(r.tax_amount || 0),
       status: r.status,
       verificationStatus: r.verification_status || 'unverified',
+      gspEnvironment: r.gsp_environment || r.meta?.env || null,
       providerName: r.provider_name || null,
       providerRequestId: r.provider_request_id || null,
       signedQrPayload: r.signed_qr_payload || null,
@@ -506,6 +513,7 @@ function buildEnterpriseSnapshot(rows: Record<string, any[]>): EnterpriseSnapsho
       measuredWeightKg: r.measured_weight_kg !== null && r.measured_weight_kg !== undefined ? Number(r.measured_weight_kg) : null,
       settledAt: r.settled_at ? new Date(r.settled_at).toISOString() : null,
       discrepancyNotes: r.discrepancy_notes || null,
+      discrepancyApprovedBy: r.discrepancy_approved_by || null,
       items: Array.isArray(r.items) ? r.items : [],
       documentIds: Array.isArray(r.document_ids) ? r.document_ids : [],
     })),
@@ -525,6 +533,7 @@ function buildEnterpriseSnapshot(rows: Record<string, any[]>): EnterpriseSnapsho
       chequeId: r.cheque_id || null,
       settlementStatus: r.settlement_status || 'pending',
       idempotencyKey: r.idempotency_key || null,
+      deliveredAt: r.delivered_at ? fmtDate(r.delivered_at) : null,
       podNote: r.pod_note,
       failureReason: r.failure_reason,
     })),
@@ -545,10 +554,22 @@ function buildEnterpriseSnapshot(rows: Record<string, any[]>): EnterpriseSnapsho
       id: r.id,
       businessId: r.business_id,
       branchId: r.branch_id,
+      userId: r.user_id || null,
       empCode: r.emp_code,
       name: r.name,
       department: r.department,
+      departmentId: r.department_id || null,
       designation: r.designation,
+      designationId: r.designation_id || null,
+      gradeId: r.grade_id || null,
+      costCentreId: r.cost_centre_id || null,
+      managerId: r.manager_id || null,
+      workLocation: r.work_location || null,
+      employmentType: r.employment_type || 'full_time',
+      employmentStatus: r.employment_status || (r.is_active !== false ? 'active' : 'exited'),
+      dob: fmtDate(r.dob),
+      address: r.address || null,
+      emergencyContact: r.emergency_contact || null,
       phone: r.phone,
       email: r.email,
       basicSalary: Number(r.basic_salary || 0),
@@ -557,30 +578,72 @@ function buildEnterpriseSnapshot(rows: Record<string, any[]>): EnterpriseSnapsho
       leaveBalance: Number(r.leave_balance ?? 12),
       isActive: r.is_active !== false,
       joinedDate: fmtDate(r.joined_date),
+      probationEndDate: fmtDate(r.probation_end_date),
+      confirmationDate: fmtDate(r.confirmation_date),
+      exitDate: fmtDate(r.exit_date),
+      exitReason: r.exit_reason || null,
+      stateCode: r.state_code || '32',
+      panMasked: r.pan_masked || null,
+      uan: r.uan || null,
+      esicNo: r.esic_no || null,
+      bankName: r.bank_name || null,
+      bankIfsc: r.bank_ifsc || null,
+      bankAccountMasked: r.bank_account_masked || null,
+      bankAccountEncrypted: r.bank_account_encrypted || null,
+      bankMakerId: r.bank_maker_id || null,
+      bankVerifiedBy: r.bank_verified_by || null,
+      bankVerifiedStatus: r.bank_verified_status || 'unverified',
+      pfEligible: r.pf_eligible !== false,
+      esiEligible: Boolean(r.esi_eligible),
+      ptEligible: r.pt_eligible !== false,
+      taxRegime: r.tax_regime || 'new',
+      version: Number(r.version || 1),
     })),
     attendanceLeaves: al.map((r: any) => ({
       id: r.id,
       businessId: r.business_id,
       employeeId: r.employee_id,
       recordType: r.record_type,
+      leaveTypeCode: r.leave_type_code || 'EL',
       fromDate: fmtDate(r.from_date) || '',
       toDate: fmtDate(r.to_date) || '',
       days: Number(r.days || 1),
+      isHalfDay: Boolean(r.is_half_day),
+      halfDaySlot: r.half_day_slot || null,
+      isUnpaid: Boolean(r.is_unpaid),
       status: r.status,
       reason: r.reason,
+      rejectionReason: r.rejection_reason || null,
       approvedBy: r.approved_by,
+      cancelledAt: r.cancelled_at ? new Date(r.cancelled_at).toISOString() : null,
+      idempotencyKey: r.idempotency_key || null,
+      version: Number(r.version || 1),
     })),
     payrollRuns: pr.map((r: any) => ({
       id: r.id,
       businessId: r.business_id,
+      branchId: r.branch_id || null,
+      runScope: r.run_scope || 'company',
       periodYm: r.period_ym,
       runDate: fmtDate(r.run_date) || '',
       totalGross: Number(r.total_gross || 0),
       totalDeductions: Number(r.total_deductions || 0),
       totalNet: Number(r.total_net || 0),
+      employerCost: Number(r.employer_cost || 0),
+      paidAmount: Number(r.paid_amount || 0),
       payslips: Array.isArray(r.payslips) ? r.payslips : [],
+      statutoryBreakdown: r.statutory_breakdown || {},
+      ruleSnapshot: r.rule_snapshot || {},
       journalId: r.journal_id,
+      reversalJournalId: r.reversal_journal_id || null,
       paymentId: r.payment_id,
+      approvalStatus: r.approval_status || 'approved',
+      approvedBy: r.approved_by || null,
+      approvedAt: r.approved_at ? new Date(r.approved_at).toISOString() : null,
+      preparedBy: r.prepared_by || null,
+      paymentState: r.payment_state || 'unverified_legacy',
+      idempotencyKey: r.idempotency_key || null,
+      version: Number(r.version || 1),
       status: r.status,
     })),
     manufacturingBoms: mb.map((r: any) => ({
@@ -604,6 +667,7 @@ function buildEnterpriseSnapshot(rows: Record<string, any[]>): EnterpriseSnapsho
       status: r.status,
       journalId: r.journal_id,
     })),
+    ...createEmptyHrmsState(),
   };
 }
 
@@ -781,20 +845,22 @@ export async function upsertGstComplianceRel(client: PoolClient, g: GstComplianc
   await client.query(
     `INSERT INTO gst_compliance_records (
        id, business_id, document_id, record_type, ref_no, ack_no, irn, ewb_no, section_code,
-       rate_percent, tax_amount, status, verification_status, provider_name, provider_request_id,
+       rate_percent, tax_amount, status, verification_status, gsp_environment, provider_name, provider_request_id,
        signed_qr_payload, valid_upto, provider_response, meta
      )
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19::jsonb)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20::jsonb)
      ON CONFLICT (id) DO UPDATE SET
        status = EXCLUDED.status, ack_no = EXCLUDED.ack_no, irn = EXCLUDED.irn,
        ewb_no = EXCLUDED.ewb_no, verification_status = EXCLUDED.verification_status,
+       gsp_environment = EXCLUDED.gsp_environment,
        provider_name = EXCLUDED.provider_name, provider_request_id = EXCLUDED.provider_request_id,
        signed_qr_payload = EXCLUDED.signed_qr_payload, valid_upto = EXCLUDED.valid_upto,
        provider_response = EXCLUDED.provider_response, meta = EXCLUDED.meta`,
     [
       g.id, g.businessId, g.documentId || null, g.recordType, g.refNo || null, g.ackNo || null,
       g.irn || null, g.ewbNo || null, g.sectionCode || null, g.ratePercent || 0, g.taxAmount || 0,
-      g.status, g.verificationStatus || 'unverified', g.providerName || null, g.providerRequestId || null,
+      g.status, g.verificationStatus || 'unverified', g.gspEnvironment || g.meta?.env || null,
+      g.providerName || null, g.providerRequestId || null,
       g.signedQrPayload || null, g.validUpto || null, JSON.stringify(g.providerResponse || {}), JSON.stringify(g.meta || {}),
     ]
   );
@@ -941,17 +1007,18 @@ export async function upsertVehicleRel(client: PoolClient, v: Vehicle) {
 
 export async function upsertVanLoadRel(client: PoolClient, v: VanLoad) {
   await client.query(
-    `INSERT INTO van_loads (id, business_id, branch_id, load_no, load_date, vehicle_id, route_id, dse_id, status, measured_weight_kg, settled_at, discrepancy_notes, items, document_ids)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb)
+    `INSERT INTO van_loads (id, business_id, branch_id, load_no, load_date, vehicle_id, route_id, dse_id, status, measured_weight_kg, settled_at, discrepancy_notes, discrepancy_approved_by, items, document_ids)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15::jsonb)
      ON CONFLICT (id) DO UPDATE SET
        status = EXCLUDED.status, measured_weight_kg = EXCLUDED.measured_weight_kg,
        settled_at = EXCLUDED.settled_at, discrepancy_notes = EXCLUDED.discrepancy_notes,
+       discrepancy_approved_by = EXCLUDED.discrepancy_approved_by,
        items = EXCLUDED.items, document_ids = EXCLUDED.document_ids`,
     [
       v.id, v.businessId, v.branchId || null, v.loadNo, v.loadDate, v.vehicleId,
       v.routeId || null, v.dseId || null, v.status,
       v.measuredWeightKg !== null && v.measuredWeightKg !== undefined ? Number(v.measuredWeightKg) : null,
-      v.settledAt || null, v.discrepancyNotes || null,
+      v.settledAt || null, v.discrepancyNotes || null, v.discrepancyApprovedBy || null,
       JSON.stringify(v.items || []), JSON.stringify(v.documentIds || []),
     ]
   );
@@ -962,14 +1029,15 @@ export async function upsertDeliveryRel(client: PoolClient, d: DeliveryRecord) {
     `INSERT INTO deliveries (
        id, business_id, branch_id, party_id, document_id, van_load_id, vehicle_id, status,
        collected_cash, collected_cheque, collected_upi, receipt_id, cheque_id,
-       settlement_status, idempotency_key, pod_note, failure_reason
+       settlement_status, idempotency_key, delivered_at, pod_note, failure_reason
      )
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
      ON CONFLICT (id) DO UPDATE SET
        status = EXCLUDED.status, collected_cash = EXCLUDED.collected_cash,
        collected_cheque = EXCLUDED.collected_cheque, collected_upi = EXCLUDED.collected_upi,
        receipt_id = EXCLUDED.receipt_id, cheque_id = EXCLUDED.cheque_id,
-       settlement_status = EXCLUDED.settlement_status, pod_note = EXCLUDED.pod_note,
+       settlement_status = EXCLUDED.settlement_status, delivered_at = EXCLUDED.delivered_at,
+       pod_note = EXCLUDED.pod_note,
        failure_reason = EXCLUDED.failure_reason, updated_at = now()`,
     [
       d.id, d.businessId, d.branchId || null, d.partyId || null, d.documentId,
@@ -977,7 +1045,7 @@ export async function upsertDeliveryRel(client: PoolClient, d: DeliveryRecord) {
       d.collectedCash, d.collectedCheque, d.collectedUpi,
       d.receiptId || null, d.chequeId || null,
       d.settlementStatus || 'pending', d.idempotencyKey || null,
-      d.podNote || null, d.failureReason || null,
+      d.deliveredAt || null, d.podNote || null, d.failureReason || null,
     ]
   );
 }
@@ -994,28 +1062,69 @@ export async function upsertCrmLeadRel(client: PoolClient, l: CrmLead) {
 
 export async function upsertEmployeeRel(client: PoolClient, e: Employee) {
   await client.query(
-    `INSERT INTO employees (id, business_id, branch_id, emp_code, name, department, designation, phone, email, basic_salary, hra, deductions, leave_balance, is_active, joined_date)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, department = EXCLUDED.department, designation = EXCLUDED.designation, basic_salary = EXCLUDED.basic_salary, hra = EXCLUDED.hra, deductions = EXCLUDED.deductions, leave_balance = EXCLUDED.leave_balance, is_active = EXCLUDED.is_active`,
-    [e.id, e.businessId, e.branchId || null, e.empCode, e.name, e.department || null, e.designation || null, e.phone || null, e.email || null, e.basicSalary, e.hra, e.deductions, e.leaveBalance, e.isActive, e.joinedDate || null]
+    `INSERT INTO employees (
+      id, business_id, branch_id, user_id, emp_code, name, department, department_id, designation, designation_id, grade_id, cost_centre_id, manager_id, work_location, employment_type, employment_status, dob, address, emergency_contact, phone, email, basic_salary, hra, deductions, leave_balance, is_active, joined_date, probation_end_date, confirmation_date, exit_date, exit_reason, state_code, pan_masked, uan, esic_no, bank_name, bank_ifsc, bank_account_masked, bank_account_encrypted, bank_maker_id, bank_verified_by, bank_verified_status, pf_eligible, esi_eligible, pt_eligible, tax_regime, version
+    ) VALUES (
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      branch_id = EXCLUDED.branch_id, user_id = EXCLUDED.user_id, name = EXCLUDED.name,
+      department = EXCLUDED.department, department_id = EXCLUDED.department_id,
+      designation = EXCLUDED.designation, designation_id = EXCLUDED.designation_id,
+      grade_id = EXCLUDED.grade_id, cost_centre_id = EXCLUDED.cost_centre_id,
+      manager_id = EXCLUDED.manager_id, work_location = EXCLUDED.work_location,
+      employment_type = EXCLUDED.employment_type, employment_status = EXCLUDED.employment_status,
+      dob = EXCLUDED.dob, address = EXCLUDED.address, emergency_contact = EXCLUDED.emergency_contact,
+      phone = EXCLUDED.phone, email = EXCLUDED.email,
+      basic_salary = EXCLUDED.basic_salary, hra = EXCLUDED.hra, deductions = EXCLUDED.deductions,
+      leave_balance = EXCLUDED.leave_balance, is_active = EXCLUDED.is_active,
+      probation_end_date = EXCLUDED.probation_end_date, confirmation_date = EXCLUDED.confirmation_date,
+      exit_date = EXCLUDED.exit_date, exit_reason = EXCLUDED.exit_reason,
+      state_code = EXCLUDED.state_code, pan_masked = EXCLUDED.pan_masked, uan = EXCLUDED.uan, esic_no = EXCLUDED.esic_no,
+      bank_name = EXCLUDED.bank_name, bank_ifsc = EXCLUDED.bank_ifsc,
+      bank_account_masked = EXCLUDED.bank_account_masked, bank_account_encrypted = EXCLUDED.bank_account_encrypted,
+      bank_maker_id = EXCLUDED.bank_maker_id, bank_verified_by = EXCLUDED.bank_verified_by,
+      bank_verified_status = EXCLUDED.bank_verified_status,
+      pf_eligible = EXCLUDED.pf_eligible, esi_eligible = EXCLUDED.esi_eligible,
+      pt_eligible = EXCLUDED.pt_eligible, tax_regime = EXCLUDED.tax_regime, version = employees.version + 1`,
+    [
+      e.id, e.businessId, e.branchId || null, e.userId || null, e.empCode, e.name,
+      e.department || null, e.departmentId || null, e.designation || null, e.designationId || null,
+      e.gradeId || null, e.costCentreId || null, e.managerId || null, e.workLocation || null,
+      e.employmentType || 'full_time', e.employmentStatus || (e.isActive ? 'active' : 'exited'),
+      e.dob || null, e.address || null, e.emergencyContact || null, e.phone || null, e.email || null,
+      e.basicSalary, e.hra, e.deductions, e.leaveBalance, e.isActive, e.joinedDate || null,
+      e.probationEndDate || null, e.confirmationDate || null, e.exitDate || null, e.exitReason || null,
+      e.stateCode || '32', e.panMasked || null, e.uan || null, e.esicNo || null,
+      e.bankName || null, e.bankIfsc || null, e.bankAccountMasked || null, e.bankAccountEncrypted || null,
+      e.bankMakerId || null, e.bankVerifiedBy || null, e.bankVerifiedStatus || 'unverified',
+      e.pfEligible !== false, Boolean(e.esiEligible), e.ptEligible !== false, e.taxRegime || 'new', e.version || 1,
+    ]
   );
 }
 
 export async function upsertAttendanceLeaveRel(client: PoolClient, a: AttendanceLeave) {
   await client.query(
-    `INSERT INTO attendance_leaves (id, business_id, employee_id, record_type, from_date, to_date, days, status, reason, approved_by)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, approved_by = EXCLUDED.approved_by`,
-    [a.id, a.businessId, a.employeeId, a.recordType, a.fromDate, a.toDate, a.days, a.status, a.reason || null, a.approvedBy || null]
+    `INSERT INTO attendance_leaves (id, business_id, employee_id, record_type, leave_type_code, from_date, to_date, days, is_half_day, half_day_slot, is_unpaid, status, reason, rejection_reason, approved_by, cancelled_at, idempotency_key, version)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, approved_by = EXCLUDED.approved_by, rejection_reason = EXCLUDED.rejection_reason, cancelled_at = EXCLUDED.cancelled_at, version = attendance_leaves.version + 1`,
+    [a.id, a.businessId, a.employeeId, a.recordType, a.leaveTypeCode || 'EL', a.fromDate, a.toDate, a.days, Boolean(a.isHalfDay), a.halfDaySlot || null, Boolean(a.isUnpaid), a.status, a.reason || null, a.rejectionReason || null, a.approvedBy || null, a.cancelledAt || null, a.idempotencyKey || null, a.version || 1]
   );
 }
 
 export async function upsertPayrollRunRel(client: PoolClient, p: PayrollRun) {
   await client.query(
-    `INSERT INTO payroll_runs (id, business_id, period_ym, run_date, total_gross, total_deductions, total_net, payslips, journal_id, payment_id, status)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11)
-     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, journal_id = EXCLUDED.journal_id, payment_id = EXCLUDED.payment_id`,
-    [p.id, p.businessId, p.periodYm, p.runDate, p.totalGross, p.totalDeductions, p.totalNet, JSON.stringify(p.payslips || []), p.journalId || null, p.paymentId || null, p.status]
+    `INSERT INTO payroll_runs (id, business_id, branch_id, run_scope, period_ym, run_date, total_gross, total_deductions, total_net, employer_cost, paid_amount, payslips, statutory_breakdown, rule_snapshot, journal_id, reversal_journal_id, payment_id, approval_status, approved_by, approved_at, prepared_by, payment_state, idempotency_key, status, version)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, approval_status = EXCLUDED.approval_status, approved_by = EXCLUDED.approved_by, approved_at = EXCLUDED.approved_at, payment_state = EXCLUDED.payment_state, paid_amount = EXCLUDED.paid_amount, journal_id = EXCLUDED.journal_id, reversal_journal_id = EXCLUDED.reversal_journal_id, payment_id = EXCLUDED.payment_id, version = payroll_runs.version + 1`,
+    [
+      p.id, p.businessId, p.branchId || null, p.runScope || 'company', p.periodYm, p.runDate,
+      p.totalGross, p.totalDeductions, p.totalNet, p.employerCost || 0, p.paidAmount || 0,
+      JSON.stringify(p.payslips || []), JSON.stringify(p.statutoryBreakdown || {}), JSON.stringify(p.ruleSnapshot || {}),
+      p.journalId || null, p.reversalJournalId || null, p.paymentId || null,
+      p.approvalStatus || 'approved', p.approvedBy || null, p.approvedAt || null, p.preparedBy || null,
+      p.paymentState || 'unpaid', p.idempotencyKey || null, p.status, p.version || 1,
+    ]
   );
 }
 

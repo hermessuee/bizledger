@@ -21,10 +21,15 @@ import { financeGstRoutes } from './routes/finance-gst';
 import { enterpriseRoutes } from './routes/enterprise';
 import { distributionRoutes } from './routes/distribution';
 import { hrCrmMfgRoutes } from './routes/hr-crm-mfg';
+import { hrV1Routes } from './routes/hr-v1';
+import { hrPayrollRoutes } from './routes/hr-payroll';
 import { idempotencyMiddleware } from './middleware/idempotency';
 import { memoryStore } from './store';
 import { upsertChequeRel, insertReminderLogRel } from './db-relational';
+import { recordAuditLog } from './audit';
 import { formatPaise } from '@bizledger/shared';
+
+let cronInFlight = false;
 
 function escapeHtml(raw: string): string {
   return String(raw || '')
@@ -170,6 +175,8 @@ app.route('/api/v1/finance-gst', financeGstRoutes);
 app.route('/api/v1/enterprise', enterpriseRoutes);
 app.route('/api/v1/distribution', distributionRoutes);
 app.route('/api/v1/hr-crm-mfg', hrCrmMfgRoutes);
+app.route('/api/v1/hr', hrV1Routes);
+app.route('/api/v1/hr', hrPayrollRoutes);
 
 export { app };
 
@@ -179,7 +186,26 @@ export default {
   // Cloudflare Cron Trigger scheduled handler
   // Runs daily at 8:00 AM IST (02:30 UTC) to send cheque alert digest and flag stale cheques
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
-    console.log('[Cron] Daily Cheque Reminder & Stale Processing triggered');
+    if (cronInFlight) {
+      console.warn('[Cron] Overlapping scheduled execution skipped by in-process mutex.');
+      return;
+    }
+    cronInFlight = true;
+    const lockPool = memoryStore.getPool();
+    let advisoryLockClient: any = null;
+    try {
+      if (lockPool) {
+        advisoryLockClient = await lockPool.connect();
+        const lockRes = await advisoryLockClient.query(`SELECT pg_try_advisory_lock(884201) AS acquired`);
+        if (!lockRes.rows[0]?.acquired) {
+          console.warn('[Cron] Skipping cheque reminder job: another worker holds advisory lock.');
+          advisoryLockClient.release();
+          advisoryLockClient = null;
+          return;
+        }
+      }
+
+      console.log('[Cron] Daily Cheque Reminder & Stale Processing triggered');
     const dbUrl = env?.DATABASE_URL || (typeof process !== 'undefined' ? process.env?.DATABASE_URL : undefined);
     if (dbUrl) {
       memoryStore.setDatabaseUrl(dbUrl);
@@ -233,19 +259,27 @@ export default {
       }
     }
 
-    // Load already-sent reminder deduplication keys for today (IST) from DB if available
+    // Load already-sent & permanently-failed deduplication keys for today (IST) from DB if available (BL-V4-006)
     const alreadySentToday = new Set<string>(
       memoryStore.reminderLogs.filter((l) => l.sentOn === today).map((l) => `${l.chequeId}:${l.userId}`)
     );
+    const permanentFailKeys = new Set<string>();
+    const previousAttempts = new Map<string, number>();
     const pool = memoryStore.getPool();
     if (pool) {
       try {
         const existingRows = await pool.query(
-          `SELECT cheque_id, user_id FROM reminder_log WHERE sent_on = $1 AND status = 'sent'`,
+          `SELECT cheque_id, user_id, status, attempts FROM reminder_log WHERE sent_on = $1`,
           [today]
         );
         for (const r of existingRows.rows) {
-          alreadySentToday.add(`${r.cheque_id}:${r.user_id}`);
+          const k = `${r.cheque_id}:${r.user_id}`;
+          previousAttempts.set(k, Number(r.attempts || 0));
+          if (r.status === 'sent') {
+            alreadySentToday.add(k);
+          } else if (r.status === 'failed' && Number(r.attempts || 0) >= 5) {
+            permanentFailKeys.add(k);
+          }
         }
       } catch (e) {
         console.error('[Cron] Failed querying reminder_log deduplication table:', e);
@@ -262,9 +296,10 @@ export default {
       );
 
       for (const recipient of recipients) {
-        const firmUrgentCheques = (urgentByBusiness.get(recipient.businessId) || []).filter(
-          (c) => !alreadySentToday.has(`${c.id}:${recipient.id}`)
-        );
+        const firmUrgentCheques = (urgentByBusiness.get(recipient.businessId) || []).filter((c) => {
+          const k = `${c.id}:${recipient.id}`;
+          return !alreadySentToday.has(k) && !permanentFailKeys.has(k);
+        });
         if (firmUrgentCheques.length === 0) continue;
 
         const firmName = memoryStore.businesses.find((b) => b.id === recipient.businessId)?.name || 'Your Firm';
@@ -280,41 +315,52 @@ export default {
         let sentStatus: 'sent' | 'failed' = 'failed';
         let providerMessageId: string | null = null;
         let errorMessage: string | null = null;
+        let attemptCount = 0;
 
-        try {
-          const res = await fetch('https://api.resend.com/emails', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${env.RESEND_API_KEY}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              from: env.EMAIL_FROM || 'Hermes ERP <notifications@hermes.local>',
-              to: [recipient.email],
-              subject: `${firmName} Daily Cheque Digest: ${firmUrgentCheques.length} Cheque(s) Due or Overdue`,
-              html: `<p>Hello ${safeRecipientName},</p>
-                     <p>Here is your daily cheque digest for <strong>${safeFirmName}</strong> (${escapeHtml(today)} IST):</p>
-                     <ul>${listHtml}</ul>
-                     <p>Please log in to Hermes ERP to take action.</p>`,
-            }),
-          });
-          const bodyText = await res.text();
-          let respData: any = {};
-          try { respData = bodyText ? JSON.parse(bodyText) : {}; } catch { respData = { raw: bodyText }; }
-          if (res.ok) {
-            sentStatus = 'sent';
-            providerMessageId = respData?.id || null;
-          } else {
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          attemptCount = attempt;
+          try {
+            const res = await fetch('https://api.resend.com/emails', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${env.RESEND_API_KEY}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                from: env.EMAIL_FROM || 'Hermes ERP <notifications@hermes.local>',
+                to: [recipient.email],
+                subject: `${firmName} Daily Cheque Digest: ${firmUrgentCheques.length} Cheque(s) Due or Overdue`,
+                html: `<p>Hello ${safeRecipientName},</p>
+                       <p>Here is your daily cheque digest for <strong>${safeFirmName}</strong> (${escapeHtml(today)} IST):</p>
+                       <ul>${listHtml}</ul>
+                       <p>Please log in to Hermes ERP to take action.</p>`,
+              }),
+            });
+            const bodyText = await res.text();
+            let respData: any = {};
+            try { respData = bodyText ? JSON.parse(bodyText) : {}; } catch { respData = { raw: bodyText }; }
+            if (res.ok) {
+              sentStatus = 'sent';
+              providerMessageId = respData?.id || null;
+              errorMessage = null;
+              break;
+            }
             errorMessage = respData?.message || `HTTP ${res.status}`;
+            if (res.status < 500 && res.status !== 429) {
+              break;
+            }
+          } catch (err: any) {
+            errorMessage = err?.message || 'Network failure sending digest';
+            console.error(`[Cron] Attempt ${attempt} failed to send digest to ${recipient.email}:`, err);
           }
-        } catch (err: any) {
-          errorMessage = err?.message || 'Network failure sending digest';
-          console.error(`[Cron] Failed to send digest to ${recipient.email}:`, err);
         }
 
         await memoryStore.runAtomic(async (client) => {
           for (const chq of firmUrgentCheques) {
-            memoryStore.reminderLogs.push({ chequeId: chq.id, userId: recipient.id, sentOn: today });
+            const k = `${chq.id}:${recipient.id}`;
+            if (sentStatus === 'sent') {
+              memoryStore.reminderLogs.push({ chequeId: chq.id, userId: recipient.id, sentOn: today });
+            }
             if (client) {
               await insertReminderLogRel(client, {
                 chequeId: chq.id,
@@ -323,12 +369,35 @@ export default {
                 status: sentStatus,
                 providerMessageId,
                 errorMessage,
-                attempts: 1,
+                attempts: (previousAttempts.get(k) || 0) + attemptCount,
               });
             }
           }
+          if (sentStatus === 'failed') {
+            recordAuditLog({
+              businessId: recipient.businessId,
+              userId: recipient.id,
+              action: 'CHEQUE_REMINDER_FAILED',
+              entity: 'reminder_log',
+              entityId: `${today}:${recipient.id}`,
+              details: {
+                recipientEmail: recipient.email,
+                chequeIds: firmUrgentCheques.map((c) => c.id),
+                attempts: attemptCount,
+                errorMessage,
+              },
+              client,
+            });
+          }
         });
       }
+    }
+    } finally {
+      if (advisoryLockClient) {
+        await advisoryLockClient.query(`SELECT pg_advisory_unlock(884201)`).catch(() => {});
+        advisoryLockClient.release();
+      }
+      cronInFlight = false;
     }
   },
 };

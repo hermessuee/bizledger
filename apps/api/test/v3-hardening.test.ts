@@ -536,7 +536,7 @@ describe('Version 3 Security, Concurrency, Accounting & Reliability Hardening (B
         vehicleId,
         collectedCash: 30000,
         collectedUpi: 20000,
-        collectedCheque: 50000,
+        collectedCheque: 30000,
         chequeNo: 'CHQ-V3-01',
       }),
     });
@@ -653,7 +653,7 @@ describe.runIf(Boolean(LIVE_V3_DB_URL))('Live Neon PostgreSQL (dev-v3-hardening)
     const vendor = memoryStore.parties.find((p) => p.businessId === biz.id && p.kind === 'vendor')!;
     const h = { 'Content-Type': 'application/json', Authorization: `Bearer ${saToken}`, 'X-Business-Id': biz.id };
 
-    // 1. Honest DR Verification against live Neon dev-v3-hardening
+    // 1. Honest DR Verification against live Neon DB (calculated_only without expectedChecksum, true when checksum provided)
     const drRes = await app.request('/api/v1/enterprise/disaster-recovery/verify', {
       method: 'POST',
       headers: h,
@@ -663,7 +663,7 @@ describe.runIf(Boolean(LIVE_V3_DB_URL))('Live Neon PostgreSQL (dev-v3-hardening)
     expect(drBody.checks.dbConnected).toBe(true);
     expect(drBody.checks.migration005Applied).toBe(true);
     expect(drBody.checks.rollbackWriteTest).toBe('passed');
-    expect(drBody.checks.checksumVerified).toBe(true);
+    expect(drBody.checks.checksumVerified).toBe('calculated_only');
     expect(['passed', 'failed']).toContain(drBody.status);
 
     // 2. Create test item with unitWeightKg & verify DB round-trip

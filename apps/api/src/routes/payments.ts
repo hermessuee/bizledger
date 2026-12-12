@@ -6,6 +6,7 @@ import { requireAnyPermission, requireRoles, hasMenuPermission } from '../middle
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
 import { insertJournalEntryRel, insertPaymentRel, upsertDocumentRel } from '../db-relational';
+import { assertBranchAccess, isBranchRestrictedUser, resolveEffectiveBranchId, withEntityLock } from '../enterprise-utils';
 
 const payments = new Hono<AppContext>();
 payments.use('/*', authMiddleware);
@@ -29,6 +30,18 @@ payments.get(
       (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
 
     let list = isAll ? memoryStore.payments : memoryStore.payments.filter((p) => p.businessId === businessId);
+    const branchRestricted = isBranchRestrictedUser(user);
+    const branchId = user.branchId || resolveEffectiveBranchId(c);
+    if (branchRestricted && branchId) {
+      list = list.filter((p) => {
+        const allocs = Array.isArray(p.allocations) ? p.allocations : [];
+        if (allocs.length === 0) return false;
+        return allocs.some((a) => {
+          const d = memoryStore.documents.find((doc) => doc.id === a.documentId);
+          return Boolean(d && d.branchId === branchId);
+        });
+      });
+    }
     if (kind) {
       list = list.filter((p) => p.kind === kind);
     }
@@ -191,6 +204,7 @@ payments.post(
             403
           );
         }
+        assertBranchAccess(c, doc.branchId);
         if (doc.partyId !== data.partyId) {
           return c.json(
             { error: { code: 'VALIDATION_ERROR', message: `Document #${doc.docNo} belongs to a different party.` } },
@@ -210,13 +224,34 @@ payments.post(
           );
         }
 
-        const outstanding = Math.max(0, doc.total - (doc.paidAmount || 0));
+        const linkedChequeIds =
+          data.kind === 'receipt'
+            ? new Set(
+                memoryStore.enterprise.deliveries
+                  .filter((d) => d.businessId === targetBusinessId && d.documentId === doc.id && d.chequeId)
+                  .map((d) => d.chequeId!)
+              )
+            : new Set<string>();
+        const pendingChequeAmt =
+          data.kind === 'receipt'
+            ? memoryStore.cheques
+                .filter(
+                  (ch) =>
+                    linkedChequeIds.has(ch.id) &&
+                    (ch.status === 'pending' || ch.status === 'deposited')
+                )
+                .reduce((s, ch) => s + Number(ch.amount || 0), 0)
+            : 0;
+        const outstanding = Math.max(0, doc.total - (doc.paidAmount || 0) - pendingChequeAmt);
         if (combinedAllocAmt > outstanding) {
           return c.json(
             {
               error: {
                 code: 'OVER_ALLOCATION',
-                message: `Combined allocation (${combinedAllocAmt}) exceeds outstanding balance (${outstanding}) on #${doc.docNo}.`,
+                message:
+                  pendingChequeAmt > 0
+                    ? `Combined allocation (${combinedAllocAmt}) exceeds remaining collectable balance (${outstanding}) after pending cheques (${pendingChequeAmt}) on #${doc.docNo}.`
+                    : `Combined allocation (${combinedAllocAmt}) exceeds outstanding balance (${outstanding}) on #${doc.docNo}.`,
               },
             },
             400
@@ -241,8 +276,45 @@ payments.post(
     const prevPayLen = memoryStore.payments.length;
     const prevPaidSnapshots = allocatedDocs.map((a) => ({ doc: a.doc, paid: a.doc.paidAmount, version: a.doc.version }));
 
-    try {
+    const lockKeys = Array.from(aggregatedAllocMap.keys())
+      .sort()
+      .map((docId) => `invoice_payment:${docId}`);
+
+    const runInSerializedLocks = async (idx: number): Promise<void> => {
+      if (idx < lockKeys.length) {
+        await withEntityLock(lockKeys[idx], () => runInSerializedLocks(idx + 1));
+        return;
+      }
       await memoryStore.runAtomic(async (client) => {
+        for (const item of allocatedDocs) {
+          const itemChqIds =
+            data.kind === 'receipt'
+              ? new Set(
+                  memoryStore.enterprise.deliveries
+                    .filter((d) => d.businessId === targetBusinessId && d.documentId === item.doc.id && d.chequeId)
+                    .map((d) => d.chequeId!)
+                )
+              : new Set<string>();
+          const freshPendingChq =
+            data.kind === 'receipt'
+              ? memoryStore.cheques
+                  .filter(
+                    (ch) =>
+                      itemChqIds.has(ch.id) &&
+                      (ch.status === 'pending' || ch.status === 'deposited')
+                  )
+                  .reduce((s, ch) => s + Number(ch.amount || 0), 0)
+              : 0;
+          const memRemaining = Math.max(0, Number(item.doc.total || 0) - Number(item.doc.paidAmount || 0) - freshPendingChq);
+          if (item.doc.status !== 'posted' || item.amount > memRemaining) {
+            const err: any = new Error(
+              `Concurrent payment conflict on document #${item.doc.docNo}: allocation exceeds remaining unpaid balance.`
+            );
+            err.statusCode = 409;
+            err.code = 'CONCURRENT_OVER_ALLOCATION';
+            throw err;
+          }
+        }
         const lockedVersions = new Map<string, number>();
         if (client && allocatedDocs.length > 0) {
           const docIds = allocatedDocs.map((a) => a.doc.id);
@@ -254,7 +326,18 @@ payments.post(
             const addAmt = aggregatedAllocMap.get(row.id) || 0;
             const freshTotal = Number(row.total || 0);
             const freshPaid = Number(row.paid_amount || 0);
-            if (row.status !== 'posted' || freshPaid + addAmt > freshTotal) {
+            const chqRes =
+              data.kind === 'receipt'
+                ? await client.query(
+                    `SELECT COALESCE(SUM(ch.amount), 0) AS pending_amt
+                     FROM cheques ch
+                     JOIN deliveries d ON d.cheque_id = ch.id
+                     WHERE ch.business_id = $1 AND d.document_id = $2 AND ch.status IN ('pending', 'received', 'deposited')`,
+                    [targetBusinessId, row.id]
+                  )
+                : { rows: [{ pending_amt: 0 }] };
+            const dbPendingChq = Number(chqRes.rows[0]?.pending_amt || 0);
+            if (row.status !== 'posted' || freshPaid + addAmt + dbPendingChq > freshTotal) {
               const err: any = new Error(
                 `Concurrent payment conflict on document #${row.id}: allocation exceeds remaining unpaid balance.`
               );
@@ -330,6 +413,10 @@ payments.post(
           client,
         });
       });
+    };
+
+    try {
+      await runInSerializedLocks(0);
     } catch (err) {
       memoryStore.journalEntries.length = prevJeLen;
       memoryStore.payments.length = prevPayLen;

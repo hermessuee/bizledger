@@ -346,8 +346,9 @@ async function runDisasterRecoveryChecks(businessId: string, verifiedBy: string,
     migration005Applied: false,
     trialBalanceBalanced: true,
     postedDocsHaveJournals: true,
-    checksumVerified: backupPayload ? false : 'skipped_no_payload',
+    checksumVerified: backupPayload ? 'calculated_only' : 'skipped_no_payload',
     rollbackWriteTest: 'skipped_memory_mode',
+    isolatedRestoreTested: 'skipped_no_snapshot',
   };
 
   let schemaVersion = 'memory_mode';
@@ -423,15 +424,88 @@ async function runDisasterRecoveryChecks(businessId: string, verifiedBy: string,
     errors.push(`${orphanPostedDocs.length} posted document(s) missing linked journal entry.`);
   }
 
-  // Optional backup payload SHA-256 verification
+  // Optional backup payload SHA-256 verification & Isolated Temp-Schema Restore Drill (BL-V4-007)
   if (backupPayload) {
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(backupPayload));
     computedChecksum = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
-    if (expectedChecksum && computedChecksum.toLowerCase() !== expectedChecksum.trim().toLowerCase()) {
-      checks.checksumVerified = false;
-      errors.push(`Backup checksum mismatch (expected ${expectedChecksum}, computed ${computedChecksum}).`);
+    if (expectedChecksum) {
+      if (computedChecksum.toLowerCase() !== expectedChecksum.trim().toLowerCase()) {
+        checks.checksumVerified = false;
+        errors.push(`Backup checksum mismatch (expected ${expectedChecksum}, computed ${computedChecksum}).`);
+      } else {
+        checks.checksumVerified = true;
+      }
     } else {
-      checks.checksumVerified = true;
+      checks.checksumVerified = 'calculated_only';
+    }
+
+    let parsedBackup: any = null;
+    try {
+      parsedBackup = JSON.parse(backupPayload);
+    } catch {
+      parsedBackup = null;
+    }
+
+    if (parsedBackup && typeof parsedBackup === 'object' && Array.isArray(parsedBackup.journalEntries)) {
+      if (!pool) {
+        checks.isolatedRestoreTested = 'skipped_memory_mode';
+      } else {
+        const restoreStart = Date.now();
+        const restoreClient = await pool.connect();
+        try {
+          await restoreClient.query('BEGIN');
+          await restoreClient.query(
+            `CREATE TEMP TABLE dr_restore_journals (id TEXT PRIMARY KEY, debit BIGINT NOT NULL, credit BIGINT NOT NULL) ON COMMIT DROP`
+          );
+          await restoreClient.query(
+            `CREATE TEMP TABLE dr_restore_docs (id TEXT PRIMARY KEY, total BIGINT NOT NULL) ON COMMIT DROP`
+          );
+
+          const backupJEs = parsedBackup.journalEntries as any[];
+          for (const je of backupJEs) {
+            const dSum = Array.isArray(je.lines) ? je.lines.reduce((s: number, l: any) => s + Number(l.debit || 0), 0) : Number(je.debit || 0);
+            const cSum = Array.isArray(je.lines) ? je.lines.reduce((s: number, l: any) => s + Number(l.credit || 0), 0) : Number(je.credit || 0);
+            await restoreClient.query(`INSERT INTO dr_restore_journals (id, debit, credit) VALUES ($1, $2, $3)`, [String(je.id || crypto.randomUUID()), dSum, cSum]);
+          }
+          const backupDocs = Array.isArray(parsedBackup.documents) ? parsedBackup.documents : [];
+          for (const doc of backupDocs) {
+            await restoreClient.query(`INSERT INTO dr_restore_docs (id, total) VALUES ($1, $2)`, [String(doc.id || crypto.randomUUID()), Number(doc.total || 0)]);
+          }
+
+          const tbRes = await restoreClient.query(`SELECT COUNT(*)::int AS je_count, COALESCE(SUM(debit),0)::bigint AS tot_d, COALESCE(SUM(credit),0)::bigint AS tot_c FROM dr_restore_journals`);
+          const docRes = await restoreClient.query(`SELECT COUNT(*)::int AS doc_count FROM dr_restore_docs`);
+          await restoreClient.query('ROLLBACK');
+
+          const restoredJeCount = Number(tbRes.rows[0]?.je_count || 0);
+          const restoredDocCount = Number(docRes.rows[0]?.doc_count || 0);
+          const restoredDebit = Number(tbRes.rows[0]?.tot_d || 0);
+          const restoredCredit = Number(tbRes.rows[0]?.tot_c || 0);
+          const countsMatch = restoredJeCount === backupJEs.length && restoredDocCount === backupDocs.length;
+          const tbBalanced = restoredDebit === restoredCredit;
+          checks.isolatedRestoreTested = countsMatch && tbBalanced;
+          checks.isolatedRestoreReport = {
+            restoredJeCount,
+            expectedJeCount: backupJEs.length,
+            restoredDocCount,
+            expectedDocCount: backupDocs.length,
+            restoredDebit,
+            restoredCredit,
+            tbBalanced,
+            restoreDurationMs: Date.now() - restoreStart,
+          };
+          if (!countsMatch || !tbBalanced) {
+            errors.push(`Isolated temp restore verification mismatch (countsMatch=${countsMatch}, tbBalanced=${tbBalanced}).`);
+          }
+        } catch (resErr: any) {
+          await restoreClient.query('ROLLBACK').catch(() => {});
+          checks.isolatedRestoreTested = false;
+          errors.push(`Isolated temp restore failed: ${resErr?.message || 'unknown error'}`);
+        } finally {
+          restoreClient.release();
+        }
+      }
+    } else {
+      checks.isolatedRestoreTested = 'not_a_snapshot_payload';
     }
   }
 

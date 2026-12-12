@@ -31,12 +31,16 @@ import {
 } from '../enterprise-utils';
 
 const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
+const IRN_REGEX = /^[a-fA-F0-9]{64}$/;
+const EWB_REGEX = /^\d{12}$/;
+const POS_REGEX = /^(0[1-9]|[12][0-9]|3[0-8]|97)$/;
 
 function getGspConfig(env: any) {
   const apiUrl = (env?.GST_GSP_API_URL || (typeof process !== 'undefined' ? process.env?.GST_GSP_API_URL : '') || '').trim();
   const clientId = (env?.GST_GSP_CLIENT_ID || (typeof process !== 'undefined' ? process.env?.GST_GSP_CLIENT_ID : '') || '').trim();
   const clientSecret = (env?.GST_GSP_CLIENT_SECRET || (typeof process !== 'undefined' ? process.env?.GST_GSP_CLIENT_SECRET : '') || '').trim();
-  const gspEnv = (env?.GST_GSP_ENV || (typeof process !== 'undefined' ? process.env?.GST_GSP_ENV : '') || 'sandbox') as string;
+  const rawEnv = (env?.GST_GSP_ENV || (typeof process !== 'undefined' ? process.env?.GST_GSP_ENV : '') || 'sandbox').trim().toLowerCase();
+  const gspEnv: 'sandbox' | 'production' = rawEnv === 'production' ? 'production' : 'sandbox';
   const providerName = (env?.GST_GSP_PROVIDER_NAME || (typeof process !== 'undefined' ? process.env?.GST_GSP_PROVIDER_NAME : '') || 'nic_gsp') as string;
   return {
     configured: Boolean(apiUrl && clientId && clientSecret),
@@ -562,8 +566,10 @@ financeGst.get('/gst/records', requireAnyPermission([['gst_compliance', 'view'],
   const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
   const type = c.req.query('recordType');
+  const envFilter = c.req.query('gspEnvironment');
   let list = memoryStore.enterprise.gstComplianceRecords.filter((r) => isAll || r.businessId === businessId);
   if (type) list = list.filter((r) => r.recordType === type);
+  if (envFilter) list = list.filter((r) => (r.gspEnvironment || r.meta?.env || 'sandbox') === envFilter);
   return c.json({ records: list });
 });
 
@@ -677,8 +683,22 @@ financeGst.post('/gst/records', requireAnyPermission([['gst_compliance', 'create
   if (recordType === 'einvoice' && buyerGstin && !GSTIN_REGEX.test(buyerGstin)) {
     return c.json({ error: { code: 'INVALID_BUYER_GSTIN', message: 'Buyer GSTIN format is invalid.' } }, 400);
   }
+  if (!doc.docNo || doc.docNo.trim().length > 16) {
+    return c.json({ error: { code: 'INVALID_DOC_NO', message: 'Document number must be 1–16 characters for NIC E-Invoice/E-Way Bill compliance.' } }, 400);
+  }
+  const pos = String(doc.placeOfSupply || biz?.stateCode || sellerGstin.slice(0, 2) || '').trim().padStart(2, '0');
+  if (!POS_REGEX.test(pos)) {
+    return c.json({ error: { code: 'INVALID_POS', message: 'Valid 2-digit Indian GST Place of Supply (01–38 or 97) is required.' } }, 400);
+  }
   if (!doc.lines || doc.lines.length === 0 || doc.lines.some((l) => !l.hsnSac || String(l.hsnSac).trim().length < 4)) {
     return c.json({ error: { code: 'INVALID_HSN_CODE', message: 'Every line item must have a valid HSN/SAC code (min 4 digits) for GST compliance.' } }, 400);
+  }
+  if (recordType === 'ewaybill') {
+    const distanceKm = Number(body.distanceKm || 0);
+    const hasTransportId = Boolean((body.vehicleNo && String(body.vehicleNo).trim()) || (body.transporterId && String(body.transporterId).trim()));
+    if (!hasTransportId || !Number.isFinite(distanceKm) || distanceKm <= 0) {
+      return c.json({ error: { code: 'INVALID_EWB_TRANSPORT', message: 'E-Way Bill requires vehicleNo or transporterId and positive distanceKm.' } }, 400);
+    }
   }
 
   const gsp = getGspConfig(c.env);
@@ -695,18 +715,39 @@ financeGst.post('/gst/records', requireAnyPermission([['gst_compliance', 'create
     );
   }
 
-  const idempotencyKey = c.req.header('Idempotency-Key') || `${businessId}:${doc.id}:${recordType}`;
+  const conflictingEnvRec = memoryStore.enterprise.gstComplianceRecords.find(
+    (r) =>
+      r.businessId === businessId &&
+      r.documentId === doc.id &&
+      r.status !== 'cancelled' &&
+      r.verificationStatus === 'verified' &&
+      (r.gspEnvironment || r.meta?.env) &&
+      (r.gspEnvironment || r.meta?.env) !== gsp.gspEnv
+  );
+  if (conflictingEnvRec) {
+    return c.json(
+      {
+        error: {
+          code: 'ENVIRONMENT_MISMATCH',
+          message: `Document already has verified ${String(conflictingEnvRec.gspEnvironment || conflictingEnvRec.meta?.env).toUpperCase()} GST credentials; cannot mix sandbox and production records.`,
+        },
+      },
+      409
+    );
+  }
+
+  const idempotencyKey = c.req.header('Idempotency-Key') || `${businessId}:${doc.id}:${recordType}:${gsp.gspEnv}`;
   const gspPayload = {
     Version: '1.1',
     Env: gsp.gspEnv,
     TranDtls: { TaxSch: 'GST', SupTyp: buyerGstin ? 'B2B' : 'B2C', RegRev: 'N' },
     DocDtls: {
       Typ: doc.docType === 'credit_note' ? 'CRN' : doc.docType === 'debit_note' ? 'DBN' : 'INV',
-      No: doc.docNo,
+      No: doc.docNo.trim(),
       Dt: doc.docDate,
     },
     SellerDtls: { Gstin: sellerGstin, LglNm: biz?.name || '', Stcd: biz?.stateCode || sellerGstin.slice(0, 2) },
-    BuyerDtls: { Gstin: buyerGstin || 'URP', LglNm: party?.name || '', Pos: doc.placeOfSupply || '32' },
+    BuyerDtls: { Gstin: buyerGstin || 'URP', LglNm: party?.name || '', Pos: pos },
     ItemList: doc.lines.map((l, idx) => ({
       SlNo: String(idx + 1),
       PrdDesc: l.description,
@@ -738,34 +779,53 @@ financeGst.post('/gst/records', requireAnyPermission([['gst_compliance', 'create
   let httpOk = false;
   let upstreamStatus = 0;
   let fetchErr: string | null = null;
-  try {
-    const res = await fetch(`${gsp.apiUrl}/v1/${recordType}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Client-Id': gsp.clientId,
-        'X-Client-Secret': gsp.clientSecret,
-        'X-GSP-Env': gsp.gspEnv,
-        'Idempotency-Key': idempotencyKey,
-      },
-      body: JSON.stringify(gspPayload),
-    });
-    upstreamStatus = res.status;
-    httpOk = res.ok;
-    const text = await res.text();
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
     try {
-      respJson = text ? JSON.parse(text) : {};
-    } catch {
-      respJson = { raw: text };
+      const res = await fetch(`${gsp.apiUrl}/v1/${recordType}`, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': gsp.clientId,
+          'X-Client-Secret': gsp.clientSecret,
+          'X-GSP-Env': gsp.gspEnv,
+          'Idempotency-Key': idempotencyKey,
+        },
+        body: JSON.stringify(gspPayload),
+      });
+      upstreamStatus = res.status;
+      httpOk = res.ok;
+      const text = await res.text();
+      try {
+        respJson = text ? JSON.parse(text) : {};
+      } catch {
+        respJson = { raw: text };
+      }
+      if (httpOk || res.status < 500) break;
+    } catch (err: any) {
+      fetchErr = err?.name === 'AbortError' ? 'GST GSP request timed out after 15s' : err?.message || 'Network failure contacting GST GSP endpoint';
+      respJson = { error: fetchErr };
+      if (err?.name === 'AbortError') break;
+    } finally {
+      clearTimeout(timer);
     }
-  } catch (err: any) {
-    fetchErr = err?.message || 'Network failure contacting GST GSP endpoint';
-    respJson = { error: fetchErr };
   }
 
   const isPending = httpOk && (respJson.status === 'pending' || respJson.status === 'processing');
-  const hasRealId = recordType === 'einvoice' ? Boolean(respJson.irn) : Boolean(respJson.ewbNo);
-  const succeeded = httpOk && !isPending && hasRealId;
+  const qrPayload = respJson.signedQrCode || respJson.signedQrPayload || null;
+  const formatValid =
+    recordType === 'einvoice'
+      ? IRN_REGEX.test(String(respJson.irn || '')) && Boolean(respJson.ackNo) && Boolean(qrPayload)
+      : EWB_REGEX.test(String(respJson.ewbNo || ''));
+  const formatError =
+    httpOk && !isPending && !formatValid
+      ? recordType === 'einvoice'
+        ? 'GSP response missing valid 64-hex IRN, ackNo, or signedQrCode.'
+        : 'GSP response missing valid 12-digit E-Way Bill number.'
+      : null;
+  const succeeded = httpOk && !isPending && formatValid;
 
   const rec: GstComplianceRecord = {
     id: crypto.randomUUID(),
@@ -782,13 +842,15 @@ financeGst.post('/gst/records', requireAnyPermission([['gst_compliance', 'create
     status: succeeded ? 'generated' : isPending ? 'pending' : 'failed',
     verificationStatus: succeeded ? 'verified' : isPending ? 'pending' : 'failed',
     providerName: gsp.providerName,
+    gspEnvironment: gsp.gspEnv,
     providerRequestId: respJson.requestId || respJson.providerRequestId || idempotencyKey,
-    signedQrPayload: succeeded ? (respJson.signedQrCode || respJson.signedQrPayload || null) : null,
+    signedQrPayload: succeeded ? qrPayload : null,
     validUpto: succeeded ? (respJson.validUpto || null) : null,
     providerResponse: respJson,
     meta: {
       env: gsp.gspEnv,
       upstreamStatus,
+      formatError,
       vehicleNo: body.vehicleNo || null,
       transporterName: body.transporterName || null,
       distanceKm: body.distanceKm || null,
@@ -805,7 +867,7 @@ financeGst.post('/gst/records', requireAnyPermission([['gst_compliance', 'create
       action: succeeded ? `GSP_${recordType.toUpperCase()}_VERIFIED` : isPending ? `GSP_${recordType.toUpperCase()}_PENDING` : `GSP_${recordType.toUpperCase()}_FAILED`,
       entity: 'gst_compliance_records',
       entityId: rec.id,
-      details: { refNo: rec.refNo, provider: gsp.providerName, env: gsp.gspEnv, verificationStatus: rec.verificationStatus, irn: rec.irn, ewbNo: rec.ewbNo },
+      details: { refNo: rec.refNo, provider: gsp.providerName, env: gsp.gspEnv, verificationStatus: rec.verificationStatus, irn: rec.irn, ewbNo: rec.ewbNo, formatError },
       client,
     });
   });
@@ -814,8 +876,8 @@ financeGst.post('/gst/records', requireAnyPermission([['gst_compliance', 'create
     return c.json(
       {
         error: {
-          code: 'GSP_SUBMISSION_FAILED',
-          message: fetchErr || respJson?.message || respJson?.error || `GSP returned status ${upstreamStatus} without a valid ${recordType.toUpperCase()} ID.`,
+          code: formatError ? 'INVALID_GSP_RESPONSE' : 'GSP_SUBMISSION_FAILED',
+          message: formatError || fetchErr || respJson?.message || respJson?.error || `GSP returned status ${upstreamStatus} without a valid ${recordType.toUpperCase()} ID.`,
         },
         record: rec,
       },
@@ -839,14 +901,24 @@ financeGst.post('/gst/records/:id/sync-status', requireAnyPermission([['gst_comp
     return c.json({ error: { code: 'GSP_PROVIDER_NOT_CONFIGURED', message: 'GST GSP provider credentials not configured.' } }, 503);
   }
   const lookupKey = rec.providerRequestId || rec.irn || rec.ewbNo || rec.refNo;
-  const res = await fetch(`${gsp.apiUrl}/v1/${rec.recordType}/status/${encodeURIComponent(String(lookupKey || ''))}`, {
-    method: 'GET',
-    headers: {
-      'X-Client-Id': gsp.clientId,
-      'X-Client-Secret': gsp.clientSecret,
-      'X-GSP-Env': gsp.gspEnv,
-    },
-  });
+  const syncController = new AbortController();
+  const syncTimer = setTimeout(() => syncController.abort(), 15000);
+  let res: Response;
+  try {
+    res = await fetch(`${gsp.apiUrl}/v1/${rec.recordType}/status/${encodeURIComponent(String(lookupKey || ''))}`, {
+      method: 'GET',
+      signal: syncController.signal,
+      headers: {
+        'X-Client-Id': gsp.clientId,
+        'X-Client-Secret': gsp.clientSecret,
+        'X-GSP-Env': gsp.gspEnv,
+      },
+    });
+  } catch (err: any) {
+    return c.json({ error: { code: 'GSP_SYNC_FAILED', message: err?.name === 'AbortError' ? 'GSP status query timed out after 15s' : err?.message || 'Network failure' } }, 502);
+  } finally {
+    clearTimeout(syncTimer);
+  }
   const bodyText = await res.text();
   let respJson: any = {};
   try { respJson = bodyText ? JSON.parse(bodyText) : {}; } catch { respJson = { raw: bodyText }; }
@@ -858,15 +930,19 @@ financeGst.post('/gst/records/:id/sync-status', requireAnyPermission([['gst_comp
     if (respJson.status === 'cancelled') {
       rec.status = 'cancelled';
       rec.verificationStatus = 'cancelled';
-    } else if (respJson.irn || respJson.ewbNo) {
+    } else if (
+      (rec.recordType === 'einvoice' && IRN_REGEX.test(String(respJson.irn || '')) && Boolean(respJson.signedQrCode || respJson.signedQrPayload)) ||
+      (rec.recordType === 'ewaybill' && EWB_REGEX.test(String(respJson.ewbNo || '')))
+    ) {
       rec.irn = respJson.irn || rec.irn;
       rec.ewbNo = respJson.ewbNo || rec.ewbNo;
       rec.ackNo = respJson.ackNo || rec.ackNo;
       rec.signedQrPayload = respJson.signedQrCode || respJson.signedQrPayload || rec.signedQrPayload;
       rec.validUpto = respJson.validUpto || rec.validUpto;
+      rec.gspEnvironment = gsp.gspEnv;
       rec.status = 'generated';
       rec.verificationStatus = 'verified';
-    } else if (respJson.status === 'failed') {
+    } else if (respJson.status === 'failed' || respJson.irn || respJson.ewbNo) {
       rec.status = 'failed';
       rec.verificationStatus = 'failed';
     }

@@ -4,9 +4,49 @@ import { authMiddleware } from '../middleware/auth';
 import { requirePermission } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { formatPaise } from '@bizledger/shared';
+import { assertBranchAccess, isBranchRestrictedUser } from '../enterprise-utils';
 
 const reports = new Hono<AppContext>();
 reports.use('/*', authMiddleware);
+
+function getReportBranchScope(c: any): string | null {
+  const user = c.get('user');
+  const reqBranch = c.req.query('branchId');
+  if (reqBranch && reqBranch !== 'all') {
+    assertBranchAccess(c, reqBranch);
+    return reqBranch;
+  }
+  if (isBranchRestrictedUser(user)) {
+    return user.branchId || c.req.header('X-Branch-Id') || '__UNASSIGNED_BLOCKED__';
+  }
+  return null;
+}
+
+function doesJournalMatchBranch(entry: any, branchFilter: string | null): boolean {
+  if (!branchFilter) return true;
+  if (entry.branchId) return entry.branchId === branchFilter;
+  if (!entry.sourceId) return false;
+  const doc = memoryStore.documents.find((d) => d.id === entry.sourceId);
+  if (doc) return doc.branchId === branchFilter;
+  const sDoc = memoryStore.enterprise.salesDocuments.find((d) => d.id === entry.sourceId);
+  if (sDoc) return sDoc.branchId === branchFilter;
+  const pDoc = memoryStore.enterprise.purchaseDocuments.find((d) => d.id === entry.sourceId);
+  if (pDoc) return pDoc.branchId === branchFilter;
+  const sc = memoryStore.enterprise.stockCounts.find((s) => s.id === entry.sourceId);
+  if (sc) return sc.branchId === branchFilter;
+  const pay = memoryStore.payments.find((p) => p.id === entry.sourceId);
+  if (pay) {
+    const allocs = Array.isArray(pay.allocations) ? pay.allocations : [];
+    return allocs.some((a) => memoryStore.documents.find((d) => d.id === a.documentId)?.branchId === branchFilter);
+  }
+  const vl = memoryStore.enterprise.vanLoads.find((v) => v.id === entry.sourceId);
+  if (vl) return vl.branchId === branchFilter;
+  const exp = memoryStore.enterprise.expenseClaims.find((e) => e.id === entry.sourceId);
+  if (exp) return exp.branchId === branchFilter;
+  const adj = memoryStore.enterprise.landedCostAdjustments.find((a) => a.id === entry.sourceId);
+  if (adj) return adj.branchId === branchFilter;
+  return false;
+}
 
 // GET /reports/trial-balance
 reports.get('/trial-balance', requirePermission('reports', 'view'), (c) => {
@@ -14,6 +54,7 @@ reports.get('/trial-balance', requirePermission('reports', 'view'), (c) => {
   const user = c.get('user');
   const isSuperAdmin = user.role === 'super_admin';
   const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
+  const branchScope = getReportBranchScope(c);
 
   const accounts = isAll ? memoryStore.accounts : memoryStore.accounts.filter((a) => a.businessId === businessId);
 
@@ -24,7 +65,7 @@ reports.get('/trial-balance', requirePermission('reports', 'view'), (c) => {
   }
 
   for (const entry of memoryStore.journalEntries) {
-    if ((isAll || entry.businessId === businessId) && !entry.isVoid) {
+    if ((isAll || entry.businessId === businessId) && !entry.isVoid && doesJournalMatchBranch(entry, branchScope)) {
       for (const line of entry.lines) {
         if (accountBalances[line.accountId]) {
           accountBalances[line.accountId].debit += line.debit;
@@ -85,6 +126,7 @@ reports.get('/profit-loss', requirePermission('reports', 'view'), (c) => {
   const user = c.get('user');
   const isSuperAdmin = user.role === 'super_admin';
   const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
+  const branchScope = getReportBranchScope(c);
 
   const accounts = isAll ? memoryStore.accounts : memoryStore.accounts.filter((a) => a.businessId === businessId);
 
@@ -100,7 +142,7 @@ reports.get('/profit-loss', requirePermission('reports', 'view'), (c) => {
     let debit = 0;
     let credit = 0;
     for (const entry of memoryStore.journalEntries) {
-      if ((isAll || entry.businessId === businessId) && !entry.isVoid) {
+      if ((isAll || entry.businessId === businessId) && !entry.isVoid && doesJournalMatchBranch(entry, branchScope)) {
         for (const line of entry.lines) {
           if (line.accountId === acct.id) {
             debit += line.debit;
@@ -138,6 +180,7 @@ reports.get('/balance-sheet', requirePermission('reports', 'view'), (c) => {
   const user = c.get('user');
   const isSuperAdmin = user.role === 'super_admin';
   const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
+  const branchScope = getReportBranchScope(c);
 
   const accounts = isAll ? memoryStore.accounts : memoryStore.accounts.filter((a) => a.businessId === businessId);
 
@@ -153,7 +196,7 @@ reports.get('/balance-sheet', requirePermission('reports', 'view'), (c) => {
     let debit = 0;
     let credit = 0;
     for (const entry of memoryStore.journalEntries) {
-      if ((isAll || entry.businessId === businessId) && !entry.isVoid) {
+      if ((isAll || entry.businessId === businessId) && !entry.isVoid && doesJournalMatchBranch(entry, branchScope)) {
         for (const line of entry.lines) {
           if (line.accountId === acct.id) {
             debit += line.debit;
@@ -184,7 +227,7 @@ reports.get('/balance-sheet', requirePermission('reports', 'view'), (c) => {
   for (const acct of accounts) {
     if (acct.type === 'income' || acct.type === 'expense') {
       for (const entry of memoryStore.journalEntries) {
-        if ((isAll || entry.businessId === businessId) && !entry.isVoid) {
+        if ((isAll || entry.businessId === businessId) && !entry.isVoid && doesJournalMatchBranch(entry, branchScope)) {
           for (const line of entry.lines) {
             if (line.accountId === acct.id) {
               if (acct.type === 'income') pnlIncome += line.credit - line.debit;
@@ -221,12 +264,13 @@ reports.get('/ledger/:accountId', requirePermission('reports', 'view'), (c) => {
   if (!acct) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Account not found' } }, 404);
   }
+  const branchScope = getReportBranchScope(c);
 
   const entries: any[] = [];
   let runningBalance = 0;
 
   for (const entry of memoryStore.journalEntries) {
-    if (entry.businessId === acct.businessId && !entry.isVoid) {
+    if (entry.businessId === acct.businessId && !entry.isVoid && doesJournalMatchBranch(entry, branchScope)) {
       for (const line of entry.lines) {
         if (line.accountId === accountId) {
           if (acct.type === 'asset' || acct.type === 'expense') {
@@ -256,6 +300,7 @@ reports.get('/gst-summary', requirePermission('gst', 'view'), (c) => {
   const user = c.get('user');
   const isSuperAdmin = user.role === 'super_admin';
   const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
+  const branchScope = getReportBranchScope(c);
 
   let outputCgst = 0;
   let outputSgst = 0;
@@ -265,7 +310,7 @@ reports.get('/gst-summary', requirePermission('gst', 'view'), (c) => {
   let inputIgst = 0;
 
   for (const doc of memoryStore.documents) {
-    if ((isAll || doc.businessId === businessId) && doc.status === 'posted') {
+    if ((isAll || doc.businessId === businessId) && doc.status === 'posted' && (!branchScope || doc.branchId === branchScope)) {
       for (const l of doc.lines) {
         if (doc.docType === 'sales_invoice') {
           outputCgst += l.cgst;
@@ -286,7 +331,7 @@ reports.get('/gst-summary', requirePermission('gst', 'view'), (c) => {
 
   // Sales register (GSTR-1 style)
   const salesRegister = memoryStore.documents
-    .filter((d) => (isAll || d.businessId === businessId) && d.docType === 'sales_invoice' && d.status === 'posted')
+    .filter((d) => (isAll || d.businessId === businessId) && d.docType === 'sales_invoice' && d.status === 'posted' && (!branchScope || d.branchId === branchScope))
     .map((doc) => {
       const party = memoryStore.parties.find((p) => p.id === doc.partyId);
       let cgst = 0, sgst = 0, igst = 0;
@@ -337,7 +382,8 @@ reports.get('/detailed-trading', requirePermission('reports', 'view'), async (c)
     ? null
     : memoryStore.businesses.find((b) => b.id === targetBizId) || memoryStore.businesses[0];
 
-  let docs = memoryStore.documents.filter((d) => d.status !== 'void');
+  const branchScope = getReportBranchScope(c);
+  let docs = memoryStore.documents.filter((d) => d.status !== 'void' && (!branchScope || d.branchId === branchScope));
 
   if (!isAll) {
     docs = docs.filter((d) => d.businessId === targetBizId);
@@ -505,7 +551,8 @@ reports.get('/psr', requirePermission('reports', 'view'), async (c) => {
   const isAll = isSuperAdmin && (queryBiz === 'all' || (!queryBiz && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000')));
   const targetBizId = isAll ? 'all' : ((isSuperAdmin && queryBiz && queryBiz !== 'all') ? queryBiz : businessId);
 
-  let docs = memoryStore.documents.filter((d) => d.docType === 'sales_invoice' && d.status === 'posted');
+  const branchScope = getReportBranchScope(c);
+  let docs = memoryStore.documents.filter((d) => d.docType === 'sales_invoice' && d.status === 'posted' && (!branchScope || d.branchId === branchScope));
   if (!isAll) {
     docs = docs.filter((d) => d.businessId === targetBizId);
   }
@@ -630,6 +677,7 @@ reports.get('/cash-flow', requirePermission('reports', 'view'), (c) => {
   const targetBizId = isAll ? 'all' : (isSuperAdmin && queryBiz && queryBiz !== 'all' ? queryBiz : businessId);
   const fromDate = c.req.query('fromDate') || '';
   const toDate = c.req.query('toDate') || '';
+  const branchScope = getReportBranchScope(c);
 
   const scopedAccounts = isAll ? memoryStore.accounts : memoryStore.accounts.filter((a) => a.businessId === targetBizId);
   const acctMap = new Map(scopedAccounts.map((a) => [a.id, a]));
@@ -645,7 +693,7 @@ reports.get('/cash-flow', requirePermission('reports', 'view'), (c) => {
   const financingMap = new Map<string, number>();
 
   for (const entry of memoryStore.journalEntries) {
-    if ((!isAll && entry.businessId !== targetBizId) || entry.isVoid) continue;
+    if ((!isAll && entry.businessId !== targetBizId) || entry.isVoid || !doesJournalMatchBranch(entry, branchScope)) continue;
 
     let entryCashDelta = 0;
     const counterTypes: Array<{ code: string; name: string; type: string }> = [];
@@ -739,8 +787,10 @@ reports.get('/ageing', requirePermission('reports', 'view'), (c) => {
   const documentRows: any[] = [];
   const totals = { current: 0, days1to30: 0, days31to60: 0, days61to90: 0, days90plus: 0, totalOutstanding: 0 };
 
+  const branchScope = getReportBranchScope(c);
   for (const doc of memoryStore.documents) {
     if ((!isAll && doc.businessId !== targetBizId) || doc.status !== 'posted' || doc.docType !== docType) continue;
+    if (branchScope && doc.branchId !== branchScope) continue;
     if (doc.docDate > asOfDate) continue;
     const outstanding = Math.max(0, (doc.total || 0) - (doc.paidAmount || 0));
     if (outstanding <= 0) continue;
@@ -930,6 +980,7 @@ reports.get('/party-statement/:partyId', requirePermission('reports', 'view'), (
   if (!party) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Party not found' } }, 404);
   }
+  const branchScope = getReportBranchScope(c);
 
   let runningBalance = Number(party.openingBalance || 0);
   const isCustomer = party.kind === 'customer';
@@ -938,7 +989,7 @@ reports.get('/party-statement/:partyId', requirePermission('reports', 'view'), (
   let totalCredit = 0;
 
   const sortedEntries = [...memoryStore.journalEntries]
-    .filter((e) => e.businessId === party.businessId && !e.isVoid)
+    .filter((e) => e.businessId === party.businessId && !e.isVoid && doesJournalMatchBranch(e, branchScope))
     .sort((a, b) => a.entryDate.localeCompare(b.entryDate) || a.createdAt.localeCompare(b.createdAt));
 
   for (const entry of sortedEntries) {

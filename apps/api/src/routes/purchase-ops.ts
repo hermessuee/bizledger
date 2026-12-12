@@ -725,7 +725,13 @@ purchaseOps.post('/documents/:id/landed-cost', requirePermission('purchase_order
 
       const item = memoryStore.items.find((i) => i.id === l.itemId && i.businessId === businessId);
       const lineQty = Math.max(0.0001, Number(l.qty || 0));
-      const inStockRatio = item && item.trackStock ? Math.min(1, Math.max(0, Number(item.stockQty || 0)) / lineQty) : 0;
+      const whBatches = memoryStore.enterprise.itemBatches.filter(
+        (b) => b.businessId === businessId && b.itemId === l.itemId && (!doc.warehouseId || b.warehouseId === doc.warehouseId) && !b.isQuarantined && Number(b.qty || 0) - Number(b.reservedQty || 0) > 0
+      );
+      const whBatchAvail = whBatches.reduce((s, b) => s + Math.max(0, Number(b.qty || 0) - Number(b.reservedQty || 0)), 0);
+      const rawInStock = whBatches.length > 0 ? Math.min(whBatchAvail, Number(item?.stockQty || 0)) : Number(item?.stockQty || 0);
+      const qtyInStockAtPosting = item && item.trackStock ? Math.min(lineQty, Math.max(0, rawInStock)) : 0;
+      const inStockRatio = item && item.trackStock ? Math.min(1, qtyInStockAtPosting / lineQty) : 0;
       const inventoryPortion = Math.round(share * inStockRatio);
       const cogsPortion = share - inventoryPortion;
       totalInventoryAmount += inventoryPortion;
@@ -743,6 +749,7 @@ purchaseOps.post('/documents/:id/landed-cost', requirePermission('purchase_order
         allocatedAmount: share,
         inventoryPortion,
         cogsPortion,
+        qtyInStockAtPosting: Number(qtyInStockAtPosting.toFixed(4)),
       });
     }
 
@@ -810,50 +817,115 @@ purchaseOps.post('/landed-cost/:adjId/reverse', requirePermission('purchase_orde
   const isAll = isGlobalSuperAdmin(c);
   const reqBizId = resolveEffectiveBusinessId(c);
   const user = c.get('user');
+  const body = await c.req.json().catch(() => ({}));
   const adj = memoryStore.enterprise.landedCostAdjustments.find((a) => a.id === adjId && (isAll || a.businessId === reqBizId));
   if (!adj) return c.json({ error: { code: 'NOT_FOUND', message: 'Landed cost adjustment not found' } }, 404);
   assertBranchAccess(c, adj.branchId);
+  const reversalDate = body.reversalDate || new Date().toISOString().split('T')[0];
+  if (memoryStore.isDateLocked(adj.businessId, reversalDate)) {
+    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${memoryStore.businesses.find((b) => b.id === adj.businessId)?.lockedUntilDate}.` } }, 403);
+  }
   if (adj.status === 'reversed') return c.json({ error: { code: 'ALREADY_REVERSED', message: 'Landed cost adjustment already reversed' } }, 400);
 
-  const reversalEntry = await memoryStore.runAtomic(async (client) => {
-    const origJe = adj.journalId ? memoryStore.journalEntries.find((j) => j.id === adj.journalId) : null;
-    let rev: any = null;
-    if (origJe && !origJe.isReversed) {
-      rev = memoryStore.createJournalEntry({
-        businessId: adj.businessId,
-        entryDate: new Date().toISOString().split('T')[0],
-        narration: `Reversal of Landed Cost ${adj.id}`,
-        sourceType: 'landed_cost_reversal',
-        sourceId: adj.id,
-        createdBy: user.id,
-        lines: origJe.lines.map((l) => ({
-          accountId: l.accountId,
-          partyId: l.partyId,
-          debit: l.credit,
-          credit: l.debit,
-        })),
-      });
-      rev.reversalOf = origJe.id;
-      origJe.isReversed = true;
-      origJe.reversedByEntryId = rev.id;
-      origJe.voidedAt = new Date().toISOString();
-      if (client) {
-        await insertJournalEntryRel(client, origJe);
-        await insertJournalEntryRel(client, rev);
-      }
-    }
-    adj.status = 'reversed';
-    adj.reversalJournalId = rev?.id || null;
-    if (client) await upsertLandedCostAdjustmentRel(client, adj);
-    const srcDoc = memoryStore.enterprise.purchaseDocuments.find((d) => d.id === adj.sourceDocId);
-    if (srcDoc) {
-      srcDoc.landedCostTotal = Math.max(0, Number(srcDoc.landedCostTotal || 0) - adj.totalAmount);
-      srcDoc.version += 1;
-      if (client) await upsertPurchaseDocRel(client, srcDoc);
-    }
-    recordAuditLog({ businessId: adj.businessId, userId: user.id, action: 'LANDED_COST_REVERSED', entity: 'landed_cost_adjustments', entityId: adj.id, details: { totalAmount: adj.totalAmount }, client });
-    return rev;
-  });
+  let reversalEntry: any = null;
+  try {
+    reversalEntry = await withEntityLock(`landed_cost:${adj.id}`, async () =>
+      memoryStore.runAtomic(async (client) => {
+        if (client) {
+          const lockRes = await client.query(`SELECT id, status FROM landed_cost_adjustments WHERE id = $1 FOR UPDATE`, [adj.id]);
+          if (lockRes.rows[0]?.status === 'reversed') {
+            throw Object.assign(new Error('Landed cost adjustment already reversed'), { statusCode: 409, code: 'ALREADY_REVERSED' });
+          }
+        }
+        if (adj.status === 'reversed') {
+          throw Object.assign(new Error('Landed cost adjustment already reversed'), { statusCode: 409, code: 'ALREADY_REVERSED' });
+        }
+
+        const invAcc = await ensureSystemAccount(adj.businessId, '1060', 'Inventory Asset', 'asset', client);
+        const cogsAcc = await ensureSystemAccount(adj.businessId, '5060', 'Cost of Goods Sold (COGS)', 'expense', client);
+        const payableAcc =
+          memoryStore.accounts.find((a) => a.id === adj.payableAccountId && a.businessId === adj.businessId) ||
+          (await ensureSystemAccount(adj.businessId, '2055', 'Freight & Landed Cost Payable', 'liability', client));
+
+        let totalInvReversed = 0;
+        let totalCogsReversed = 0;
+
+        for (const alloc of adj.allocations || []) {
+          const origInv = Number(alloc.inventoryPortion || 0);
+          const origCogs = Number(alloc.cogsPortion || 0);
+          const item = alloc.itemId ? memoryStore.items.find((i) => i.id === alloc.itemId && i.businessId === adj.businessId) : null;
+          const currentStock = Math.max(0, Number(item?.stockQty || 0));
+          const origQtyInStock = Number(alloc.qtyInStockAtPosting ?? currentStock);
+          const stillInStockRatio =
+            item && item.trackStock && origInv > 0 && origQtyInStock > 0 ? Math.min(1, currentStock / origQtyInStock) : 0;
+          const invRev = origInv > 0 ? Math.round(origInv * stillInStockRatio) : 0;
+          const soldAfterPostingCogsRev = origInv - invRev;
+          totalInvReversed += invRev;
+          totalCogsReversed += origCogs + soldAfterPostingCogsRev;
+
+          if (item && invRev > 0 && currentStock > 0) {
+            const curStockVal = Number(item.avgCost ?? item.purchasePrice ?? 0) * currentStock;
+            item.avgCost = Math.max(0, Math.round((curStockVal - invRev) / currentStock));
+            if (client) await upsertItemRel(client, item);
+          }
+        }
+
+        // Preserve exact total amount reconciliation if rounding left a minor difference
+        const computedTotal = totalInvReversed + totalCogsReversed;
+        if (computedTotal !== adj.totalAmount) {
+          totalCogsReversed += adj.totalAmount - computedTotal;
+        }
+
+        const origJe = adj.journalId ? memoryStore.journalEntries.find((j) => j.id === adj.journalId) : null;
+        const revLines: Array<{ accountId: string; partyId?: string | null; debit: number; credit: number }> = [
+          { accountId: payableAcc.id, debit: adj.totalAmount, credit: 0 },
+        ];
+        if (totalInvReversed > 0) revLines.push({ accountId: invAcc.id, debit: 0, credit: totalInvReversed });
+        if (totalCogsReversed > 0) revLines.push({ accountId: cogsAcc.id, debit: 0, credit: totalCogsReversed });
+
+        const rev = memoryStore.createJournalEntry({
+          businessId: adj.businessId,
+          entryDate: reversalDate,
+          narration: `Reversal of Landed Cost ${adj.id}`,
+          sourceType: 'landed_cost_reversal',
+          sourceId: adj.id,
+          createdBy: user.id,
+          lines: revLines,
+        });
+        if (origJe) {
+          (rev as any).reversalOf = origJe.id;
+          (origJe as any).isReversed = true;
+          (origJe as any).reversedByEntryId = rev.id;
+          (origJe as any).voidedAt = new Date().toISOString();
+          if (client) await insertJournalEntryRel(client, origJe);
+        }
+        if (client) await insertJournalEntryRel(client, rev);
+
+        adj.status = 'reversed';
+        adj.reversalJournalId = rev.id;
+        if (client) await upsertLandedCostAdjustmentRel(client, adj);
+        const srcDoc = memoryStore.enterprise.purchaseDocuments.find((d) => d.id === adj.sourceDocId);
+        if (srcDoc) {
+          srcDoc.landedCostTotal = Math.max(0, Number(srcDoc.landedCostTotal || 0) - adj.totalAmount);
+          srcDoc.version += 1;
+          if (client) await upsertPurchaseDocRel(client, srcDoc);
+        }
+        recordAuditLog({
+          businessId: adj.businessId,
+          userId: user.id,
+          action: 'LANDED_COST_REVERSED',
+          entity: 'landed_cost_adjustments',
+          entityId: adj.id,
+          details: { totalAmount: adj.totalAmount, inventoryReversed: totalInvReversed, cogsReversed: totalCogsReversed },
+          client,
+        });
+        return rev;
+      })
+    );
+  } catch (err: any) {
+    if (err?.statusCode === 409) return c.json({ error: { code: err.code || 'CONFLICT', message: err.message } }, 409);
+    throw err;
+  }
 
   return c.json({ adjustment: adj, reversalEntry });
 });

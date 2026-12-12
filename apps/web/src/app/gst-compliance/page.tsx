@@ -167,6 +167,11 @@ export default function GstCompliancePage() {
                       <span className={`text-[10px] px-2 py-0.5 rounded ml-1 uppercase font-semibold ${r.verificationStatus === 'verified' ? 'bg-emerald-100 text-emerald-800' : r.verificationStatus === 'failed' ? 'bg-red-100 text-red-800' : 'bg-amber-100 text-amber-800'}`}>
                         {r.verificationStatus || 'unverified'}
                       </span>
+                      {(r.recordType === 'einvoice' || r.recordType === 'ewaybill') && (
+                        <span className={`text-[10px] px-2 py-0.5 rounded ml-1 uppercase font-semibold ${(r.gspEnvironment || r.meta?.env) === 'production' ? 'bg-indigo-100 text-indigo-800' : 'bg-amber-100 text-amber-900 border border-amber-300'}`}>
+                          {(r.gspEnvironment || r.meta?.env || 'sandbox').toUpperCase()}
+                        </span>
+                      )}
                     </div>
                     <div className="text-xs font-mono text-slate-500">{r.irn ? `IRN: ${r.irn.slice(0, 24)}...` : r.ewbNo ? `EWB: ${r.ewbNo}` : 'No verified GSP ID'}</div>
                   </div>
