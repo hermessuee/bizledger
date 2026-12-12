@@ -23,8 +23,27 @@ import { distributionRoutes } from './routes/distribution';
 import { hrCrmMfgRoutes } from './routes/hr-crm-mfg';
 import { idempotencyMiddleware } from './middleware/idempotency';
 import { memoryStore } from './store';
-import { upsertChequeRel } from './db-relational';
+import { upsertChequeRel, insertReminderLogRel } from './db-relational';
 import { formatPaise } from '@bizledger/shared';
+
+function escapeHtml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getIstDateStr(offsetDays = 0): string {
+  const target = new Date(Date.now() + offsetDays * 86400000);
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(target);
+}
 
 const app = new Hono<AppContext>();
 
@@ -35,9 +54,15 @@ app.use('*', async (c, next) => {
   }
   c.env.DATABASE_URL = c.env.DATABASE_URL || process.env.DATABASE_URL;
   c.env.JWT_SECRET = c.env.JWT_SECRET || process.env.JWT_SECRET;
+  c.env.TOTP_ENCRYPTION_KEY = c.env.TOTP_ENCRYPTION_KEY || process.env.TOTP_ENCRYPTION_KEY;
   c.env.ALLOWED_ORIGIN = c.env.ALLOWED_ORIGIN || process.env.ALLOWED_ORIGIN || '*';
   c.env.RESEND_API_KEY = c.env.RESEND_API_KEY || process.env.RESEND_API_KEY;
   c.env.EMAIL_FROM = c.env.EMAIL_FROM || process.env.EMAIL_FROM;
+  c.env.GST_GSP_API_URL = c.env.GST_GSP_API_URL || process.env.GST_GSP_API_URL;
+  c.env.GST_GSP_CLIENT_ID = c.env.GST_GSP_CLIENT_ID || process.env.GST_GSP_CLIENT_ID;
+  c.env.GST_GSP_CLIENT_SECRET = c.env.GST_GSP_CLIENT_SECRET || process.env.GST_GSP_CLIENT_SECRET;
+  c.env.GST_GSP_ENV = c.env.GST_GSP_ENV || (process.env.GST_GSP_ENV as any);
+  c.env.GST_GSP_PROVIDER_NAME = c.env.GST_GSP_PROVIDER_NAME || process.env.GST_GSP_PROVIDER_NAME;
   await next();
 });
 
@@ -155,32 +180,50 @@ export default {
   // Runs daily at 8:00 AM IST (02:30 UTC) to send cheque alert digest and flag stale cheques
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
     console.log('[Cron] Daily Cheque Reminder & Stale Processing triggered');
-    const today = new Date().toISOString().split('T')[0];
+    const dbUrl = env?.DATABASE_URL || (typeof process !== 'undefined' ? process.env?.DATABASE_URL : undefined);
+    if (dbUrl) {
+      memoryStore.setDatabaseUrl(dbUrl);
+      const hydrated = await memoryStore.hydrateFromDatabase(dbUrl);
+      if (!hydrated) {
+        console.error('[Cron] Aborting scheduled job: failed to hydrate PostgreSQL state.');
+        return;
+      }
+    }
 
-    // 1. Process Stale Cheques (older than 90 days) atomically
-    const ninetyDaysAgo = new Date();
-    ninetyDaysAgo.setDate(ninetyDaysAgo.getDate() - 90);
-    const cutoff = ninetyDaysAgo.toISOString().split('T')[0];
+    const today = getIstDateStr(0);
+    const cutoff = getIstDateStr(-90);
+    const dueSoonCutoff = getIstDateStr(7);
 
-    const staleCheques = memoryStore.cheques.filter(
+    // 1. Process Stale Cheques (older than 90 days IST) atomically inside DB transaction
+    const staleCandidates = memoryStore.cheques.filter(
       (chq) => chq.status === 'pending' && chq.chequeDate < cutoff
     );
-    if (staleCheques.length > 0) {
+    let staleUpdatedCount = 0;
+    if (staleCandidates.length > 0) {
       await memoryStore.runAtomic(async (client) => {
-        for (const chq of staleCheques) {
-          chq.status = 'stale';
-          chq.version = Number(chq.version ?? 1) + 1;
-          if (client) await upsertChequeRel(client, chq);
+        for (const chq of staleCandidates) {
+          if (client) {
+            const upd = await client.query(
+              `UPDATE cheques SET status = 'stale', version = version + 1, updated_at = now()
+               WHERE id = $1 AND status = 'pending' RETURNING version`,
+              [chq.id]
+            );
+            if (upd.rowCount && upd.rows[0]) {
+              chq.status = 'stale';
+              chq.version = Number(upd.rows[0].version);
+              staleUpdatedCount += 1;
+            }
+          } else {
+            chq.status = 'stale';
+            chq.version = Number(chq.version ?? 1) + 1;
+            staleUpdatedCount += 1;
+          }
         }
       });
     }
-    console.log(`[Cron] Marked ${staleCheques.length} cheques as stale`);
+    console.log(`[Cron] Marked ${staleUpdatedCount} cheques as stale (IST ${today})`);
 
     // 2. Identify due soon & overdue cheques PER TENANT (strict tenant isolation — never mix companies!)
-    const dueSoonCutoffDate = new Date();
-    dueSoonCutoffDate.setDate(dueSoonCutoffDate.getDate() + 7);
-    const dueSoonCutoff = dueSoonCutoffDate.toISOString().split('T')[0];
-
     const urgentByBusiness = new Map<string, typeof memoryStore.cheques>();
     for (const chq of memoryStore.cheques) {
       if ((chq.status === 'pending' || chq.status === 'deposited') && chq.chequeDate <= dueSoonCutoff) {
@@ -190,7 +233,26 @@ export default {
       }
     }
 
-    if (urgentByBusiness.size > 0 && env.RESEND_API_KEY) {
+    // Load already-sent reminder deduplication keys for today (IST) from DB if available
+    const alreadySentToday = new Set<string>(
+      memoryStore.reminderLogs.filter((l) => l.sentOn === today).map((l) => `${l.chequeId}:${l.userId}`)
+    );
+    const pool = memoryStore.getPool();
+    if (pool) {
+      try {
+        const existingRows = await pool.query(
+          `SELECT cheque_id, user_id FROM reminder_log WHERE sent_on = $1 AND status = 'sent'`,
+          [today]
+        );
+        for (const r of existingRows.rows) {
+          alreadySentToday.add(`${r.cheque_id}:${r.user_id}`);
+        }
+      } catch (e) {
+        console.error('[Cron] Failed querying reminder_log deduplication table:', e);
+      }
+    }
+
+    if (urgentByBusiness.size > 0 && env?.RESEND_API_KEY) {
       const recipients = memoryStore.users.filter(
         (u) =>
           u.isActive &&
@@ -200,18 +262,27 @@ export default {
       );
 
       for (const recipient of recipients) {
-        const firmUrgentCheques = urgentByBusiness.get(recipient.businessId) || [];
+        const firmUrgentCheques = (urgentByBusiness.get(recipient.businessId) || []).filter(
+          (c) => !alreadySentToday.has(`${c.id}:${recipient.id}`)
+        );
         if (firmUrgentCheques.length === 0) continue;
 
-        try {
-          const firmName = memoryStore.businesses.find((b) => b.id === recipient.businessId)?.name || 'Your Firm';
-          const listHtml = firmUrgentCheques
-            .map(
-              (c) => `<li>[${c.direction.toUpperCase()}] Cheque #${c.chequeNo} | Date: ${c.chequeDate} | Amount: ${formatPaise(c.amount, { showSymbol: true })}</li>`
-            )
-            .join('');
+        const firmName = memoryStore.businesses.find((b) => b.id === recipient.businessId)?.name || 'Your Firm';
+        const safeFirmName = escapeHtml(firmName);
+        const safeRecipientName = escapeHtml(recipient.name);
+        const listHtml = firmUrgentCheques
+          .map(
+            (c) =>
+              `<li>[${escapeHtml(c.direction.toUpperCase())}] Cheque #${escapeHtml(c.chequeNo)} | Date: ${escapeHtml(c.chequeDate)} | Amount: ${escapeHtml(formatPaise(c.amount, { showSymbol: true }))}</li>`
+          )
+          .join('');
 
-          await fetch('https://api.resend.com/emails', {
+        let sentStatus: 'sent' | 'failed' = 'failed';
+        let providerMessageId: string | null = null;
+        let errorMessage: string | null = null;
+
+        try {
+          const res = await fetch('https://api.resend.com/emails', {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${env.RESEND_API_KEY}`,
@@ -221,23 +292,42 @@ export default {
               from: env.EMAIL_FROM || 'Hermes ERP <notifications@hermes.local>',
               to: [recipient.email],
               subject: `${firmName} Daily Cheque Digest: ${firmUrgentCheques.length} Cheque(s) Due or Overdue`,
-              html: `<p>Hello ${recipient.name},</p>
-                     <p>Here is your daily cheque digest for <strong>${firmName}</strong> (${today}):</p>
+              html: `<p>Hello ${safeRecipientName},</p>
+                     <p>Here is your daily cheque digest for <strong>${safeFirmName}</strong> (${escapeHtml(today)} IST):</p>
                      <ul>${listHtml}</ul>
                      <p>Please log in to Hermes ERP to take action.</p>`,
             }),
           });
-
-          for (const chq of firmUrgentCheques) {
-            memoryStore.reminderLogs.push({
-              chequeId: chq.id,
-              userId: recipient.id,
-              sentOn: today,
-            });
+          const bodyText = await res.text();
+          let respData: any = {};
+          try { respData = bodyText ? JSON.parse(bodyText) : {}; } catch { respData = { raw: bodyText }; }
+          if (res.ok) {
+            sentStatus = 'sent';
+            providerMessageId = respData?.id || null;
+          } else {
+            errorMessage = respData?.message || `HTTP ${res.status}`;
           }
-        } catch (err) {
+        } catch (err: any) {
+          errorMessage = err?.message || 'Network failure sending digest';
           console.error(`[Cron] Failed to send digest to ${recipient.email}:`, err);
         }
+
+        await memoryStore.runAtomic(async (client) => {
+          for (const chq of firmUrgentCheques) {
+            memoryStore.reminderLogs.push({ chequeId: chq.id, userId: recipient.id, sentOn: today });
+            if (client) {
+              await insertReminderLogRel(client, {
+                chequeId: chq.id,
+                userId: recipient.id,
+                sentOn: today,
+                status: sentStatus,
+                providerMessageId,
+                errorMessage,
+                attempts: 1,
+              });
+            }
+          }
+        });
       }
     }
   },

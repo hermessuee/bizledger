@@ -104,6 +104,7 @@ export interface Item {
   stockQty: number; // OpeningStockQty
   avgCost?: number; // weighted average cost in paise
   reorderLevel?: number;
+  unitWeightKg?: number | null;
   version?: number;
   isActive?: boolean;
 }
@@ -452,8 +453,47 @@ export interface GstComplianceRecord {
   ratePercent?: number;
   taxAmount?: number;
   status: string;
+  verificationStatus?: 'unverified' | 'pending' | 'verified' | 'cancelled' | 'failed';
+  providerName?: string | null;
+  providerRequestId?: string | null;
+  signedQrPayload?: string | null;
+  validUpto?: string | null;
+  providerResponse?: any;
   meta?: any;
   createdAt: string;
+}
+
+export interface LandedCostAdjustment {
+  id: string;
+  businessId: string;
+  branchId?: string | null;
+  sourceDocType: string;
+  sourceDocId: string;
+  adjustmentDate: string;
+  allocationBasis: 'value' | 'qty' | 'weight';
+  payableAccountId: string;
+  totalAmount: number;
+  inventoryAmount: number;
+  cogsAmount: number;
+  allocations: Array<{ itemId: string; description: string; allocatedAmount: number; inventoryPortion: number; cogsPortion: number }>;
+  journalId?: string | null;
+  reversalJournalId?: string | null;
+  status: 'posted' | 'reversed';
+  createdBy?: string | null;
+  createdAt: string;
+}
+
+export interface DrVerificationLog {
+  id: string;
+  businessId?: string | null;
+  status: 'passed' | 'failed' | 'not_tested';
+  backupChecksum?: string | null;
+  schemaVersion?: string | null;
+  durationMs: number;
+  checks: Record<string, any>;
+  errors: string[];
+  verifiedBy?: string | null;
+  verifiedAt: string;
 }
 
 export interface ApprovalRule {
@@ -538,19 +578,25 @@ export interface Vehicle {
 export interface VanLoad {
   id: string;
   businessId: string;
+  branchId?: string | null;
   loadNo: string;
   loadDate: string;
   vehicleId: string;
   routeId?: string | null;
   dseId?: string | null;
   status: 'loaded' | 'dispatched' | 'settled';
-  items: Array<{ itemId: string; itemName: string; loadedQty: number; returnedQty?: number }>;
+  measuredWeightKg?: number | null;
+  settledAt?: string | null;
+  discrepancyNotes?: string | null;
+  items: Array<{ itemId: string; itemName: string; loadedQty: number; deliveredQty?: number; returnedQty?: number; damagedQty?: number }>;
   documentIds: string[];
 }
 
 export interface DeliveryRecord {
   id: string;
   businessId: string;
+  branchId?: string | null;
+  partyId?: string | null;
   documentId: string;
   vanLoadId?: string | null;
   vehicleId?: string | null;
@@ -558,6 +604,10 @@ export interface DeliveryRecord {
   collectedCash: number;
   collectedCheque: number;
   collectedUpi: number;
+  receiptId?: string | null;
+  chequeId?: string | null;
+  settlementStatus?: string;
+  idempotencyKey?: string | null;
   podNote?: string | null;
   failureReason?: string | null;
 }

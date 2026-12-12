@@ -8,7 +8,7 @@ import { formatPaise } from '@bizledger/shared';
 import { Plus, Receipt, Search, X, CheckCircle2, ArrowDownLeft, Ban } from 'lucide-react';
 
 export default function ReceiptsPage() {
-  const { hasPermission } = useAuth();
+  const { business, hasPermission } = useAuth();
   const [receipts, setReceipts] = useState<any[]>([]);
   const [customers, setCustomers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -44,7 +44,7 @@ export default function ReceiptsPage() {
   useEffect(() => {
     fetchReceipts();
     fetchCustomers();
-  }, []);
+  }, [business?.id]);
 
   const handleCreateReceipt = async (e: React.FormEvent) => {
     e.preventDefault();

@@ -2,11 +2,13 @@
 
 import React, { useEffect, useState } from 'react';
 import { AppShell } from '@/components/layout/AppShell';
+import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
 import { formatPaise } from '@bizledger/shared';
 import { Boxes, Plus, ScanBarcode, ShieldAlert, ClipboardCheck, Clock } from 'lucide-react';
 
 export default function InventoryOpsPage() {
+  const { business } = useAuth();
   const [tab, setTab] = useState<'batches' | 'uom' | 'count' | 'quarantine' | 'ageing'>('batches');
   const [batches, setBatches] = useState<any[]>([]);
   const [conversions, setConversions] = useState<any[]>([]);
@@ -49,14 +51,15 @@ export default function InventoryOpsPage() {
       setStockCounts(scRes.stockCounts || []);
       setQuarantineLogs(qRes.logs || []);
       setAgeing(aRes || { rows: [], grandValuation: 0 });
-      setItems(iRes.items || []);
-      if (!itemId && iRes.items?.[0]) setItemId(iRes.items[0].id);
+      const iList = iRes.items || [];
+      setItems(iList);
+      if (iList[0] && (!itemId || !iList.some((i: any) => i.id === itemId))) setItemId(iList[0].id);
     } catch (e: any) {
       setMsg({ type: 'err', text: e?.message || 'Failed to load inventory operations' });
     }
   };
 
-  useEffect(() => { loadAll(); }, []);
+  useEffect(() => { loadAll(); }, [business?.id]);
 
   const handleBarcodeLookup = async (e: React.FormEvent) => {
     e.preventDefault();

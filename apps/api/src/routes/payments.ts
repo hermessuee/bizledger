@@ -81,12 +81,13 @@ payments.post(
         403
       );
     }
+    const partyLookup = data.partyId ? memoryStore.parties.find((p) => p.id === data.partyId) : null;
     const targetBusinessId =
       isSuperAdmin && (body.businessId || body.targetBusinessId)
         ? body.businessId || body.targetBusinessId
         : businessId !== 'all'
           ? businessId
-          : memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111';
+          : partyLookup?.businessId || memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111';
 
     // Period locking check
     const lockedUntil = memoryStore.isDateLocked(targetBusinessId, data.payDate);

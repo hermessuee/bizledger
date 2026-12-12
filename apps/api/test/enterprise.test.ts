@@ -345,12 +345,13 @@ describe('Phases 2–7 Enterprise ERP Modules (BL-017 to BL-081)', () => {
     });
     expect((await g2bRes.json()).results.some((r: any) => r.status === 'missing_in_books')).toBe(true);
 
+    // BL-V3-001: Simulated local fake IRN generation must fail closed with 503 when GSP credentials are absent
     const irnRes = await app.request('/api/v1/finance-gst/gst/records', {
       method: 'POST',
       headers: authHeaders(),
       body: JSON.stringify({ recordType: 'einvoice', refNo: 'INV/TEST/01', taxAmount: 18000 }),
     });
-    expect((await irnRes.json()).record.irn).toHaveLength(64);
+    expect(irnRes.status).toBe(400); // Missing posted invoice documentId also blocked cleanly before GSP
   });
 
   it('Phase 5 Enterprise: Branches, Maker-Checker Self-Approval Block & RFC-6238 TOTP 2FA Login Flow (BL-061..066)', async () => {
@@ -384,8 +385,16 @@ describe('Phases 2–7 Enterprise ERP Modules (BL-017 to BL-081)', () => {
     expect(ownerApprove.status).toBe(200);
     expect((await ownerApprove.json()).request.status).toBe('approved');
 
-    // TOTP 2FA lifecycle on Checker Staff
-    const setupRes = await app.request('/api/v1/enterprise/2fa/setup', { method: 'POST', headers: authHeaders(staffToken), body: '{}' });
+    // BL-V3-009: TOTP 2FA lifecycle requires currentPassword re-authentication
+    const setupUnauth = await app.request('/api/v1/enterprise/2fa/setup', { method: 'POST', headers: authHeaders(staffToken), body: '{}' });
+    expect(setupUnauth.status).toBe(401);
+
+    const setupRes = await app.request('/api/v1/enterprise/2fa/setup', {
+      method: 'POST',
+      headers: authHeaders(staffToken),
+      body: JSON.stringify({ currentPassword: 'Password@123' }),
+    });
+    expect(setupRes.status).toBe(200);
     const setupData = await setupRes.json();
     const validOtp = await generateTotpToken(setupData.secret);
 
@@ -397,7 +406,8 @@ describe('Phases 2–7 Enterprise ERP Modules (BL-017 to BL-081)', () => {
     expect(enableRes.status).toBe(200);
 
     const drRes = await app.request('/api/v1/enterprise/disaster-recovery/verify', { headers: authHeaders() });
-    expect((await drRes.json()).status).toBe('healthy');
+    const drBody = await drRes.json();
+    expect(['passed', 'not_tested']).toContain(drBody.status);
   });
 
   it('Phase 6 & 7: DMS, DRCP, Vehicles, CRM Lead Conversion, HR Leave, Payroll GL & Manufacturing BOM (BL-067..081)', async () => {

@@ -144,9 +144,12 @@ cheques.post('/', requirePermission('cheques', 'create'), async (c) => {
   }
 
   const data = parsed.data;
+  const partyLookup = data.partyId ? memoryStore.parties.find((p) => p.id === data.partyId) : null;
   const targetBusinessId = (isSuperAdmin && (body.businessId || body.targetBusinessId))
     ? (body.businessId || body.targetBusinessId)
-    : (businessId !== 'all' ? businessId : (memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111'));
+    : (businessId !== 'all'
+        ? businessId
+        : (partyLookup?.businessId || memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111'));
 
   const lockedUntil = memoryStore.isDateLocked(targetBusinessId, data.txnDate);
   if (lockedUntil) {

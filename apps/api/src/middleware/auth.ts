@@ -85,6 +85,7 @@ export const authMiddleware: MiddlewareHandler<AppContext> = async (c, next) => 
   c.set('user', {
     id: user.id,
     businessId: activeBusinessId,
+    branchId: user.branchId || null,
     businessName: currentBiz?.name || 'Hermes ERP',
     name: user.name,
     email: user.email,
@@ -92,6 +93,7 @@ export const authMiddleware: MiddlewareHandler<AppContext> = async (c, next) => 
     role: user.role,
     isActive: user.isActive,
     mustChangePassword: user.mustChangePassword,
+    totpEnabled: Boolean(user.totpEnabled),
     permissions: user.permissions,
   });
   c.set('businessId', activeBusinessId);

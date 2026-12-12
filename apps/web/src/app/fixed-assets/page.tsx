@@ -2,11 +2,13 @@
 
 import React, { useEffect, useState } from 'react';
 import { AppShell } from '@/components/layout/AppShell';
+import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
 import { formatPaise } from '@bizledger/shared';
 import { Building, ArrowLeftRight, Play, CheckCircle2 } from 'lucide-react';
 
 export default function FixedAssetsFinancePage() {
+  const { business } = useAuth();
   const [tab, setTab] = useState<'assets' | 'contra' | 'cost_centres' | 'budgets' | 'recurring' | 'expenses'>('assets');
   const [assets, setAssets] = useState<any[]>([]);
   const [costCentres, setCostCentres] = useState<any[]>([]);
@@ -59,15 +61,17 @@ export default function FixedAssetsFinancePage() {
       setClaims(cl.claims || []);
       const accs = acc.accounts || [];
       setAccounts(accs);
-      if (!fromAcc && accs[0]) setFromAcc(accs[0].id);
-      if (!toAcc && accs[1]) setToAcc(accs[1].id);
-      if (!bAccId && accs[0]) setBAccId(accs[0].id);
+      if (accs[0] && (!fromAcc || !accs.some((a: any) => a.id === fromAcc))) setFromAcc(accs[0].id);
+      const fromObj = accs.find((a: any) => a.id === fromAcc) || accs[0];
+      const sameBizAccs = fromObj ? accs.filter((a: any) => a.businessId === fromObj.businessId && a.id !== fromObj.id) : accs;
+      if (sameBizAccs[0] && (!toAcc || !sameBizAccs.some((a: any) => a.id === toAcc))) setToAcc(sameBizAccs[0].id);
+      if (accs[0] && (!bAccId || !accs.some((a: any) => a.id === bAccId))) setBAccId(accs[0].id);
     } catch (e: any) {
       setMsg({ type: 'err', text: e?.message || 'Failed to load finance & fixed assets' });
     }
   };
 
-  useEffect(() => { loadAll(); }, []);
+  useEffect(() => { loadAll(); }, [business?.id]);
 
   const addAsset = async (e: React.FormEvent) => {
     e.preventDefault();

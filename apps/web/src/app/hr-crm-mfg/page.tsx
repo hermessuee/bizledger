@@ -2,11 +2,13 @@
 
 import React, { useEffect, useState } from 'react';
 import { AppShell } from '@/components/layout/AppShell';
+import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
 import { formatPaise } from '@bizledger/shared';
 import { Briefcase, UserPlus, CalendarCheck, Wallet, Factory } from 'lucide-react';
 
 export default function HrCrmManufacturingPage() {
+  const { business } = useAuth();
   const [tab, setTab] = useState<'crm' | 'employees' | 'leaves' | 'payroll' | 'mfg'>('crm');
   const [leads, setLeads] = useState<any[]>([]);
   const [employees, setEmployees] = useState<any[]>([]);
@@ -53,16 +55,19 @@ export default function HrCrmManufacturingPage() {
       setProdOrders(poRes.orders || []);
       const itList = iRes.items || [];
       setItems(itList);
-      if (!selEmp && eRes.employees?.[0]) setSelEmp(eRes.employees[0].id);
-      if (!finItemId && itList[0]) setFinItemId(itList[0].id);
-      if (!rawItemId && itList[1]) setRawItemId(itList[1].id);
-      else if (!rawItemId && itList[0]) setRawItemId(itList[0].id);
+      const empList = eRes.employees || [];
+      if (empList[0] && (!selEmp || !empList.some((e: any) => e.id === selEmp))) setSelEmp(empList[0].id);
+      if (itList[0] && (!finItemId || !itList.some((i: any) => i.id === finItemId))) setFinItemId(itList[0].id);
+      const finObj = itList.find((i: any) => i.id === finItemId) || itList[0];
+      const sameBizItems = finObj ? itList.filter((i: any) => i.businessId === finObj.businessId) : itList;
+      if (sameBizItems[1] && (!rawItemId || !sameBizItems.some((i: any) => i.id === rawItemId))) setRawItemId(sameBizItems[1].id);
+      else if (sameBizItems[0] && (!rawItemId || !sameBizItems.some((i: any) => i.id === rawItemId))) setRawItemId(sameBizItems[0].id);
     } catch (e: any) {
       setMsg({ type: 'err', text: e?.message || 'Failed to load CRM/HR/Manufacturing data' });
     }
   };
 
-  useEffect(() => { loadAll(); }, []);
+  useEffect(() => { loadAll(); }, [business?.id]);
 
   const addLead = async (e: React.FormEvent) => {
     e.preventDefault();

@@ -1,18 +1,110 @@
 import { memoryStore } from './store';
-import { upsertDocCounterRel, upsertAccountRel, upsertItemWarehouseStockRel, upsertWarehouseRel, insertStockMovementRel, upsertItemRel } from './db-relational';
+import { allocateNextDocNoRel, upsertAccountRel, upsertItemWarehouseStockRel, upsertWarehouseRel, insertStockMovementRel, upsertItemRel } from './db-relational';
 import { upsertItemBatchRel } from './db-enterprise';
 import { PoolClient } from '@neondatabase/serverless';
 import { OrderLineItem, Warehouse } from '@bizledger/shared';
+import { getJwtSecret } from './jwt';
 
-export function resolveEffectiveBusinessId(c: any): string {
+const entityLockChains = new Map<string, Promise<void>>();
+
+export async function withEntityLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = entityLockChains.get(key) || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const nextChain = previous.then(() => gate, () => gate);
+  entityLockChains.set(key, nextChain);
+  await previous.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (entityLockChains.get(key) === nextChain) {
+      entityLockChains.delete(key);
+    }
+  }
+}
+
+export function resolveEffectiveBusinessId(
+  c: any,
+  body?: {
+    businessId?: string | null;
+    targetBusinessId?: string | null;
+    partyId?: string | null;
+    itemId?: string | null;
+    lines?: Array<{ itemId?: string | null }>;
+    accountId?: string | null;
+    fromAccountId?: string | null;
+    bomId?: string | null;
+    employeeId?: string | null;
+    routeId?: string | null;
+    vehicleId?: string | null;
+    warehouseId?: string | null;
+    documentId?: string | null;
+    sourceDocId?: string | null;
+    finishedItemId?: string | null;
+  }
+): string {
   const bizId = c.get('businessId');
   const user = c.get('user');
   const queryBiz = c.req.query('businessId');
-  if (user?.role === 'super_admin' && queryBiz && queryBiz !== 'all') {
-    return queryBiz;
-  }
-  if (user?.role === 'super_admin' && (!bizId || bizId === 'all' || bizId === '00000000-0000-0000-0000-000000000000')) {
-    return memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111';
+  const explicitBodyBiz = body?.businessId || body?.targetBusinessId;
+
+  if (user?.role === 'super_admin') {
+    if (queryBiz && queryBiz !== 'all' && queryBiz !== '00000000-0000-0000-0000-000000000000') {
+      return queryBiz;
+    }
+    if (explicitBodyBiz && explicitBodyBiz !== 'all' && explicitBodyBiz !== '00000000-0000-0000-0000-000000000000') {
+      return explicitBodyBiz;
+    }
+    if (!bizId || bizId === 'all' || bizId === '00000000-0000-0000-0000-000000000000') {
+      // Infer distributor cleanly from referenced domain entity in Global Master View
+      if (body?.partyId) {
+        const p = memoryStore.parties.find((x) => x.id === body.partyId);
+        if (p) return p.businessId;
+      }
+      const refItemId = body?.itemId || body?.finishedItemId || body?.lines?.find((l) => l.itemId)?.itemId;
+      if (refItemId) {
+        const it = memoryStore.items.find((x) => x.id === refItemId);
+        if (it) return it.businessId;
+      }
+      const refAccId = body?.accountId || body?.fromAccountId;
+      if (refAccId) {
+        const acc = memoryStore.accounts.find((x) => x.id === refAccId);
+        if (acc) return acc.businessId;
+      }
+      if (body?.bomId) {
+        const b = memoryStore.enterprise.manufacturingBoms.find((x) => x.id === body.bomId);
+        if (b) return b.businessId;
+      }
+      if (body?.employeeId) {
+        const emp = memoryStore.enterprise.employees.find((x) => x.id === body.employeeId);
+        if (emp) return emp.businessId;
+      }
+      if (body?.routeId) {
+        const r = memoryStore.enterprise.routes.find((x) => x.id === body.routeId);
+        if (r) return r.businessId;
+      }
+      if (body?.vehicleId) {
+        const v = memoryStore.enterprise.vehicles.find((x) => x.id === body.vehicleId);
+        if (v) return v.businessId;
+      }
+      if (body?.warehouseId) {
+        const w = memoryStore.warehouses.find((x) => x.id === body.warehouseId);
+        if (w) return w.businessId;
+      }
+      if (body?.documentId) {
+        const d = memoryStore.documents.find((x) => x.id === body.documentId);
+        if (d) return d.businessId;
+      }
+      if (body?.sourceDocId) {
+        const sd = memoryStore.enterprise.salesDocuments.find((x) => x.id === body.sourceDocId)
+          || memoryStore.enterprise.purchaseDocuments.find((x) => x.id === body.sourceDocId);
+        if (sd) return sd.businessId;
+      }
+      return memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111';
+    }
   }
   return bizId;
 }
@@ -28,20 +120,61 @@ export function isGlobalSuperAdmin(c: any): boolean {
   );
 }
 
+export function isBranchRestrictedUser(user: any): boolean {
+  return Boolean(user?.branchId && user.role !== 'owner' && user.role !== 'super_admin');
+}
+
+export function resolveEffectiveBranchId(
+  c: any,
+  requestedBranchId?: string | null
+): string | null {
+  const user = c.get('user');
+  const queryBranch = c.req.query('branchId');
+  const candidate = requestedBranchId || queryBranch || null;
+
+  if (isBranchRestrictedUser(user)) {
+    if (candidate && candidate !== user.branchId) {
+      const err: any = new Error('Cross-branch access denied for branch-scoped user.');
+      err.status = 403;
+      err.code = 'BRANCH_ACCESS_DENIED';
+      throw err;
+    }
+    return user.branchId;
+  }
+
+  return candidate;
+}
+
+export function assertBranchAccess(c: any, entityBranchId?: string | null) {
+  const user = c.get('user');
+  if (isBranchRestrictedUser(user)) {
+    if (!entityBranchId || entityBranchId !== user.branchId) {
+      const err: any = new Error('Cross-branch access denied: record belongs to a different or unassigned branch.');
+      err.status = 403;
+      err.code = 'BRANCH_ACCESS_DENIED';
+      throw err;
+    }
+  }
+}
+
 export function filterByTenantAndBranch<T extends { businessId: string; branchId?: string | null }>(
   items: T[],
-  c: any
+  c: any,
+  options?: { allowUnassignedBranch?: boolean }
 ): T[] {
   const user = c.get('user');
   const isAll = isGlobalSuperAdmin(c);
   const bizId = resolveEffectiveBusinessId(c);
-  const branchFilter = c.req.query('branchId');
+  const branchFilter = resolveEffectiveBranchId(c);
   let list = isAll ? items : items.filter((i) => i.businessId === bizId);
-  if (branchFilter) {
+  if (isBranchRestrictedUser(user)) {
+    list = list.filter((i) =>
+      options?.allowUnassignedBranch
+        ? !i.branchId || i.branchId === user.branchId
+        : i.branchId === user.branchId
+    );
+  } else if (branchFilter) {
     list = list.filter((i) => i.branchId === branchFilter);
-  } else if (user?.branchId && user.role !== 'owner' && user.role !== 'super_admin') {
-    // Enforce branch scoping when non-owner user is pinned to a specific branch
-    list = list.filter((i) => !i.branchId || i.branchId === user.branchId);
   }
   return list;
 }
@@ -52,24 +185,14 @@ export async function allocateEntDocNo(
   dateStr: string,
   client: PoolClient | null
 ): Promise<string> {
-  const fy = memoryStore.getFinancialYear(dateStr);
+  const fy = memoryStore.getCompanyFinancialYear(businessId, dateStr);
   const docTypeKey = `ent_${prefix.toLowerCase()}`;
   const memKey = `${businessId}_${docTypeKey}_${fy}`;
   let seq = (memoryStore.docCounters[memKey] || 0) + 1;
   if (client) {
-    const res = await client.query(
-      `INSERT INTO doc_counters (business_id, doc_type, fy, last_seq)
-       VALUES ($1, $2, $3, 1)
-       ON CONFLICT (business_id, doc_type, fy) DO UPDATE SET last_seq = doc_counters.last_seq + 1
-       RETURNING last_seq`,
-      [businessId, docTypeKey, fy]
-    );
-    seq = Number(res.rows[0]?.last_seq || seq);
+    seq = await allocateNextDocNoRel(client, businessId, docTypeKey, fy);
   }
   memoryStore.docCounters[memKey] = seq;
-  if (client) {
-    await upsertDocCounterRel(client, businessId, docTypeKey, fy, seq);
-  }
   return `${prefix}/${fy}/${String(seq).padStart(4, '0')}`;
 }
 
@@ -161,13 +284,13 @@ export async function adjustStockAndBatch(params: {
     businessId,
     itemId,
     warehouseId: wh.id,
-    documentId: refId,
+    documentId: null,
     movementType: (deltaQty >= 0 ? 'adjustment' : 'sale') as 'adjustment' | 'sale',
     qtyDelta: deltaQty,
     unitCost: params.unitCost ?? item.purchasePrice ?? 0,
     balanceAfter: item.stockQty,
     movementDate: new Date().toISOString().split('T')[0],
-    reference: notes || refType,
+    reference: notes || `${refType}:${refId}`,
     createdAt: new Date().toISOString(),
   };
   memoryStore.stockMovements.push(mv);
@@ -378,13 +501,117 @@ export async function generateTotpToken(secretBase32: string, timestampMs = Date
   return String(code % 1000000).padStart(6, '0');
 }
 
-export async function verifyTotpCode(secretBase32: string, code: string): Promise<boolean> {
+export async function verifyTotpWithStep(
+  secretBase32: string,
+  code: string,
+  lastUsedStep?: number | null
+): Promise<{ valid: boolean; matchedStep?: number; replayed?: boolean }> {
   const clean = (code || '').trim();
-  if (!/^\d{6}$/.test(clean)) return false;
+  if (!/^\d{6}$/.test(clean)) return { valid: false };
   const now = Date.now();
+  const baseStep = Math.floor(now / 30000);
   for (const skew of [-1, 0, 1]) {
-    const expected = await generateTotpToken(secretBase32, now + skew * 30000);
-    if (expected === clean) return true;
+    const step = baseStep + skew;
+    const expected = await generateTotpToken(secretBase32, step * 30000);
+    if (expected === clean) {
+      if (lastUsedStep !== null && lastUsedStep !== undefined && step <= lastUsedStep) {
+        return { valid: false, matchedStep: step, replayed: true };
+      }
+      return { valid: true, matchedStep: step };
+    }
   }
-  return false;
+  return { valid: false };
+}
+
+export async function verifyTotpCode(secretBase32: string, code: string): Promise<boolean> {
+  const res = await verifyTotpWithStep(secretBase32, code);
+  return res.valid;
+}
+
+async function getTotpAesKey(env?: any): Promise<CryptoKey> {
+  const rawKeyMaterial =
+    env?.TOTP_ENCRYPTION_KEY ||
+    (typeof process !== 'undefined' ? process.env?.TOTP_ENCRYPTION_KEY : undefined) ||
+    getJwtSecret(env);
+  const encoded = new TextEncoder().encode(`bizledger-totp-v1:${rawKeyMaterial}`);
+  const digest = await crypto.subtle.digest('SHA-256', encoded);
+  return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+export async function encryptTotpSecret(secret: string, env?: any): Promise<string> {
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const key = await getTotpAesKey(env);
+  const cipher = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: iv.buffer.slice(iv.byteOffset, iv.byteOffset + iv.byteLength) as ArrayBuffer },
+      key,
+      new TextEncoder().encode(secret)
+    )
+  );
+  return `enc:v1:${bytesToBase64(iv)}:${bytesToBase64(cipher)}`;
+}
+
+export async function decryptTotpSecret(stored: string, env?: any): Promise<string> {
+  if (!stored) return '';
+  if (!stored.startsWith('enc:v1:')) {
+    // Legacy plaintext secret support for backward compatibility
+    return stored;
+  }
+  const parts = stored.split(':');
+  if (parts.length !== 4) throw new Error('Malformed encrypted TOTP secret');
+  const iv = base64ToBytes(parts[2]);
+  const cipher = base64ToBytes(parts[3]);
+  const key = await getTotpAesKey(env);
+  const plain = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: iv.buffer.slice(iv.byteOffset, iv.byteOffset + iv.byteLength) as ArrayBuffer },
+    key,
+    cipher.buffer.slice(cipher.byteOffset, cipher.byteOffset + cipher.byteLength) as ArrayBuffer
+  );
+  return new TextDecoder().decode(plain);
+}
+
+export function generateRecoveryCodes(count = 8): string[] {
+  const codes: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const buf = new Uint8Array(6);
+    crypto.getRandomValues(buf);
+    const hex = Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+    codes.push(`${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}`);
+  }
+  return codes;
+}
+
+export async function hashRecoveryCode(code: string): Promise<string> {
+  const clean = (code || '').trim().toUpperCase();
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(clean));
+  const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  return `sha256:${hex}`;
+}
+
+export async function matchAndConsumeRecoveryCode(
+  storedCodes: string[] | undefined,
+  candidate: string
+): Promise<{ matched: boolean; remainingCodes: string[] }> {
+  const codes = Array.isArray(storedCodes) ? storedCodes : [];
+  const clean = (candidate || '').trim().toUpperCase();
+  if (!clean || codes.length === 0) return { matched: false, remainingCodes: codes };
+  const candidateHash = await hashRecoveryCode(clean);
+  const idx = codes.findIndex((entry) => entry === candidateHash || entry === clean);
+  if (idx === -1) return { matched: false, remainingCodes: codes };
+  const remainingCodes = [...codes.slice(0, idx), ...codes.slice(idx + 1)];
+  return { matched: true, remainingCodes };
 }

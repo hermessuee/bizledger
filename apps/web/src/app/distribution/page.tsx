@@ -2,11 +2,13 @@
 
 import React, { useEffect, useState } from 'react';
 import { AppShell } from '@/components/layout/AppShell';
+import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
 import { formatPaise } from '@bizledger/shared';
 import { Truck, Users, MapPin, Navigation, TrendingUp } from 'lucide-react';
 
 export default function DistributionDmsPage() {
+  const { business } = useAuth();
   const [tab, setTab] = useState<'kpi' | 'dse' | 'routes' | 'drcp' | 'fleet'>('kpi');
   const [kpi, setKpi] = useState<any>(null);
   const [dses, setDses] = useState<any[]>([]);
@@ -51,15 +53,18 @@ export default function DistributionDmsPage() {
       setVanLoads(vlRes.vanLoads || []);
       setDeliveries(dlRes);
       setCustomers(cRes.parties || []);
-      if (!selDse && dRes.dses?.[0]) setSelDse(dRes.dses[0].id);
-      if (!selRoute && rRes.routes?.[0]) setSelRoute(rRes.routes[0].id);
-      if (!selCust && cRes.parties?.[0]) setSelCust(cRes.parties[0].id);
+      const dList = dRes.dses || [];
+      const rList = rRes.routes || [];
+      const cList = cRes.parties || [];
+      if (dList[0] && (!selDse || !dList.some((d: any) => d.id === selDse))) setSelDse(dList[0].id);
+      if (rList[0] && (!selRoute || !rList.some((r: any) => r.id === selRoute))) setSelRoute(rList[0].id);
+      if (cList[0] && (!selCust || !cList.some((c: any) => c.id === selCust))) setSelCust(cList[0].id);
     } catch (e: any) {
       setMsg({ type: 'err', text: e?.message || 'Failed to load DMS data' });
     }
   };
 
-  useEffect(() => { loadAll(); }, []);
+  useEffect(() => { loadAll(); }, [business?.id]);
 
   const addDse = async (e: React.FormEvent) => {
     e.preventDefault();

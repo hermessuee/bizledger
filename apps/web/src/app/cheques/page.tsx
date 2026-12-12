@@ -72,7 +72,7 @@ export default function ChequesPage() {
   useEffect(() => {
     fetchCheques();
     fetchParties();
-  }, []);
+  }, [business?.id]);
 
   const handleCreateCheque = async (e: React.FormEvent) => {
     e.preventDefault();

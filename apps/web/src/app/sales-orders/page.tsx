@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { AppShell } from '@/components/layout/AppShell';
+import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
 import { formatPaise } from '@bizledger/shared';
 import { ClipboardList, Plus, CheckCircle2, Lock, ArrowRightCircle, Tag, Gift, BarChart2 } from 'lucide-react';
@@ -9,6 +10,7 @@ import { ClipboardList, Plus, CheckCircle2, Lock, ArrowRightCircle, Tag, Gift, B
 type Tab = 'orders' | 'pending' | 'pricing' | 'promos';
 
 export default function SalesOrdersPage() {
+  const { business } = useAuth();
   const [tab, setTab] = useState<Tab>('orders');
   const [kindFilter, setKindFilter] = useState<string>('sales_order');
   const [docs, setDocs] = useState<any[]>([]);
@@ -53,8 +55,16 @@ export default function SalesOrdersPage() {
       setPromos(prRes.promoSchemes || []);
       setCustomers(custRes.parties || []);
       setItems(itemRes.items || []);
-      if (!partyId && custRes.parties?.[0]) setPartyId(custRes.parties[0].id);
-      if (!itemId && itemRes.items?.[0]) setItemId(itemRes.items[0].id);
+      const cList = custRes.parties || [];
+      const iList = itemRes.items || [];
+      const chosenCust = cList.find((c: any) => c.id === partyId) || cList[0];
+      if (chosenCust && (!partyId || !cList.some((c: any) => c.id === partyId))) {
+        setPartyId(chosenCust.id);
+      }
+      const compatItems = chosenCust ? iList.filter((i: any) => i.businessId === chosenCust.businessId) : iList;
+      if (compatItems[0] && (!itemId || !compatItems.some((i: any) => i.id === itemId))) {
+        setItemId(compatItems[0].id);
+      }
     } catch (e: any) {
       setMsg({ type: 'err', text: e?.message || 'Failed to load sales operations' });
     } finally {
@@ -62,7 +72,21 @@ export default function SalesOrdersPage() {
     }
   };
 
-  useEffect(() => { loadAll(); }, [kindFilter]);
+  useEffect(() => { loadAll(); }, [kindFilter, business?.id]);
+
+  const selectedCustObj = customers.find((c) => c.id === partyId);
+  const filteredItems = selectedCustObj ? items.filter((it) => it.businessId === selectedCustObj.businessId) : items;
+
+  const handleCustomerChange = (nextPartyId: string) => {
+    setPartyId(nextPartyId);
+    const cObj = customers.find((c) => c.id === nextPartyId);
+    if (cObj) {
+      const compat = items.filter((it) => it.businessId === cObj.businessId);
+      if (compat[0] && !compat.some((it) => it.id === itemId)) {
+        setItemId(compat[0].id);
+      }
+    }
+  };
 
   const handleCreateDoc = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -174,14 +198,14 @@ export default function SalesOrdersPage() {
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">Customer</label>
-                <select value={partyId} onChange={(e) => setPartyId(e.target.value)} className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-sm" required>
-                  {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                <select value={partyId} onChange={(e) => handleCustomerChange(e.target.value)} className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-sm" required>
+                  {customers.map((c) => <option key={c.id} value={c.id}>{c.name}{c.distributorName && business?.id === 'all' ? ` (${c.distributorName})` : ''}</option>)}
                 </select>
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">Item</label>
                 <select value={itemId} onChange={(e) => setItemId(e.target.value)} className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-sm" required>
-                  {items.map((it) => <option key={it.id} value={it.id}>{it.name}</option>)}
+                  {filteredItems.map((it) => <option key={it.id} value={it.id}>{it.name}</option>)}
                 </select>
               </div>
               <div>

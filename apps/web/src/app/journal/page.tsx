@@ -8,7 +8,7 @@ import { formatPaise } from '@bizledger/shared';
 import { Plus, BookOpen, Trash2, X, CheckCircle } from 'lucide-react';
 
 export default function JournalPage() {
-  const { hasPermission } = useAuth();
+  const { business, hasPermission } = useAuth();
   const [entries, setEntries] = useState<any[]>([]);
   const [accounts, setAccounts] = useState<any[]>([]);
   const [parties, setParties] = useState<any[]>([]);
@@ -48,7 +48,7 @@ export default function JournalPage() {
   useEffect(() => {
     fetchEntries();
     fetchMasters();
-  }, []);
+  }, [business?.id]);
 
   const totalDebitPaise = lines.reduce(
     (acc, l) => acc + Math.round((Number(l.debitRupees) || 0) * 100),

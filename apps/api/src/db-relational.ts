@@ -47,15 +47,18 @@ export async function withTransaction<T>(
   }
 }
 
-export async function ensureSyncTable(pool: Pool): Promise<void> {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS store_sync_state (
-      key TEXT PRIMARY KEY,
-      revision BIGINT NOT NULL DEFAULT 1,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-    )
-  `);
-  await pool.query(`
+export async function ensureSyncTable(poolOrClient: Pool | PoolClient): Promise<void> {
+  const existsRes = await poolOrClient.query(`SELECT to_regclass('public.store_sync_state') IS NOT NULL AS ok`);
+  if (!existsRes.rows[0]?.ok) {
+    await poolOrClient.query(`
+      CREATE TABLE IF NOT EXISTS store_sync_state (
+        key TEXT PRIMARY KEY,
+        revision BIGINT NOT NULL DEFAULT 1,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `);
+  }
+  await poolOrClient.query(`
     INSERT INTO store_sync_state (key, revision, updated_at)
     VALUES ('main', 1, now())
     ON CONFLICT (key) DO NOTHING
@@ -72,66 +75,62 @@ export async function getDbRevision(pool: Pool): Promise<number> {
 }
 
 export async function loadRelationalSnapshot(pool: Pool) {
-  await ensureSyncTable(pool);
+  const client = await pool.connect();
+  try {
+    await ensureSyncTable(client);
 
-  // Check if relational schema 002 columns are present
-  const colCheck = await pool.query(`
-    SELECT 1 FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = 'businesses' AND column_name = 'locked_until_date'
-  `);
-  if (colCheck.rows.length === 0) {
-    return null; // Migration 002 hasn't been applied on this DB yet
+    // Check if relational schema 002 columns are present
+    const colCheck = await client.query(`
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'businesses' AND column_name = 'locked_until_date'
+    `);
+    if (colCheck.rows.length === 0) {
+      return null; // Migration 002 hasn't been applied on this DB yet
+    }
+
+    const whCheck = await client.query(`SELECT to_regclass('public.warehouses') IS NOT NULL AS exists`);
+    const hasPhase2 = Boolean(whCheck.rows[0]?.exists);
+
+    const revRes = await client.query(`SELECT revision FROM store_sync_state WHERE key = 'main'`);
+    const bizRes = await client.query(`SELECT * FROM businesses ORDER BY created_at ASC`);
+    if (bizRes.rows.length === 0) {
+      return null;
+    }
+
+    const userRes = await client.query(`SELECT * FROM users ORDER BY created_at ASC`);
+    const acctRes = await client.query(`SELECT * FROM accounts ORDER BY code ASC`);
+    const partyRes = await client.query(`SELECT * FROM parties ORDER BY name ASC`);
+    const itemRes = await client.query(`SELECT * FROM items ORDER BY name ASC`);
+    const jeRes = await client.query(`SELECT * FROM journal_entries ORDER BY created_at ASC`);
+    const jlRes = await client.query(`SELECT * FROM journal_lines`);
+    const docRes = await client.query(`SELECT * FROM documents ORDER BY doc_date ASC, doc_no ASC`);
+    const dlRes = await client.query(`SELECT * FROM document_lines`);
+    const chqRes = await client.query(`SELECT * FROM cheques ORDER BY created_at ASC`);
+    const payRes = await client.query(`SELECT * FROM payments_received_paid ORDER BY pay_date ASC`);
+    const allocRes = await client.query(`SELECT * FROM payment_allocations`);
+    const stockRes = await client.query(`SELECT * FROM stock_movements ORDER BY created_at DESC LIMIT 5000`);
+    const bankStmtRes = await client.query(`SELECT * FROM bank_statement_lines ORDER BY txn_date DESC, created_at DESC LIMIT 5000`);
+    const counterRes = await client.query(`SELECT * FROM doc_counters`);
+    const auditRes = await client.query(`SELECT * FROM audit_log ORDER BY id DESC LIMIT 5000`);
+    const whRes = hasPhase2 ? await client.query(`SELECT * FROM warehouses ORDER BY is_default DESC, name ASC`) : { rows: [] as any[] };
+    const iwsRes = hasPhase2 ? await client.query(`SELECT * FROM item_warehouse_stock`) : { rows: [] as any[] };
+
+    return buildRelationalSnapshot({
+      revRes, bizRes, userRes, acctRes, partyRes, itemRes, jeRes, jlRes,
+      docRes, dlRes, chqRes, payRes, allocRes, stockRes, bankStmtRes,
+      counterRes, auditRes, whRes, iwsRes,
+    });
+  } finally {
+    client.release();
   }
+}
 
-  const whCheck = await pool.query(`SELECT to_regclass('public.warehouses') IS NOT NULL AS exists`);
-  const hasPhase2 = Boolean(whCheck.rows[0]?.exists);
-
-  const [
-    revRes,
-    bizRes,
-    userRes,
-    acctRes,
-    partyRes,
-    itemRes,
-    jeRes,
-    jlRes,
-    docRes,
-    dlRes,
-    chqRes,
-    payRes,
-    allocRes,
-    stockRes,
-    bankStmtRes,
-    counterRes,
-    auditRes,
-    whRes,
-    iwsRes,
-  ] = await Promise.all([
-    pool.query(`SELECT revision FROM store_sync_state WHERE key = 'main'`),
-    pool.query(`SELECT * FROM businesses ORDER BY created_at ASC`),
-    pool.query(`SELECT * FROM users ORDER BY created_at ASC`),
-    pool.query(`SELECT * FROM accounts ORDER BY code ASC`),
-    pool.query(`SELECT * FROM parties ORDER BY name ASC`),
-    pool.query(`SELECT * FROM items ORDER BY name ASC`),
-    pool.query(`SELECT * FROM journal_entries ORDER BY created_at ASC`),
-    pool.query(`SELECT * FROM journal_lines`),
-    pool.query(`SELECT * FROM documents ORDER BY doc_date ASC, doc_no ASC`),
-    pool.query(`SELECT * FROM document_lines`),
-    pool.query(`SELECT * FROM cheques ORDER BY created_at ASC`),
-    pool.query(`SELECT * FROM payments_received_paid ORDER BY pay_date ASC`),
-    pool.query(`SELECT * FROM payment_allocations`),
-    pool.query(`SELECT * FROM stock_movements ORDER BY created_at DESC LIMIT 5000`),
-    pool.query(`SELECT * FROM bank_statement_lines ORDER BY txn_date DESC, created_at DESC LIMIT 5000`),
-    pool.query(`SELECT * FROM doc_counters`),
-    pool.query(`SELECT * FROM audit_log ORDER BY id DESC LIMIT 5000`),
-    hasPhase2 ? pool.query(`SELECT * FROM warehouses ORDER BY is_default DESC, name ASC`) : Promise.resolve({ rows: [] as any[] }),
-    hasPhase2 ? pool.query(`SELECT * FROM item_warehouse_stock`) : Promise.resolve({ rows: [] as any[] }),
-  ]);
-
-  // If businesses table is empty, fall back to initial seed hydration
-  if (bizRes.rows.length === 0) {
-    return null;
-  }
+function buildRelationalSnapshot(resMap: Record<string, { rows: any[] }>) {
+  const {
+    revRes, bizRes, userRes, acctRes, partyRes, itemRes, jeRes, jlRes,
+    docRes, dlRes, chqRes, payRes, allocRes, stockRes, bankStmtRes,
+    counterRes, auditRes, whRes, iwsRes,
+  } = resMap;
 
   const allPerms: any = {};
   for (const key of MENU_KEYS) {
@@ -164,7 +163,6 @@ export async function loadRelationalSnapshot(pool: Pool) {
       gst_compliance: 'gst',
       distribution: 'sales_invoices',
       enterprise_admin: 'settings',
-      hr_crm_mfg: 'customers',
     };
     for (const [childKey, parentKey] of Object.entries(parentFallbacks)) {
       if (!rawPerms[childKey] && rawPerms[parentKey]) {
@@ -189,6 +187,11 @@ export async function loadRelationalSnapshot(pool: Pool) {
       totpSecret: r.totp_secret || null,
       totpEnabled: Boolean(r.totp_enabled),
       recoveryCodes: Array.isArray(r.recovery_codes) ? r.recovery_codes : [],
+      pendingTotpSecret: r.pending_totp_secret || null,
+      pendingTotpExpiresAt: r.pending_totp_expires_at ? new Date(r.pending_totp_expires_at).toISOString() : null,
+      totpFailedAttempts: Number(r.totp_failed_attempts || 0),
+      totpLockedUntil: r.totp_locked_until ? new Date(r.totp_locked_until) : null,
+      lastTotpStep: r.last_totp_step !== null && r.last_totp_step !== undefined ? Number(r.last_totp_step) : null,
       permissions: rawPerms,
     };
   });
@@ -259,6 +262,7 @@ export async function loadRelationalSnapshot(pool: Pool) {
     stockQty: Number(r.stock_qty || 0),
     avgCost: Number(r.avg_cost || r.purchase_price || 0),
     reorderLevel: Number(r.reorder_level || 0),
+    unitWeightKg: r.unit_weight_kg !== null && r.unit_weight_kg !== undefined ? Number(r.unit_weight_kg) : null,
     version: Number(r.version || 1),
     isActive: r.is_active !== false,
   }));
@@ -300,6 +304,7 @@ export async function loadRelationalSnapshot(pool: Pool) {
     arr.push({
       id: dl.id,
       itemId: dl.item_id,
+      sourceLineId: dl.source_line_id || null,
       description: dl.description || '',
       hsnSac: dl.hsn_sac,
       qty: Number(dl.qty || 0),
@@ -325,6 +330,9 @@ export async function loadRelationalSnapshot(pool: Pool) {
     dueDate: r.due_date ? formatDateCol(r.due_date) : null,
     partyId: r.party_id,
     warehouseId: r.warehouse_id || null,
+    branchId: r.branch_id || null,
+    sourceDocId: r.source_doc_id || null,
+    sourceDocKind: r.source_doc_kind || null,
     placeOfSupply: r.place_of_supply || '32',
     subtotal: Number(r.subtotal || 0),
     taxTotal: Number(r.tax_total || 0),
@@ -750,8 +758,8 @@ export async function upsertItemRel(client: PoolClient, it: Item, expectedVersio
     `INSERT INTO items (
        id, business_id, name, hsn_sac, unit, sale_price, purchase_price, gst_rate, track_stock, stock_qty,
        company, category, sku_code, sku_name, product_batch, mrp, rlp, upc, hsn_code, expiry_date, ean_code,
-       discount_percentage, is_active, avg_cost, reorder_level, version
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,COALESCE($26, 1))
+       discount_percentage, is_active, avg_cost, reorder_level, unit_weight_kg, version
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,COALESCE($27, 1))
      ON CONFLICT (id) DO UPDATE SET
        name = EXCLUDED.name, hsn_sac = EXCLUDED.hsn_sac, unit = EXCLUDED.unit, sale_price = EXCLUDED.sale_price,
        purchase_price = EXCLUDED.purchase_price, gst_rate = EXCLUDED.gst_rate, track_stock = EXCLUDED.track_stock,
@@ -760,7 +768,7 @@ export async function upsertItemRel(client: PoolClient, it: Item, expectedVersio
        mrp = EXCLUDED.mrp, rlp = EXCLUDED.rlp, upc = EXCLUDED.upc, hsn_code = EXCLUDED.hsn_code,
        expiry_date = EXCLUDED.expiry_date, ean_code = EXCLUDED.ean_code, discount_percentage = EXCLUDED.discount_percentage,
        is_active = EXCLUDED.is_active, avg_cost = EXCLUDED.avg_cost, reorder_level = EXCLUDED.reorder_level,
-       version = items.version + 1, updated_at = now()
+       unit_weight_kg = EXCLUDED.unit_weight_kg, version = items.version + 1, updated_at = now()
      RETURNING version`,
     [
       it.id,
@@ -788,6 +796,7 @@ export async function upsertItemRel(client: PoolClient, it: Item, expectedVersio
       it.isActive !== false,
       Math.round(Number(it.avgCost ?? it.purchasePrice ?? 0)),
       Number(it.reorderLevel || 0),
+      it.unitWeightKg !== null && it.unitWeightKg !== undefined && String(it.unitWeightKg) !== '' ? Number(it.unitWeightKg) : null,
       it.version || 1,
     ]
   );
@@ -838,8 +847,9 @@ export async function upsertDocumentRel(client: PoolClient, doc: any, expectedVe
          doc_no = $2, doc_date = $3, due_date = $4, party_id = $5, place_of_supply = $6,
          subtotal = $7, tax_total = $8, round_off = $9, total = $10, paid_amount = $11,
          status = $12, entry_id = $13, reversal_entry_id = $14, voided_at = $15, warehouse_id = $16,
+         branch_id = $17, source_doc_id = $18, source_doc_kind = $19,
          version = version + 1, updated_at = now()
-       WHERE id = $1 AND version = $17
+       WHERE id = $1 AND version = $20
        RETURNING version`,
       [
         doc.id,
@@ -858,6 +868,9 @@ export async function upsertDocumentRel(client: PoolClient, doc: any, expectedVe
         doc.reversalEntryId || null,
         doc.voidedAt || null,
         doc.warehouseId || null,
+        doc.branchId || null,
+        doc.sourceDocId || null,
+        doc.sourceDocKind || null,
         expectedVersion,
       ]
     );
@@ -867,15 +880,18 @@ export async function upsertDocumentRel(client: PoolClient, doc: any, expectedVe
     const res = await client.query(
       `INSERT INTO documents (
          id, business_id, doc_type, doc_no, doc_date, due_date, party_id, place_of_supply,
-         subtotal, tax_total, round_off, total, paid_amount, status, entry_id, reversal_entry_id, voided_at, warehouse_id, version
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,COALESCE($19, 1))
+         subtotal, tax_total, round_off, total, paid_amount, status, entry_id, reversal_entry_id, voided_at, warehouse_id,
+         branch_id, source_doc_id, source_doc_kind, version
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,COALESCE($22, 1))
        ON CONFLICT (id) DO UPDATE SET
          doc_no = EXCLUDED.doc_no, doc_date = EXCLUDED.doc_date, due_date = EXCLUDED.due_date,
          party_id = EXCLUDED.party_id, place_of_supply = EXCLUDED.place_of_supply,
          subtotal = EXCLUDED.subtotal, tax_total = EXCLUDED.tax_total, round_off = EXCLUDED.round_off,
          total = EXCLUDED.total, paid_amount = EXCLUDED.paid_amount, status = EXCLUDED.status,
          entry_id = EXCLUDED.entry_id, reversal_entry_id = EXCLUDED.reversal_entry_id, voided_at = EXCLUDED.voided_at,
-         warehouse_id = EXCLUDED.warehouse_id, version = documents.version + 1, updated_at = now()
+         warehouse_id = EXCLUDED.warehouse_id, branch_id = EXCLUDED.branch_id,
+         source_doc_id = EXCLUDED.source_doc_id, source_doc_kind = EXCLUDED.source_doc_kind,
+         version = documents.version + 1, updated_at = now()
        RETURNING version`,
       [
         doc.id,
@@ -896,6 +912,9 @@ export async function upsertDocumentRel(client: PoolClient, doc: any, expectedVe
         doc.reversalEntryId || null,
         doc.voidedAt || null,
         doc.warehouseId || null,
+        doc.branchId || null,
+        doc.sourceDocId || null,
+        doc.sourceDocKind || null,
         doc.version || 1,
       ]
     );
@@ -906,12 +925,13 @@ export async function upsertDocumentRel(client: PoolClient, doc: any, expectedVe
   await client.query(`DELETE FROM document_lines WHERE document_id = $1`, [doc.id]);
   for (const l of doc.lines || []) {
     await client.query(
-      `INSERT INTO document_lines (id, document_id, item_id, description, hsn_sac, qty, unit, rate, discount, discount_percent, gst_rate, cgst, sgst, igst, line_total)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+      `INSERT INTO document_lines (id, document_id, item_id, source_line_id, description, hsn_sac, qty, unit, rate, discount, discount_percent, gst_rate, cgst, sgst, igst, line_total)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
       [
         l.id,
         doc.id,
         l.itemId || null,
+        l.sourceLineId || null,
         l.description || '',
         l.hsnSac || null,
         Number(l.qty || 0),
@@ -1114,20 +1134,56 @@ export async function upsertDocCounterRel(
   );
 }
 
+export async function insertReminderLogRel(
+  client: PoolClient,
+  log: { chequeId: string; userId: string; sentOn: string; status: string; providerMessageId?: string | null; errorMessage?: string | null; attempts?: number }
+) {
+  await client.query(
+    `INSERT INTO reminder_log (cheque_id, user_id, sent_on, status, provider_message_id, error_message, attempts)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)
+     ON CONFLICT (cheque_id, user_id, sent_on) DO UPDATE SET
+       status = EXCLUDED.status,
+       provider_message_id = COALESCE(EXCLUDED.provider_message_id, reminder_log.provider_message_id),
+       error_message = EXCLUDED.error_message,
+       attempts = reminder_log.attempts + 1,
+       updated_at = now()`,
+    [log.chequeId, log.userId, log.sentOn, log.status, log.providerMessageId || null, log.errorMessage || null, log.attempts || 1]
+  );
+}
+
+const CORE_DOC_PREFIX: Record<string, string> = {
+  sales_invoice: 'INV',
+  purchase_bill: 'BILL',
+  credit_note: 'CN',
+  debit_note: 'DN',
+};
+
 export async function allocateNextDocNoRel(
   client: PoolClient,
   businessId: string,
   docType: string,
   fy: string
 ): Promise<number> {
+  let maxExistingSeq = 0;
+  if (CORE_DOC_PREFIX[docType]) {
+    const prefix = CORE_DOC_PREFIX[docType];
+    const maxRes = await client.query(
+      `SELECT COALESCE(MAX(NULLIF((regexp_match(doc_no, '/(\\d+)$'))[1], '')::int), 0) AS max_seq
+       FROM documents
+       WHERE business_id = $1 AND doc_type = $2 AND doc_no LIKE $3`,
+      [businessId, docType, `${prefix}/${fy}/%`]
+    );
+    maxExistingSeq = Number(maxRes.rows[0]?.max_seq || 0);
+  }
+  const initialSeq = maxExistingSeq + 1;
   const res = await client.query(
     `INSERT INTO doc_counters (business_id, doc_type, fy, last_no)
-     VALUES ($1,$2,$3,1)
-     ON CONFLICT (business_id, doc_type, fy) DO UPDATE SET last_no = doc_counters.last_no + 1
+     VALUES ($1,$2,$3,$4)
+     ON CONFLICT (business_id, doc_type, fy) DO UPDATE SET last_no = GREATEST(doc_counters.last_no, $5) + 1
      RETURNING last_no`,
-    [businessId, docType, fy]
+    [businessId, docType, fy, initialSeq, maxExistingSeq]
   );
-  return Number(res.rows[0]?.last_no || 1);
+  return Number(res.rows[0]?.last_no || initialSeq);
 }
 
 export async function insertAuditLogRel(poolOrClient: Pool | PoolClient, log: {
