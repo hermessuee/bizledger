@@ -471,7 +471,7 @@ describe('Phases 2–7 Enterprise ERP Modules (BL-017 to BL-081)', () => {
     const empRes = await app.request('/api/v1/hr-crm-mfg/employees', {
       method: 'POST',
       headers: authHeaders(),
-      body: JSON.stringify({ name: 'Meera Krishnan', basicSalary: 3000000, hra: 1000000, deductions: 200000, leaveBalance: 10 }),
+      body: JSON.stringify({ name: 'Meera Krishnan', basicSalary: 3000000, hra: 1000000, deductions: 200000, leaveBalance: 10, joinedDate: '2026-11-01' }),
     });
     const empId = (await empRes.json()).employee.id;
 
@@ -483,6 +483,13 @@ describe('Phases 2–7 Enterprise ERP Modules (BL-017 to BL-081)', () => {
     const lvId = (await lvRes.json()).record.id;
     await app.request(`/api/v1/hr-crm-mfg/attendance-leaves/${lvId}/approve`, { method: 'POST', headers: authHeaders(), body: '{}' });
     expect(memoryStore.enterprise.employees.find((e) => e.id === empId)?.leaveBalance).toBe(8);
+
+    const closeAttRes = await app.request('/api/v1/hr/attendance/periods/2026-11/close', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ exemptionReason: 'Enterprise regression flow seed' }),
+    });
+    expect(closeAttRes.status).toBe(200);
 
     const prRes = await app.request('/api/v1/hr-crm-mfg/payroll/run', {
       method: 'POST',

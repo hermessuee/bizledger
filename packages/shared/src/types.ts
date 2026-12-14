@@ -682,10 +682,31 @@ export interface Employee {
   bankVerifiedBy?: string | null;
   bankVerifiedStatus?: 'unverified' | 'pending' | 'verified' | 'rejected';
   pfEligible?: boolean;
+  epsEligible?: boolean;
   esiEligible?: boolean;
+  esiContinuityUntil?: string | null;
   ptEligible?: boolean;
+  shiftId?: string | null;
   taxRegime?: 'new' | 'old';
+  dependants?: Array<{ name: string; relationship: string; dob?: string | null }>;
+  exitChecklist?: Array<{ item: string; completed: boolean; completedAt?: string | null }>;
   version?: number;
+}
+
+export interface EmployeeDocument {
+  id: string;
+  businessId: string;
+  employeeId: string;
+  docType: string;
+  title: string;
+  issueDate?: string | null;
+  expiryDate?: string | null;
+  mimeType?: string | null;
+  fileSizeBytes?: number;
+  fileDataBase64?: string | null;
+  storageUrl?: string | null;
+  uploadedBy?: string | null;
+  createdAt?: string;
 }
 
 export interface AttendanceLeave {
@@ -706,6 +727,10 @@ export interface AttendanceLeave {
   approvedBy?: string | null;
   cancelledAt?: string | null;
   idempotencyKey?: string | null;
+  currentApprovalLevel?: number;
+  requiredApprovalLevels?: number;
+  approvalHistory?: Array<{ level: number; approvedBy: string; approvedAt: string; notes?: string | null }>;
+  isCompOff?: boolean;
   version?: number;
 }
 
@@ -729,12 +754,37 @@ export interface PayrollRun {
     lopDays?: number;
     gross: number;
     deductions: number;
+    otherDeductions?: number;
+    overtimePay?: number;
     net: number;
     employerCost?: number;
     components?: Record<string, number>;
-    statutory?: { pfEe?: number; pfEr?: number; esiEe?: number; esiEr?: number; pt?: number; tds?: number; loanRecovery?: number };
+    deductionLines?: Array<{ code: string; name: string; accountCode: string; amount: number }>;
+    statutory?: {
+      pfEe?: number;
+      pfEr?: number;
+      epsEr?: number;
+      epfAdminEr?: number;
+      esiEe?: number;
+      esiEr?: number;
+      pt?: number;
+      tds?: number;
+      lwfEe?: number;
+      lwfEr?: number;
+      loanRecovery?: number;
+      otherDeductions?: number;
+    };
   }>;
   statutoryBreakdown?: Record<string, number>;
+  deductionBreakdown?: Array<{ code: string; name: string; accountCode: string; amount: number; employeeCount: number }>;
+  statutoryRuleVersions?: Array<{
+    ruleType: string;
+    jurisdictionCode: string;
+    versionId: string;
+    effectiveFrom: string;
+    sourceRef?: string | null;
+    verificationStatus: string;
+  }>;
   ruleSnapshot?: Record<string, any>;
   journalId?: string | null;
   reversalJournalId?: string | null;
@@ -797,7 +847,13 @@ export interface LeaveTypeConfig {
   excludeHolidays: boolean;
   accrualPerMonth: number;
   maxCarryForward: number;
+  maxAccumulation?: number;
   probationAllowed: boolean;
+  eligibleEmploymentTypes?: string[];
+  allowNegativeBalance?: boolean;
+  maxNegativeDays?: number;
+  encashable?: boolean;
+  approvalLevels?: number;
   isActive: boolean;
 }
 
@@ -826,10 +882,42 @@ export interface ShiftTemplate {
   endMin: number;
   breakMins: number;
   graceMins: number;
+  earlyDepartureGraceMins?: number;
+  minOvertimeMins?: number;
   isOvernight: boolean;
   weeklyOffs: number[];
   timezone: string;
   isActive: boolean;
+}
+
+export interface ShiftRoster {
+  id: string;
+  businessId: string;
+  employeeId: string;
+  shiftId: string;
+  effectiveFrom: string;
+  effectiveTo?: string | null;
+  rotationCycleDays?: number;
+  rotationShiftIds?: string[];
+  createdBy?: string | null;
+  createdAt?: string;
+}
+
+export interface AttendanceRequest {
+  id: string;
+  businessId: string;
+  employeeId: string;
+  requestType: 'regularization' | 'overtime' | 'comp_off';
+  attendanceDate: string;
+  requestedStatus?: 'present' | 'half_day' | 'wfh' | null;
+  overtimeMinutes?: number;
+  compOffDays?: number;
+  reason: string;
+  status: 'pending' | 'approved' | 'rejected';
+  approvedBy?: string | null;
+  rejectionReason?: string | null;
+  createdBy?: string | null;
+  createdAt?: string;
 }
 
 export interface HrHoliday {
@@ -874,7 +962,27 @@ export interface AttendancePeriodRecord {
   status: 'open' | 'closed';
   closedBy?: string | null;
   closedAt?: string | null;
+  exemptionReason?: string | null;
+  exemptionApprovedBy?: string | null;
+  reopenedBy?: string | null;
+  reopenedAt?: string | null;
   snapshot: Record<string, any>;
+}
+
+export interface StatutoryRuleVersion {
+  id: string;
+  businessId: string;
+  ruleType: 'epf' | 'esic' | 'pt' | 'tds' | 'lwf' | 'gratuity';
+  jurisdictionCode: string;
+  effectiveFrom: string;
+  effectiveTo?: string | null;
+  sourceRef?: string | null;
+  verificationStatus: 'draft' | 'verified' | 'rejected';
+  verifiedBy?: string | null;
+  verifiedAt?: string | null;
+  createdBy?: string | null;
+  config: Record<string, any>;
+  createdAt?: string;
 }
 
 export interface SalaryComponent {
@@ -891,6 +999,7 @@ export interface SalaryComponent {
   isProrated: boolean;
   accountCode?: string | null;
   sortOrder: number;
+  formulaVersion?: number;
   isActive: boolean;
 }
 
@@ -923,6 +1032,21 @@ export interface PayrollPaymentBatch {
   createdAt: string;
 }
 
+export interface StatutoryRemittancePayment {
+  id: string;
+  amount: number;
+  paidDate: string;
+  bankAccountId: string;
+  bankReference?: string | null;
+  challanNo: string;
+  journalId: string;
+  reversalJournalId?: string | null;
+  status: 'paid' | 'reversed';
+  reason?: string | null;
+  createdBy?: string | null;
+  createdAt: string;
+}
+
 export interface StatutoryRemittance {
   id: string;
   businessId: string;
@@ -933,10 +1057,13 @@ export interface StatutoryRemittance {
   amountDue: number;
   amountPaid: number;
   challanNo?: string | null;
+  bankReference?: string | null;
   paidDate?: string | null;
   bankAccountId?: string | null;
   journalId?: string | null;
-  status: 'due' | 'paid';
+  reversalJournalId?: string | null;
+  status: 'due' | 'partially_paid' | 'paid' | 'reversed';
+  payments?: StatutoryRemittancePayment[];
 }
 
 export interface EmployeeLoan {
@@ -949,6 +1076,7 @@ export interface EmployeeLoan {
   recoveredAmount: number;
   disburseDate: string;
   journalId?: string | null;
+  installmentSchedule?: Array<{ installmentNo: number; dueMonth: string; emiAmount: number; status: 'pending' | 'recovered' }>;
   status: 'active' | 'closed' | 'cancelled';
 }
 
@@ -977,8 +1105,12 @@ export interface FinalSettlement {
   gratuityBonus: number;
   loanRecovery: number;
   noticeAdjustment: number;
+  otherDeductions?: number;
   netPayable: number;
   status: 'draft' | 'approved' | 'paid';
+  approvedBy?: string | null;
+  approvedAt?: string | null;
+  notes?: string | null;
   journalId?: string | null;
   paymentJournalId?: string | null;
   createdBy?: string | null;
@@ -991,7 +1123,12 @@ export interface RecruitmentRequisition {
   title: string;
   departmentId?: string | null;
   vacancies: number;
+  minSalary?: number | null;
+  maxSalary?: number | null;
+  description?: string | null;
   status: 'open' | 'approved' | 'closed' | 'cancelled';
+  approvedBy?: string | null;
+  approvedAt?: string | null;
   createdBy?: string | null;
 }
 
@@ -1002,12 +1139,34 @@ export interface HrCandidate {
   name: string;
   email?: string | null;
   phone?: string | null;
-  stage: 'applied' | 'shortlisted' | 'interview' | 'offered' | 'hired' | 'rejected';
+  stage: 'applied' | 'shortlisted' | 'interview' | 'offered' | 'accepted' | 'hired' | 'rejected';
   offeredBasic: number;
   offeredHra: number;
+  offerStatus?: 'none' | 'issued' | 'accepted' | 'rejected';
+  offerLetterNo?: string | null;
+  offerDate?: string | null;
+  expectedJoiningDate?: string | null;
+  offerResponseAt?: string | null;
+  rejectionReason?: string | null;
   convertedEmployeeId?: string | null;
   retentionUntil?: string | null;
   notes?: string | null;
+}
+
+export interface RecruitmentInterview {
+  id: string;
+  businessId: string;
+  candidateId: string;
+  roundName: string;
+  scheduledAt: string;
+  interviewerId?: string | null;
+  interviewerName?: string | null;
+  status: 'scheduled' | 'completed' | 'cancelled';
+  scorecards: Array<{ competency: string; rating: number; notes?: string | null }>;
+  overallRating?: number | null;
+  recommendation?: 'strong_hire' | 'hire' | 'hold' | 'reject' | null;
+  feedback?: string | null;
+  createdAt?: string;
 }
 
 export interface OnboardingTask {
@@ -1015,8 +1174,95 @@ export interface OnboardingTask {
   businessId: string;
   employeeId: string;
   title: string;
+  category?: string;
+  verified?: boolean;
+  verifiedBy?: string | null;
+  dueDate?: string | null;
+  notes?: string | null;
   completed: boolean;
   completedAt?: string | null;
+}
+
+export interface HrKpiConfig {
+  id: string;
+  businessId: string;
+  code: string;
+  name: string;
+  category: 'fmcg' | 'general' | 'sales' | 'operations';
+  unit: string;
+  formula?: string | null;
+  targetDefault: number;
+  weightPct: number;
+  reportingPeriod: 'monthly' | 'quarterly' | 'annual';
+  isActive: boolean;
+}
+
+export interface PerformanceCycle {
+  id: string;
+  businessId: string;
+  name: string;
+  periodFrom: string;
+  periodTo: string;
+  status: 'open' | 'review' | 'closed';
+  createdBy?: string | null;
+}
+
+export interface PerformanceReview {
+  id: string;
+  businessId: string;
+  cycleId: string;
+  employeeId: string;
+  reviewerId?: string | null;
+  goals: Array<{
+    kpiCode: string;
+    title: string;
+    weightPct: number;
+    targetValue: number;
+    achievedValue?: number;
+    unit?: string;
+    selfRating?: number;
+    managerRating?: number;
+    comments?: string | null;
+  }>;
+  weightedScore: number;
+  status: 'draft' | 'self_submitted' | 'manager_reviewed' | 'calibrated' | 'closed';
+  incrementRecommendedPct?: number;
+  incrementEffectiveFrom?: string | null;
+  promotionRecommendedDesignation?: string | null;
+  travelAllowancePaise?: number;
+  dailyAllowancePaise?: number;
+  selfSubmittedAt?: string | null;
+  managerReviewedAt?: string | null;
+}
+
+export interface EssRequest {
+  id: string;
+  businessId: string;
+  employeeId: string;
+  requestCategory: 'reimbursement' | 'travel' | 'document' | 'profile_update' | 'bank_change';
+  title: string;
+  requestDate: string;
+  amount: number;
+  payload: Record<string, any>;
+  status: 'pending' | 'approved' | 'rejected' | 'paid';
+  approvedBy?: string | null;
+  reviewedAt?: string | null;
+  rejectionReason?: string | null;
+  journalId?: string | null;
+  createdAt?: string;
+}
+
+export interface HrNotification {
+  id: string;
+  businessId: string;
+  employeeId?: string | null;
+  userId?: string | null;
+  title: string;
+  message: string;
+  category: string;
+  refId?: string | null;
+  isRead: boolean;
+  createdAt?: string;
 }
 
 export interface IncentiveAward {

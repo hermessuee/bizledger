@@ -35,8 +35,9 @@ import {
   ensureSystemAccount,
 } from '../enterprise-utils';
 import { insertLeaveLedgerRel } from '../db-hrms';
-import { toDirectoryEmployeeDto, toSensitiveEmployeeDto } from '../hrms-engine';
+import { toDirectoryEmployeeDto, toPayrollEmployeeDto, toSensitiveEmployeeDto, getDaysInMonth } from '../hrms-engine';
 import { hasMenuPermission } from '../middleware/permissions';
+import { buildEmployeePayrollLines, ensureBaselineStatutoryRules } from './hr-payroll';
 
 const hrCrmMfg = new Hono<AppContext>();
 hrCrmMfg.use('/*', authMiddleware);
@@ -133,15 +134,22 @@ hrCrmMfg.post('/crm/leads/:id/convert', requirePermission('hr_crm_mfg', 'edit'),
 // BL-077 Employee Master (directory vs sensitive DTO split + derived branch scoping)
 hrCrmMfg.get('/employees', requireAnyPermission([['hr_directory', 'view'], ['hr_crm_mfg', 'view']]), (c) => {
   const user = c.get('user');
-  const canViewSalary =
-    hasMenuPermission(user, 'hr_sensitive', 'view') ||
+  const canViewSens = hasMenuPermission(user, 'hr_sensitive', 'view') || user?.role === 'owner' || user?.role === 'super_admin';
+  const canViewSal =
+    canViewSens ||
     hasMenuPermission(user, 'payroll_prepare', 'view') ||
     hasMenuPermission(user, 'hr_crm_mfg', 'edit');
   const list = filterByTenantAndBranch(memoryStore.enterprise.employees, c, {
     allowUnassignedBranch: !isBranchRestrictedUser(user),
   });
   return c.json({
-    employees: list.map((e) => (canViewSalary ? toSensitiveEmployeeDto(e) : toDirectoryEmployeeDto(e))),
+    employees: list.map((e) =>
+      canViewSens
+        ? toSensitiveEmployeeDto(e, { includeSensitive: true, includeSalary: true })
+        : canViewSal
+          ? toPayrollEmployeeDto(e)
+          : toDirectoryEmployeeDto(e)
+    ),
   });
 });
 
@@ -298,103 +306,113 @@ hrCrmMfg.post('/attendance-leaves/:id/approve', requireAnyPermission([['hr_leave
   return c.json({ record: rec });
 });
 
-// BL-079 Monthly Payroll Processing & GL Expense Posting (HR-001: Credits Net Salary Payable 2060, NEVER Bank 1020 at posting!)
+// BL-079 Monthly Payroll Preparation via Legacy Endpoint (Enforces Approval Workflow & Attendance Close - NO unapproved direct GL posting!)
 hrCrmMfg.get('/payroll', requireRoles(['super_admin', 'owner', 'accountant']), requireAnyPermission([['payroll_prepare', 'view'], ['payroll_approve', 'view'], ['payroll_pay', 'view'], ['hr_crm_mfg', 'view']]), (c) => {
   const isAll = isGlobalSuperAdmin(c);
   const businessId = resolveEffectiveBusinessId(c);
-  return c.json({ runs: memoryStore.enterprise.payrollRuns.filter((p) => isAll || p.businessId === businessId) });
+  const user = c.get('user');
+  const runs = filterByTenantAndBranch(memoryStore.enterprise.payrollRuns, c, { allowUnassignedBranch: !isBranchRestrictedUser(user) })
+    .filter((p) => isAll || p.businessId === businessId);
+  return c.json({ runs });
 });
 
 hrCrmMfg.post('/payroll/run', requireRoles(['super_admin', 'owner', 'accountant']), requireAnyPermission([['payroll_prepare', 'create'], ['hr_crm_mfg', 'create']]), async (c) => {
   const body = await c.req.json();
   const businessId = resolveEffectiveBusinessId(c, body);
   const user = c.get('user');
+  if (isBranchRestrictedUser(user)) {
+    return c.json({ error: { code: 'FORBIDDEN', message: 'Branch-restricted users cannot prepare company-wide payroll' } }, 403);
+  }
   const periodYm = String(body.periodYm || new Date().toISOString().slice(0, 7));
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(periodYm)) {
     return c.json({ error: { code: 'INVALID_PERIOD', message: 'periodYm must be YYYY-MM' } }, 400);
   }
-  const runDate = body.runDate || `${periodYm}-28`;
+  const runDate = body.runDate || `${periodYm}-${String(getDaysInMonth(periodYm)).padStart(2, '0')}`;
   if (memoryStore.isDateLocked(businessId, runDate)) {
     return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period closed; payroll on ${runDate} rejected.` } }, 403);
+  }
+  const closedAtt = memoryStore.enterprise.attendancePeriods.find(
+    (ap) => ap.businessId === businessId && ap.periodYm === periodYm && ap.status === 'closed'
+  );
+  if (!closedAtt) {
+    return c.json({ error: { code: 'ATTENDANCE_NOT_CLOSED', message: `Attendance period ${periodYm} must be closed before preparing payroll` } }, 400);
   }
 
   let run: PayrollRun;
   try {
-    run = await withEntityLock(`payroll:${businessId}:company:${periodYm}`, () =>
+    run = await withEntityLock(`payroll:${businessId}:${periodYm}`, () =>
       memoryStore.runAtomic(async (client) => {
         if (client) {
-          const dupDb = await client.query(`SELECT id FROM payroll_runs WHERE business_id = $1 AND period_ym = $2 FOR UPDATE`, [businessId, periodYm]);
-          if (dupDb.rowCount && dupDb.rowCount > 0) {
+          const dupDb = await client.query(`SELECT id, status FROM payroll_runs WHERE business_id = $1 AND period_ym = $2 FOR UPDATE`, [businessId, periodYm]);
+          if (dupDb.rowCount && dupDb.rowCount > 0 && dupDb.rows[0].status !== 'reversed') {
             throw Object.assign(new Error(`Payroll for ${periodYm} already processed`), { statusCode: 409, code: 'DUPLICATE_PAYROLL' });
           }
         }
-        const duplicate = memoryStore.enterprise.payrollRuns.find((p) => p.businessId === businessId && p.periodYm === periodYm);
+        const duplicate = memoryStore.enterprise.payrollRuns.find((p) => p.businessId === businessId && p.periodYm === periodYm && p.status !== 'reversed');
         if (duplicate) {
           throw Object.assign(new Error(`Payroll for ${periodYm} already processed`), { statusCode: 409, code: 'DUPLICATE_PAYROLL' });
         }
 
-        const activeEmps = memoryStore.enterprise.employees.filter((e) => e.businessId === businessId && e.isActive);
-        if (activeEmps.length === 0) {
+        await ensureBaselineStatutoryRules(businessId, user.id, client);
+        const { payslips, exceptions, deductionBreakdown, statutoryRuleVersions } = buildEmployeePayrollLines(businessId, periodYm, body.pfCapAtStatutoryCeiling !== false);
+        if (payslips.length === 0) {
           throw Object.assign(new Error('No active employees found'), { statusCode: 400, code: 'NO_EMPLOYEES' });
         }
-
-        const payslips = activeEmps.map((e) => {
-          const gross = Math.max(0, Math.round(e.basicSalary + e.hra));
-          const deductions = Math.max(0, Math.round(e.deductions));
-          if (deductions > gross) {
-            throw Object.assign(new Error(`Deductions exceed gross earnings for ${e.empCode}`), { statusCode: 400, code: 'DEDUCTIONS_EXCEED_GROSS' });
-          }
-          const net = gross - deductions;
-          return { employeeId: e.id, empCode: e.empCode, name: e.name, gross, deductions, net };
-        });
-        const totalGross = payslips.reduce((s, p) => s + p.gross, 0);
-        const totalDeductions = payslips.reduce((s, p) => s + p.deductions, 0);
-        const totalNet = payslips.reduce((s, p) => s + p.net, 0);
-
-        const payrollExpAcc = await ensureSystemAccount(businessId, '5090', 'Payroll & Benefits Expense', 'expense', client);
-        const payableAcc = await ensureSystemAccount(businessId, '2060', 'Net Salary Payable', 'liability', client);
-        const tdsAcc = await ensureSystemAccount(businessId, '2040', 'TDS Payable', 'liability', client);
-
-        const jeLines: Array<{ accountId: string; debit: number; credit: number }> = [
-          { accountId: payrollExpAcc.id, debit: totalGross, credit: 0 },
-          { accountId: payableAcc.id, debit: 0, credit: totalNet },
-        ];
-        if (totalDeductions > 0) {
-          jeLines.push({ accountId: tdsAcc.id, debit: 0, credit: totalDeductions });
+        if (exceptions.length > 0) {
+          const code = exceptions.some((e) => e.startsWith('MISSING_LEDGER_MAPPING')) ? 'MISSING_LEDGER_MAPPING' : 'DEDUCTIONS_EXCEED_GROSS';
+          throw Object.assign(new Error(exceptions.join('; ')), { statusCode: 400, code });
         }
 
-        const je = memoryStore.createJournalEntry({
-          businessId,
-          entryDate: runDate,
-          narration: `Monthly Payroll Run (${periodYm}) - ${payslips.length} employees (Salary Payable Accrued)`,
-          sourceType: 'payroll',
-          sourceId: periodYm,
-          createdBy: user.id,
-          lines: jeLines,
-        });
-        if (client) await insertJournalEntryRel(client, je);
+        const statutoryBreakdown = {
+          pfEe: payslips.reduce((s, p) => s + (p.statutory?.pfEe || 0), 0),
+          pfEr: payslips.reduce((s, p) => s + (p.statutory?.pfEr || 0), 0),
+          esiEe: payslips.reduce((s, p) => s + (p.statutory?.esiEe || 0), 0),
+          esiEr: payslips.reduce((s, p) => s + (p.statutory?.esiEr || 0), 0),
+          pt: payslips.reduce((s, p) => s + (p.statutory?.pt || 0), 0),
+          lwfEe: payslips.reduce((s, p) => s + (p.statutory?.lwfEe || 0), 0),
+          lwfEr: payslips.reduce((s, p) => s + (p.statutory?.lwfEr || 0), 0),
+          tds: payslips.reduce((s, p) => s + (p.statutory?.tds || 0), 0),
+          loanRecovery: payslips.reduce((s, p) => s + (p.statutory?.loanRecovery || 0), 0),
+          otherDeductions: payslips.reduce((s, p) => s + (p.otherDeductions || 0), 0),
+        };
 
         const pr: PayrollRun = {
           id: crypto.randomUUID(),
           businessId,
+          branchId: resolveEffectiveBranchId(c, body.branchId),
+          runScope: 'company',
           periodYm,
           runDate,
-          totalGross,
-          totalDeductions,
-          totalNet,
+          totalGross: payslips.reduce((s, p) => s + p.gross, 0),
+          totalDeductions: payslips.reduce((s, p) => s + p.deductions, 0),
+          totalNet: payslips.reduce((s, p) => s + p.net, 0),
+          employerCost: statutoryBreakdown.pfEr + statutoryBreakdown.esiEr + statutoryBreakdown.lwfEr,
           paidAmount: 0,
           payslips,
-          journalId: je.id,
+          statutoryBreakdown,
+          deductionBreakdown,
+          statutoryRuleVersions,
+          ruleSnapshot: { pfCapAtStatutoryCeiling: body.pfCapAtStatutoryCeiling !== false, attendanceSnapshotId: closedAtt.id },
+          journalId: null,
           paymentId: null,
-          approvalStatus: 'approved',
-          approvedBy: user.id,
+          approvalStatus: 'draft',
+          approvedBy: null,
           preparedBy: user.id,
           paymentState: 'unpaid',
-          status: 'posted',
+          status: 'draft',
+          version: 1,
         };
         memoryStore.enterprise.payrollRuns.push(pr);
         if (client) await upsertPayrollRunRel(client, pr);
-        recordAuditLog({ businessId, userId: user.id, action: 'PAYROLL_POSTED', entity: 'payroll_runs', entityId: pr.id, details: { periodYm, totalNet, totalGross, salaryPayableAccrued: true }, client });
+        recordAuditLog({
+          businessId,
+          userId: user.id,
+          action: 'PAYROLL_DRAFT_CREATED_LEGACY',
+          entity: 'payroll_runs',
+          entityId: pr.id,
+          details: { periodYm, totalNet: pr.totalNet, totalGross: pr.totalGross },
+          client,
+        });
         return pr;
       })
     );

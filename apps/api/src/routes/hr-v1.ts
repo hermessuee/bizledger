@@ -16,6 +16,10 @@ import {
   AttendanceDailyRecord,
   LeaveTypeConfig,
   LeaveLedgerEntry,
+  EmployeeDocument,
+  EmployeeEvent,
+  ShiftRoster,
+  AttendanceRequest,
 } from '@bizledger/shared';
 import { upsertEmployeeRel, upsertAttendanceLeaveRel } from '../db-enterprise';
 import {
@@ -30,6 +34,9 @@ import {
   insertAttendancePunchRel,
   upsertAttendanceDailyRel,
   upsertAttendancePeriodRel,
+  insertEmployeeDocumentRel,
+  insertShiftRosterRel,
+  upsertAttendanceRequestRel,
 } from '../db-hrms';
 import {
   resolveEffectiveBusinessId,
@@ -42,23 +49,38 @@ import {
 } from '../enterprise-utils';
 import {
   toDirectoryEmployeeDto,
+  toPayrollEmployeeDto,
   toSensitiveEmployeeDto,
   maskBankAccount,
   maskPan,
   calculateLeaveDurationDays,
   calculateDailyAttendanceFromPunches,
+  enumerateMonthDates,
+  getDaysInMonth,
 } from '../hrms-engine';
 
 const hrV1 = new Hono<AppContext>();
 hrV1.use('/*', authMiddleware);
 
+function canViewSensitive(user: any): boolean {
+  return hasMenuPermission(user, 'hr_sensitive', 'view') || user?.role === 'super_admin' || user?.role === 'owner';
+}
+
 function canViewSalary(user: any): boolean {
   return (
-    hasMenuPermission(user, 'hr_sensitive', 'view') ||
+    canViewSensitive(user) ||
     hasMenuPermission(user, 'payroll_prepare', 'view') ||
     hasMenuPermission(user, 'payroll_approve', 'view') ||
     hasMenuPermission(user, 'payroll_pay', 'view')
   );
+}
+
+function formatEmployeeForUser(e: Employee, user: any) {
+  const incSens = canViewSensitive(user);
+  const incSal = canViewSalary(user);
+  if (!incSens && !incSal) return toDirectoryEmployeeDto(e);
+  if (!incSens && incSal) return toPayrollEmployeeDto(e);
+  return toSensitiveEmployeeDto(e, { includeSensitive: incSens, includeSalary: incSal });
 }
 
 function hasCycleInManagerChain(empId: string, newManagerId: string | null | undefined, businessId: string): boolean {
@@ -93,6 +115,25 @@ hrV1.get('/dashboard', requireAnyPermission([['hr_directory', 'view'], ['hr_repo
   const pendingLeaves = memoryStore.enterprise.attendanceLeaves.filter(
     (l) => l.businessId === businessId && l.recordType === 'leave' && l.status === 'pending' && empIds.has(l.employeeId)
   ).length;
+  const pendingAttRequests = memoryStore.enterprise.attendanceRequests.filter(
+    (r) => r.businessId === businessId && r.status === 'pending' && empIds.has(r.employeeId)
+  ).length;
+  const pendingEssRequests = memoryStore.enterprise.essRequests.filter(
+    (r) => r.businessId === businessId && r.status === 'pending' && empIds.has(r.employeeId)
+  ).length;
+  const openRequisitions = memoryStore.enterprise.recruitmentRequisitions.filter(
+    (r) => r.businessId === businessId && ['open', 'approved'].includes(r.status)
+  ).length;
+  const candidatesInPipeline = memoryStore.enterprise.hrCandidates.filter(
+    (cd) => cd.businessId === businessId && !['hired', 'rejected'].includes(cd.stage)
+  ).length;
+  const expiryCutoff = new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0];
+  const expiringDocsCount = memoryStore.enterprise.employeeDocuments.filter(
+    (d) => d.businessId === businessId && d.expiryDate && d.expiryDate <= expiryCutoff && empIds.has(d.employeeId)
+  ).length;
+  const ymPrefix = asOfDate.slice(0, 7);
+  const joinersThisMonth = emps.filter((e) => (e.joinedDate || '').startsWith(ymPrefix)).length;
+  const exitsThisMonth = emps.filter((e) => (e.exitDate || '').startsWith(ymPrefix)).length;
 
   const includeFinancial = canViewSalary(user);
   const openPayable = includeFinancial
@@ -114,6 +155,13 @@ hrV1.get('/dashboard', requireAnyPermission([['hr_directory', 'view'], ['hr_repo
       onLeaveToday: dailyToday.filter((d) => d.status === 'leave').length,
       missingPunches: dailyToday.filter((d) => d.status === 'missing_punch').length,
       pendingLeaveApprovals: pendingLeaves,
+      pendingAttRequests,
+      pendingEssRequests,
+      openRequisitions,
+      candidatesInPipeline,
+      expiringDocsCount,
+      joinersThisMonth,
+      exitsThisMonth,
       ...(includeFinancial ? { salaryPayablePaise: openPayable, latestPayrollGrossPaise: latestExpense } : {}),
     },
   });
@@ -183,7 +231,6 @@ hrV1.post('/org/grades', requirePermission('hr_directory', 'create'), async (c) 
 // HR-002 & HR-006 Employee Directory, Lifecycle & Bank Maker-Checker
 hrV1.get('/employees', requirePermission('hr_directory', 'view'), (c) => {
   const user = c.get('user');
-  const sensitive = canViewSalary(user);
   const search = (c.req.query('search') || '').trim().toLowerCase();
   const includeExited = c.req.query('includeExited') === 'true';
 
@@ -195,7 +242,7 @@ hrV1.get('/employees', requirePermission('hr_directory', 'view'), (c) => {
     list = list.filter((e) => e.name.toLowerCase().includes(search) || e.empCode.toLowerCase().includes(search) || (e.department || '').toLowerCase().includes(search));
   }
   return c.json({
-    employees: list.map((e) => (sensitive ? toSensitiveEmployeeDto(e) : toDirectoryEmployeeDto(e))),
+    employees: list.map((e) => formatEmployeeForUser(e, user)),
   });
 });
 
@@ -207,10 +254,9 @@ hrV1.get('/employees/:id', requirePermission('hr_directory', 'view'), (c) => {
   if (!emp) return c.json({ error: { code: 'NOT_FOUND', message: 'Employee not found' } }, 404);
   assertBranchAccess(c, emp.branchId);
 
-  const sensitive = canViewSalary(user);
   const events = memoryStore.enterprise.employeeEvents.filter((ev) => ev.employeeId === emp.id);
   return c.json({
-    employee: sensitive ? toSensitiveEmployeeDto(emp) : toDirectoryEmployeeDto(emp),
+    employee: formatEmployeeForUser(emp, user),
     events,
   });
 });
@@ -265,11 +311,14 @@ hrV1.post('/employees', requirePermission('hr_directory', 'create'), async (c) =
     isActive: true,
     joinedDate: body.joinedDate || new Date().toISOString().split('T')[0],
     stateCode: body.stateCode || '32',
-    panMasked: body.pan ? maskPan(body.pan) : null,
-    uan: body.uan || null,
-    esicNo: body.esicNo || null,
+    shiftId: body.shiftId || null,
+    panMasked: canViewSensitive(user) && body.pan ? maskPan(body.pan) : null,
+    uan: canViewSensitive(user) ? body.uan || null : null,
+    esicNo: canViewSensitive(user) ? body.esicNo || null : null,
     pfEligible: body.pfEligible !== false,
+    epsEligible: body.epsEligible !== false,
     esiEligible: Boolean(body.esiEligible),
+    esiContinuityUntil: body.esiContinuityUntil || null,
     ptEligible: body.ptEligible !== false,
     taxRegime: body.taxRegime === 'old' ? 'old' : 'new',
     bankVerifiedStatus: 'unverified',
@@ -294,7 +343,7 @@ hrV1.post('/employees', requirePermission('hr_directory', 'create'), async (c) =
     recordAuditLog({ businessId, userId: user.id, action: 'HR_EMPLOYEE_CREATED', entity: 'employees', entityId: emp.id, details: { empCode: emp.empCode }, client });
   });
 
-  return c.json({ employee: canViewSalary(user) ? toSensitiveEmployeeDto(emp) : toDirectoryEmployeeDto(emp) }, 201);
+  return c.json({ employee: formatEmployeeForUser(emp, user) }, 201);
 });
 
 hrV1.patch('/employees/:id', requirePermission('hr_directory', 'edit'), async (c) => {
@@ -344,13 +393,25 @@ hrV1.patch('/employees/:id', requirePermission('hr_directory', 'edit'), async (c
     if (body.email !== undefined) emp.email = body.email;
     if (body.address !== undefined) emp.address = body.address;
     if (body.emergencyContact !== undefined) emp.emergencyContact = body.emergencyContact;
+    if (Array.isArray(body.dependants)) emp.dependants = body.dependants;
+    if (Array.isArray(body.exitChecklist)) emp.exitChecklist = body.exitChecklist;
+    if (body.confirmationDate !== undefined && body.confirmationDate !== emp.confirmationDate) {
+      emp.confirmationDate = body.confirmationDate || null;
+      if (emp.confirmationDate) {
+        emp.employmentStatus = 'active';
+        eventsToLog.push({ eventType: 'probation_confirmed', effectiveDate: emp.confirmationDate, payload: { employmentStatus: 'active' } });
+      }
+    }
     if (body.userId !== undefined) emp.userId = body.userId;
     if (body.stateCode !== undefined) emp.stateCode = body.stateCode;
-    if (body.pan !== undefined && String(body.pan).trim()) emp.panMasked = maskPan(body.pan);
-    if (body.uan !== undefined) emp.uan = body.uan;
-    if (body.esicNo !== undefined) emp.esicNo = body.esicNo;
+    if (body.shiftId !== undefined) emp.shiftId = body.shiftId || null;
+    if (body.pan !== undefined && String(body.pan).trim() && canViewSensitive(user)) emp.panMasked = maskPan(body.pan);
+    if (body.uan !== undefined && canViewSensitive(user)) emp.uan = body.uan;
+    if (body.esicNo !== undefined && canViewSensitive(user)) emp.esicNo = body.esicNo;
     if (body.pfEligible !== undefined) emp.pfEligible = Boolean(body.pfEligible);
+    if (body.epsEligible !== undefined) emp.epsEligible = Boolean(body.epsEligible);
     if (body.esiEligible !== undefined) emp.esiEligible = Boolean(body.esiEligible);
+    if (body.esiContinuityUntil !== undefined) emp.esiContinuityUntil = body.esiContinuityUntil || null;
     if (body.ptEligible !== undefined) emp.ptEligible = Boolean(body.ptEligible);
     if (body.taxRegime === 'old' || body.taxRegime === 'new') emp.taxRegime = body.taxRegime;
 
@@ -389,7 +450,7 @@ hrV1.patch('/employees/:id', requirePermission('hr_directory', 'edit'), async (c
     recordAuditLog({ businessId: emp.businessId, userId: user.id, action: 'HR_EMPLOYEE_UPDATED', entity: 'employees', entityId: emp.id, details: { empCode: emp.empCode }, client });
   });
 
-  return c.json({ employee: canViewSalary(user) ? toSensitiveEmployeeDto(emp) : toDirectoryEmployeeDto(emp) });
+  return c.json({ employee: formatEmployeeForUser(emp, user) });
 });
 
 // Bank Details Submission (Maker) & Verification (Checker) - HR-002 & HR-006
@@ -420,7 +481,7 @@ hrV1.post('/employees/:id/bank', requirePermission('hr_sensitive', 'edit'), asyn
     recordAuditLog({ businessId, userId: user.id, action: 'HR_BANK_SUBMITTED', entity: 'employees', entityId: emp.id, details: { masked: emp.bankAccountMasked, ifsc }, client });
   });
 
-  return c.json({ employee: toSensitiveEmployeeDto(emp) });
+  return c.json({ employee: formatEmployeeForUser(emp, user) });
 });
 
 hrV1.post('/employees/:id/bank/verify', requirePermission('hr_sensitive', 'edit'), async (c) => {
@@ -442,7 +503,60 @@ hrV1.post('/employees/:id/bank/verify', requirePermission('hr_sensitive', 'edit'
     if (client) await upsertEmployeeRel(client, emp);
     recordAuditLog({ businessId, userId: user.id, action: `HR_BANK_${decision.toUpperCase()}`, entity: 'employees', entityId: emp.id, details: { masked: emp.bankAccountMasked }, client });
   });
-  return c.json({ employee: toSensitiveEmployeeDto(emp) });
+  return c.json({ employee: formatEmployeeForUser(emp, user) });
+});
+
+// HR-014 Probation Review Workflow (Confirm / Extend / Terminate)
+hrV1.post('/employees/:id/probation-review', requirePermission('hr_directory', 'edit'), async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c, body);
+  const user = c.get('user');
+  const emp = memoryStore.enterprise.employees.find((e) => e.id === id && e.businessId === businessId);
+  if (!emp) return c.json({ error: { code: 'NOT_FOUND', message: 'Employee not found' } }, 404);
+  assertBranchAccess(c, emp.branchId);
+
+  const outcome = String(body.outcome || '').toLowerCase();
+  if (!['confirm', 'extend', 'terminate'].includes(outcome)) {
+    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'outcome must be confirm, extend, or terminate' } }, 400);
+  }
+  const reviewDate = String(body.reviewDate || new Date().toISOString().split('T')[0]);
+  const rating = body.rating != null ? Number(body.rating) : null;
+  const notes = String(body.notes || '').trim();
+
+  await memoryStore.runAtomic(async (client) => {
+    if (outcome === 'confirm') {
+      emp.employmentStatus = 'active';
+      emp.confirmationDate = reviewDate;
+      emp.isActive = true;
+    } else if (outcome === 'extend') {
+      if (!body.extendedUntil) {
+        throw Object.assign(new Error('extendedUntil required when extending probation'), { statusCode: 400, code: 'VALIDATION_ERROR' });
+      }
+      emp.employmentStatus = 'probation';
+      emp.probationEndDate = String(body.extendedUntil);
+    } else if (outcome === 'terminate') {
+      emp.employmentStatus = 'terminated';
+      emp.isActive = false;
+      emp.exitDate = reviewDate;
+      emp.exitReason = notes || 'Probation termination';
+    }
+    if (client) await upsertEmployeeRel(client, emp);
+    const ev: EmployeeEvent = {
+      id: crypto.randomUUID(),
+      businessId,
+      employeeId: emp.id,
+      eventType: outcome === 'terminate' ? 'exit' : 'probation_confirmed',
+      effectiveDate: reviewDate,
+      payload: { outcome, rating, notes, extendedUntil: body.extendedUntil || null },
+      createdBy: user.id,
+      createdAt: new Date().toISOString(),
+    };
+    memoryStore.enterprise.employeeEvents.push(ev);
+    if (client) await insertEmployeeEventRel(client, ev);
+    recordAuditLog({ businessId, userId: user.id, action: 'HR_PROBATION_REVIEWED', entity: 'employees', entityId: emp.id, details: { outcome, reviewDate }, client });
+  });
+  return c.json({ employee: formatEmployeeForUser(emp, user) });
 });
 
 // Delete guard: Permanently delete unused employees, or block if referenced in payroll
@@ -468,6 +582,132 @@ hrV1.delete('/employees/:id', requirePermission('hr_directory', 'delete'), async
     recordAuditLog({ businessId, userId: c.get('user').id, action: 'HR_EMPLOYEE_DELETED', entity: 'employees', entityId: emp.id, details: { empCode: emp.empCode, name: emp.name }, client });
   });
   return c.json({ success: true, deleted: true });
+});
+
+// HR-006 Phase C Employee Documents, Expiry Reminders & Official Letters
+hrV1.get('/employees/documents/expiring', requirePermission('hr_directory', 'view'), (c) => {
+  const businessId = resolveEffectiveBusinessId(c);
+  const user = c.get('user');
+  const days = Math.max(1, Math.min(365, Number(c.req.query('days') || 30)));
+  const cutoff = new Date(Date.now() + days * 86400000).toISOString().split('T')[0];
+  const allowedEmps = new Map(
+    filterByTenantAndBranch(memoryStore.enterprise.employees, c, { allowUnassignedBranch: !isBranchRestrictedUser(user) }).map((e) => [e.id, e])
+  );
+  const docs = memoryStore.enterprise.employeeDocuments
+    .filter((d) => d.businessId === businessId && allowedEmps.has(d.employeeId) && d.expiryDate && d.expiryDate <= cutoff)
+    .map(({ fileDataBase64, ...meta }) => ({
+      ...meta,
+      empCode: allowedEmps.get(meta.employeeId)?.empCode,
+      employeeName: allowedEmps.get(meta.employeeId)?.name,
+    }));
+  return c.json({ cutoffDate: cutoff, expiringDocuments: docs });
+});
+
+hrV1.get('/employees/:id/documents', requirePermission('hr_directory', 'view'), (c) => {
+  const id = c.req.param('id');
+  const user = c.get('user');
+  const businessId = resolveEffectiveBusinessId(c);
+  const emp = memoryStore.enterprise.employees.find((e) => e.id === id && e.businessId === businessId);
+  if (!emp) return c.json({ error: { code: 'NOT_FOUND', message: 'Employee not found' } }, 404);
+  assertBranchAccess(c, emp.branchId);
+  const includeData = c.req.query('includeData') === 'true' && (canViewSensitive(user) || emp.userId === user.id);
+  const docs = memoryStore.enterprise.employeeDocuments
+    .filter((d) => d.businessId === businessId && d.employeeId === emp.id)
+    .map((d) => (includeData ? d : { ...d, fileDataBase64: undefined }));
+  return c.json({ documents: docs });
+});
+
+hrV1.post('/employees/:id/documents', requirePermission('hr_directory', 'edit'), async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req.json();
+  const user = c.get('user');
+  const businessId = resolveEffectiveBusinessId(c, body);
+  const emp = memoryStore.enterprise.employees.find((e) => e.id === id && e.businessId === businessId);
+  if (!emp) return c.json({ error: { code: 'NOT_FOUND', message: 'Employee not found' } }, 404);
+  assertBranchAccess(c, emp.branchId);
+
+  const docType = String(body.docType || '').trim();
+  const title = String(body.title || '').trim();
+  if (!docType || !title) {
+    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'docType and title are required' } }, 400);
+  }
+  const mimeType = body.mimeType ? String(body.mimeType).toLowerCase() : null;
+  const allowedMimes = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']);
+  if (mimeType && !allowedMimes.has(mimeType)) {
+    return c.json({ error: { code: 'INVALID_FILE_TYPE', message: 'Only PDF, PNG, JPEG, or WEBP attachments permitted' } }, 400);
+  }
+  const rawBase64 = body.fileDataBase64 ? String(body.fileDataBase64) : null;
+  const fileSizeBytes = rawBase64 ? Math.ceil((rawBase64.length * 3) / 4) : Number(body.fileSizeBytes || 0);
+  if (fileSizeBytes > 2 * 1024 * 1024) {
+    return c.json({ error: { code: 'FILE_TOO_LARGE', message: 'Document exceeds 2MB limit' } }, 400);
+  }
+
+  const doc: EmployeeDocument = {
+    id: crypto.randomUUID(),
+    businessId,
+    employeeId: emp.id,
+    docType,
+    title,
+    issueDate: body.issueDate || null,
+    expiryDate: body.expiryDate || null,
+    mimeType,
+    fileSizeBytes,
+    fileDataBase64: rawBase64,
+    storageUrl: body.storageUrl || null,
+    uploadedBy: user.id,
+    createdAt: new Date().toISOString(),
+  };
+  await memoryStore.runAtomic(async (client) => {
+    memoryStore.enterprise.employeeDocuments.push(doc);
+    if (client) await insertEmployeeDocumentRel(client, doc);
+    recordAuditLog({ businessId, userId: user.id, action: 'HR_EMPLOYEE_DOCUMENT_UPLOADED', entity: 'employee_documents', entityId: doc.id, details: { empCode: emp.empCode, docType, expiryDate: doc.expiryDate }, client });
+  });
+  return c.json({ document: { ...doc, fileDataBase64: undefined } }, 201);
+});
+
+hrV1.delete('/employees/:id/documents/:docId', requirePermission('hr_directory', 'delete'), async (c) => {
+  const { id, docId } = c.req.param();
+  const businessId = resolveEffectiveBusinessId(c);
+  const emp = memoryStore.enterprise.employees.find((e) => e.id === id && e.businessId === businessId);
+  if (!emp) return c.json({ error: { code: 'NOT_FOUND', message: 'Employee not found' } }, 404);
+  assertBranchAccess(c, emp.branchId);
+  const idx = memoryStore.enterprise.employeeDocuments.findIndex((d) => d.id === docId && d.employeeId === emp.id && d.businessId === businessId);
+  if (idx < 0) return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
+  await memoryStore.runAtomic(async (client) => {
+    memoryStore.enterprise.employeeDocuments.splice(idx, 1);
+    if (client) await client.query(`DELETE FROM employee_documents WHERE id = $1 AND business_id = $2`, [docId, businessId]);
+    recordAuditLog({ businessId, userId: c.get('user').id, action: 'HR_EMPLOYEE_DOCUMENT_DELETED', entity: 'employee_documents', entityId: docId, details: { empCode: emp.empCode }, client });
+  });
+  return c.json({ success: true });
+});
+
+hrV1.get('/employees/:id/letter', requirePermission('hr_directory', 'view'), (c) => {
+  const id = c.req.param('id');
+  const letterType = String(c.req.query('type') || 'appointment').toLowerCase();
+  if (!['appointment', 'confirmation', 'experience', 'relieving'].includes(letterType)) {
+    return c.json({ error: { code: 'INVALID_LETTER_TYPE', message: 'type must be appointment, confirmation, experience, or relieving' } }, 400);
+  }
+  const businessId = resolveEffectiveBusinessId(c);
+  const user = c.get('user');
+  const emp = memoryStore.enterprise.employees.find((e) => e.id === id && e.businessId === businessId);
+  if (!emp) return c.json({ error: { code: 'NOT_FOUND', message: 'Employee not found' } }, 404);
+  assertBranchAccess(c, emp.branchId);
+  const biz = memoryStore.businesses.find((b) => b.id === businessId);
+  return c.json({
+    letterType,
+    generatedDate: new Date().toISOString().split('T')[0],
+    employer: { name: biz?.name || 'Company', address: biz?.address || '', gstin: biz?.gstin || '' },
+    employee: {
+      empCode: emp.empCode,
+      name: emp.name,
+      designation: emp.designation || 'Associate',
+      department: emp.department || 'Operations',
+      joinedDate: emp.joinedDate,
+      confirmationDate: emp.confirmationDate || null,
+      exitDate: emp.exitDate || null,
+      ...(canViewSalary(user) ? { basicSalaryPaise: emp.basicSalary, hraPaise: emp.hra } : {}),
+    },
+  });
 });
 
 // Bulk Employee Import Preview (validates rows cleanly before commit)
@@ -517,6 +757,8 @@ hrV1.post('/shifts', requirePermission('hr_attendance', 'create'), async (c) => 
     endMin,
     breakMins: Number(body.breakMins ?? 0),
     graceMins: Number(body.graceMins ?? 15),
+    earlyDepartureGraceMins: Number(body.earlyDepartureGraceMins ?? 15),
+    minOvertimeMins: Number(body.minOvertimeMins ?? 30),
     isOvernight: Boolean(body.isOvernight ?? endMin <= startMin),
     weeklyOffs: Array.isArray(body.weeklyOffs) ? body.weeklyOffs : [0],
     timezone: 'Asia/Kolkata',
@@ -644,31 +886,191 @@ hrV1.get('/attendance/daily', requirePermission('hr_attendance', 'view'), (c) =>
   });
 });
 
+hrV1.post('/attendance/daily', requirePermission('hr_attendance', 'edit'), async (c) => {
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c, body);
+  const user = c.get('user');
+  const rows: any[] = Array.isArray(body.records) ? body.records : [body];
+  const saved: AttendanceDailyRecord[] = [];
+
+  try {
+    await memoryStore.runAtomic(async (client) => {
+      for (const r of rows) {
+        const emp = memoryStore.enterprise.employees.find((e) => e.id === r.employeeId && e.businessId === businessId);
+        if (!emp) throw Object.assign(new Error(`Employee not found: ${r.employeeId}`), { statusCode: 404, code: 'EMPLOYEE_NOT_FOUND' });
+        assertBranchAccess(c, emp.branchId);
+        const attendanceDate = String(r.attendanceDate || '');
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(attendanceDate)) {
+          throw Object.assign(new Error('Valid YYYY-MM-DD attendanceDate required'), { statusCode: 400, code: 'INVALID_DATE' });
+        }
+        const periodYm = attendanceDate.slice(0, 7);
+        const closedPeriod = memoryStore.enterprise.attendancePeriods.find(
+          (ap) => ap.businessId === businessId && ap.periodYm === periodYm && ap.status === 'closed'
+        );
+        if (closedPeriod) {
+          throw Object.assign(new Error(`Attendance period ${periodYm} is closed; reopen before editing`), {
+            statusCode: 403,
+            code: 'ATTENDANCE_PERIOD_CLOSED',
+          });
+        }
+        let rec = memoryStore.enterprise.attendanceDaily.find(
+          (d) => d.businessId === businessId && d.employeeId === emp.id && d.attendanceDate === attendanceDate
+        );
+        if (rec?.locked) {
+          throw Object.assign(new Error(`Attendance date ${attendanceDate} is locked`), { statusCode: 403, code: 'ATTENDANCE_LOCKED' });
+        }
+        const validStatuses = ['present', 'absent', 'half_day', 'holiday', 'weekly_off', 'leave', 'missing_punch', 'wfh'];
+        const status = validStatuses.includes(r.status) ? r.status : 'present';
+        if (!rec) {
+          rec = {
+            id: crypto.randomUUID(),
+            businessId,
+            branchId: emp.branchId || null,
+            employeeId: emp.id,
+            attendanceDate,
+            shiftId: r.shiftId || emp.shiftId || null,
+            status,
+            workMinutes: Math.max(0, Math.round(Number(r.workMinutes ?? (status === 'present' ? 480 : status === 'half_day' ? 240 : 0)))),
+            overtimeMinutes: Math.max(0, Math.round(Number(r.overtimeMinutes || 0))),
+            lateMinutes: Math.max(0, Math.round(Number(r.lateMinutes || 0))),
+            notes: r.notes || null,
+            locked: false,
+          };
+          memoryStore.enterprise.attendanceDaily.push(rec);
+        } else {
+          rec.status = status;
+          rec.workMinutes = Math.max(0, Math.round(Number(r.workMinutes ?? rec.workMinutes)));
+          rec.overtimeMinutes = Math.max(0, Math.round(Number(r.overtimeMinutes ?? rec.overtimeMinutes)));
+          rec.lateMinutes = Math.max(0, Math.round(Number(r.lateMinutes ?? rec.lateMinutes)));
+          rec.notes = r.notes ?? rec.notes;
+        }
+        if (client) await upsertAttendanceDailyRel(client, rec);
+        saved.push(rec);
+      }
+      recordAuditLog({ businessId, userId: user.id, action: 'ATTENDANCE_DAILY_RECORDED', entity: 'attendance_daily', entityId: saved[0]?.id || null, details: { count: saved.length }, client });
+    });
+  } catch (err: any) {
+    if (err?.statusCode) return c.json({ error: { code: err.code || 'ATTENDANCE_ERROR', message: err.message } }, err.statusCode);
+    throw err;
+  }
+  return c.json({ daily: saved }, 201);
+});
+
 hrV1.post('/attendance/periods/:periodYm/close', requirePermission('hr_attendance', 'edit'), async (c) => {
   const periodYm = c.req.param('periodYm');
-  const businessId = resolveEffectiveBusinessId(c);
+  const body = await c.req.json().catch(() => ({}));
+  const businessId = resolveEffectiveBusinessId(c, body);
   const user = c.get('user');
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(periodYm)) return c.json({ error: { code: 'INVALID_PERIOD', message: 'YYYY-MM required' } }, 400);
+  if (isBranchRestrictedUser(user)) {
+    return c.json({ error: { code: 'FORBIDDEN', message: 'Company-wide attendance closure requires non-branch-restricted access' } }, 403);
+  }
+
+  const dates = enumerateMonthDates(periodYm);
+  const monthStart = dates[0];
+  const monthEnd = dates[dates.length - 1];
+  const activeEmps = memoryStore.enterprise.employees.filter(
+    (e) =>
+      e.businessId === businessId &&
+      (!e.joinedDate || e.joinedDate <= monthEnd) &&
+      (!e.exitDate || e.exitDate >= monthStart) &&
+      (e.isActive !== false || Boolean(e.exitDate && e.exitDate >= monthStart))
+  );
+
+  const shifts = memoryStore.enterprise.shiftTemplates.filter((s) => s.businessId === businessId && s.isActive);
+  const holidays = memoryStore.enterprise.holidays.filter((h) => h.businessId === businessId && h.holidayDate.startsWith(periodYm));
   const daily = memoryStore.enterprise.attendanceDaily.filter((d) => d.businessId === businessId && d.attendanceDate.startsWith(periodYm));
-  const summary: Record<string, { presentDays: number; halfDays: number; absentDays: number; overtimeMinutes: number }> = {};
+  const approvedLeaves = memoryStore.enterprise.attendanceLeaves.filter(
+    (l) => l.businessId === businessId && l.recordType === 'leave' && l.status === 'approved'
+  );
+
+  const dailyByEmpDate = new Map<string, AttendanceDailyRecord>();
   for (const d of daily) {
-    const s = summary[d.employeeId] || { presentDays: 0, halfDays: 0, absentDays: 0, overtimeMinutes: 0 };
-    if (d.status === 'present' || d.status === 'wfh' || d.status === 'holiday' || d.status === 'weekly_off' || d.status === 'leave') s.presentDays += 1;
-    else if (d.status === 'half_day') { s.presentDays += 0.5; s.halfDays += 1; }
-    else s.absentDays += 1;
-    s.overtimeMinutes += d.overtimeMinutes || 0;
-    summary[d.employeeId] = s;
+    dailyByEmpDate.set(`${d.employeeId}:${d.attendanceDate}`, d);
+  }
+
+  const unresolved: Array<{ employeeId: string; empCode: string; date: string; reason: string }> = [];
+  const summary: Record<string, { presentDays: number; halfDays: number; absentDays: number; missingDays: number; overtimeMinutes: number }> = {};
+
+  for (const emp of activeEmps) {
+    const empShift = (emp.shiftId ? shifts.find((s) => s.id === emp.shiftId) : null) || shifts.find((s) => !s.branchId || s.branchId === emp.branchId) || null;
+    const offs = new Set<number>(empShift?.weeklyOffs ?? [0]);
+    const empHolidays = new Set(holidays.filter((h) => !h.branchId || !emp.branchId || h.branchId === emp.branchId).map((h) => h.holidayDate));
+    const empLeaves = approvedLeaves.filter((l) => l.employeeId === emp.id);
+
+    const s = { presentDays: 0, halfDays: 0, absentDays: 0, missingDays: 0, overtimeMinutes: 0 };
+    for (const dt of dates) {
+      if (emp.joinedDate && dt < emp.joinedDate) continue;
+      if (emp.exitDate && dt > emp.exitDate) continue;
+      const dayIdx = new Date(`${dt}T00:00:00Z`).getUTCDay();
+      const rec = dailyByEmpDate.get(`${emp.id}:${dt}`);
+      const hasLeave = empLeaves.some((l) => l.fromDate <= dt && l.toDate >= dt);
+
+      if (rec) {
+        if (rec.status === 'missing_punch') {
+          unresolved.push({ employeeId: emp.id, empCode: emp.empCode, date: dt, reason: 'missing_punch' });
+          s.missingDays += 1;
+          s.absentDays += 1;
+        } else if (rec.status === 'present' || rec.status === 'wfh' || rec.status === 'holiday' || rec.status === 'weekly_off' || rec.status === 'leave') {
+          s.presentDays += 1;
+        } else if (rec.status === 'half_day') {
+          s.presentDays += 0.5;
+          s.halfDays += 1;
+          s.absentDays += 0.5;
+        } else {
+          s.absentDays += 1;
+        }
+        s.overtimeMinutes += rec.overtimeMinutes || 0;
+      } else if (hasLeave) {
+        s.presentDays += 1;
+      } else if (offs.has(dayIdx) || empHolidays.has(dt)) {
+        s.presentDays += 1;
+      } else {
+        unresolved.push({ employeeId: emp.id, empCode: emp.empCode, date: dt, reason: 'missing_record' });
+        s.missingDays += 1;
+        s.absentDays += 1;
+      }
+    }
+    summary[emp.id] = s;
+  }
+
+  const exemptionReason = String(body.exemptionReason || '').trim();
+  const canApproveExemption = user.role === 'super_admin' || user.role === 'owner' || hasMenuPermission(user, 'hr_attendance', 'delete');
+  if (unresolved.length > 0 && (!exemptionReason || !canApproveExemption)) {
+    return c.json(
+      {
+        error: {
+          code: 'MISSING_ATTENDANCE',
+          message: `${unresolved.length} mandatory employee attendance record(s) missing or incomplete for ${periodYm}. Record daily attendance or provide authorized exemptionReason.`,
+          unresolvedCount: unresolved.length,
+          sample: unresolved.slice(0, 20),
+        },
+      },
+      400
+    );
   }
 
   let rec = memoryStore.enterprise.attendancePeriods.find((p) => p.businessId === businessId && p.periodYm === periodYm);
   await memoryStore.runAtomic(async (client) => {
     if (!rec) {
-      rec = { id: crypto.randomUUID(), businessId, periodYm, status: 'closed', closedBy: user.id, closedAt: new Date().toISOString(), snapshot: summary };
+      rec = {
+        id: crypto.randomUUID(),
+        businessId,
+        periodYm,
+        status: 'closed',
+        closedBy: user.id,
+        closedAt: new Date().toISOString(),
+        exemptionReason: exemptionReason || null,
+        exemptionApprovedBy: exemptionReason ? user.id : null,
+        snapshot: summary,
+      };
       memoryStore.enterprise.attendancePeriods.push(rec);
     } else {
       rec.status = 'closed';
       rec.closedBy = user.id;
       rec.closedAt = new Date().toISOString();
+      rec.exemptionReason = exemptionReason || null;
+      rec.exemptionApprovedBy = exemptionReason ? user.id : null;
       rec.snapshot = summary;
     }
     for (const d of daily) {
@@ -676,9 +1078,352 @@ hrV1.post('/attendance/periods/:periodYm/close', requirePermission('hr_attendanc
       if (client) await upsertAttendanceDailyRel(client, d);
     }
     if (client) await upsertAttendancePeriodRel(client, rec);
-    recordAuditLog({ businessId, userId: user.id, action: 'ATTENDANCE_PERIOD_CLOSED', entity: 'attendance_periods', entityId: rec.id, details: { periodYm }, client });
+    recordAuditLog({
+      businessId,
+      userId: user.id,
+      action: exemptionReason ? 'ATTENDANCE_PERIOD_CLOSED_WITH_EXEMPTION' : 'ATTENDANCE_PERIOD_CLOSED',
+      entity: 'attendance_periods',
+      entityId: rec.id,
+      details: { periodYm, unresolvedCount: unresolved.length, exemptionReason: exemptionReason || null },
+      client,
+    });
+  });
+  return c.json({ period: rec, unresolvedCount: unresolved.length });
+});
+
+hrV1.post('/attendance/periods/:periodYm/reopen', requirePermission('hr_attendance', 'delete'), async (c) => {
+  const periodYm = c.req.param('periodYm');
+  const body = await c.req.json().catch(() => ({}));
+  const businessId = resolveEffectiveBusinessId(c, body);
+  const user = c.get('user');
+  const reason = String(body.reason || '').trim();
+  if (!reason) {
+    return c.json({ error: { code: 'REASON_REQUIRED', message: 'Reopen reason is required for audit trail' } }, 400);
+  }
+  const rec = memoryStore.enterprise.attendancePeriods.find((p) => p.businessId === businessId && p.periodYm === periodYm);
+  if (!rec || rec.status !== 'closed') {
+    return c.json({ error: { code: 'NOT_CLOSED', message: 'Attendance period is not currently closed' } }, 400);
+  }
+  const hasPostedPayroll = memoryStore.enterprise.payrollRuns.some(
+    (r) => r.businessId === businessId && r.periodYm === periodYm && r.status === 'posted'
+  );
+  if (hasPostedPayroll) {
+    return c.json({ error: { code: 'PAYROLL_ALREADY_POSTED', message: 'Reverse posted payroll run before reopening attendance period' } }, 409);
+  }
+
+  const daily = memoryStore.enterprise.attendanceDaily.filter((d) => d.businessId === businessId && d.attendanceDate.startsWith(periodYm));
+  await memoryStore.runAtomic(async (client) => {
+    rec.status = 'open';
+    rec.reopenedBy = user.id;
+    rec.reopenedAt = new Date().toISOString();
+    for (const d of daily) {
+      d.locked = false;
+      if (client) await upsertAttendanceDailyRel(client, d);
+    }
+    if (client) await upsertAttendancePeriodRel(client, rec);
+    recordAuditLog({ businessId, userId: user.id, action: 'ATTENDANCE_PERIOD_REOPENED', entity: 'attendance_periods', entityId: rec.id, details: { periodYm, reason }, client });
   });
   return c.json({ period: rec });
+});
+
+// HR-008 Phase C: Employee Shift Rosters, Bulk Import Preview/Commit, Regularization/Overtime/Comp-Off Requests & Attendance Register
+hrV1.get('/shifts/rosters', requirePermission('hr_attendance', 'view'), (c) => {
+  const user = c.get('user');
+  const businessId = resolveEffectiveBusinessId(c);
+  const allowedEmpIds = new Set(
+    filterByTenantAndBranch(memoryStore.enterprise.employees, c, { allowUnassignedBranch: !isBranchRestrictedUser(user) }).map((e) => e.id)
+  );
+  return c.json({
+    rosters: memoryStore.enterprise.shiftRosters.filter((sr) => sr.businessId === businessId && allowedEmpIds.has(sr.employeeId)),
+  });
+});
+
+hrV1.post('/shifts/rosters', requirePermission('hr_attendance', 'create'), async (c) => {
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c, body);
+  const emp = memoryStore.enterprise.employees.find((e) => e.id === body.employeeId && e.businessId === businessId);
+  if (!emp) return c.json({ error: { code: 'EMPLOYEE_NOT_FOUND', message: 'Employee not found' } }, 404);
+  assertBranchAccess(c, emp.branchId);
+  const shift = memoryStore.enterprise.shiftTemplates.find((s) => s.id === body.shiftId && s.businessId === businessId);
+  if (!shift) return c.json({ error: { code: 'SHIFT_NOT_FOUND', message: 'Shift template not found' } }, 404);
+
+  const roster: ShiftRoster = {
+    id: crypto.randomUUID(),
+    businessId,
+    employeeId: emp.id,
+    shiftId: shift.id,
+    effectiveFrom: String(body.effectiveFrom || new Date().toISOString().split('T')[0]),
+    effectiveTo: body.effectiveTo || null,
+    rotationCycleDays: Number(body.rotationCycleDays || 0),
+    rotationShiftIds: Array.isArray(body.rotationShiftIds) ? body.rotationShiftIds : [],
+    createdBy: c.get('user').id,
+    createdAt: new Date().toISOString(),
+  };
+  await memoryStore.runAtomic(async (client) => {
+    memoryStore.enterprise.shiftRosters.push(roster);
+    emp.shiftId = shift.id;
+    if (client) {
+      await insertShiftRosterRel(client, roster);
+      await upsertEmployeeRel(client, emp);
+    }
+  });
+  return c.json({ roster }, 201);
+});
+
+hrV1.post('/attendance/import/preview', requirePermission('hr_attendance', 'create'), async (c) => {
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c, body);
+  const rows: any[] = Array.isArray(body.rows) ? body.rows : [];
+  const empByCode = new Map(memoryStore.enterprise.employees.filter((e) => e.businessId === businessId).map((e) => [e.empCode.toUpperCase(), e]));
+  const seenKeys = new Set<string>();
+  const validStatuses = new Set(['present', 'absent', 'half_day', 'holiday', 'weekly_off', 'leave', 'missing_punch', 'wfh']);
+
+  const results = rows.map((r, idx) => {
+    const errors: string[] = [];
+    const empCode = String(r.empCode || '').trim().toUpperCase();
+    const attendanceDate = String(r.attendanceDate || '').trim();
+    const status = String(r.status || 'present').trim().toLowerCase();
+    const emp = empByCode.get(empCode);
+    if (!emp) errors.push(`Unknown empCode '${empCode}'`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(attendanceDate)) errors.push('Invalid YYYY-MM-DD attendanceDate');
+    else {
+      const closed = memoryStore.enterprise.attendancePeriods.some(
+        (ap) => ap.businessId === businessId && ap.periodYm === attendanceDate.slice(0, 7) && ap.status === 'closed'
+      );
+      if (closed) errors.push(`Period ${attendanceDate.slice(0, 7)} is closed`);
+    }
+    if (!validStatuses.has(status)) errors.push(`Invalid status '${status}'`);
+    const dedupKey = `${empCode}:${attendanceDate}`;
+    if (seenKeys.has(dedupKey)) errors.push('Duplicate row in import batch');
+    seenKeys.add(dedupKey);
+    const alreadyExists = emp && memoryStore.enterprise.attendanceDaily.some((d) => d.businessId === businessId && d.employeeId === emp.id && d.attendanceDate === attendanceDate);
+    if (alreadyExists) errors.push('Duplicate attendance record already exists for date');
+    return { rowNumber: idx + 1, empCode, employeeId: emp?.id || null, attendanceDate, status, workMinutes: Number(r.workMinutes ?? 480), overtimeMinutes: Number(r.overtimeMinutes ?? 0), valid: errors.length === 0, errors };
+  });
+
+  return c.json({ validCount: results.filter((x) => x.valid).length, invalidCount: results.filter((x) => !x.valid).length, results });
+});
+
+hrV1.post('/attendance/import/commit', requirePermission('hr_attendance', 'create'), async (c) => {
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c, body);
+  const rows: any[] = Array.isArray(body.rows) ? body.rows : [];
+  const empByCode = new Map(memoryStore.enterprise.employees.filter((e) => e.businessId === businessId).map((e) => [e.empCode.toUpperCase(), e]));
+  let imported = 0;
+  let skippedDuplicates = 0;
+
+  await memoryStore.runAtomic(async (client) => {
+    for (const r of rows) {
+      const emp = empByCode.get(String(r.empCode || '').trim().toUpperCase()) ||
+        memoryStore.enterprise.employees.find((e) => e.id === r.employeeId && e.businessId === businessId);
+      if (!emp) continue;
+      assertBranchAccess(c, emp.branchId);
+      const attendanceDate = String(r.attendanceDate || '');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(attendanceDate)) continue;
+      if (memoryStore.enterprise.attendancePeriods.some((ap) => ap.businessId === businessId && ap.periodYm === attendanceDate.slice(0, 7) && ap.status === 'closed')) {
+        throw Object.assign(new Error(`Attendance period ${attendanceDate.slice(0, 7)} is closed`), { statusCode: 403, code: 'ATTENDANCE_PERIOD_CLOSED' });
+      }
+      if (memoryStore.enterprise.attendanceDaily.some((d) => d.businessId === businessId && d.employeeId === emp.id && d.attendanceDate === attendanceDate)) {
+        skippedDuplicates++;
+        continue;
+      }
+      const status = (r.status || 'present') as AttendanceDailyRecord['status'];
+      const rec: AttendanceDailyRecord = {
+        id: crypto.randomUUID(),
+        businessId,
+        branchId: emp.branchId || null,
+        employeeId: emp.id,
+        attendanceDate,
+        shiftId: emp.shiftId || null,
+        status,
+        workMinutes: Math.max(0, Math.round(Number(r.workMinutes ?? (status === 'present' ? 480 : status === 'half_day' ? 240 : 0)))),
+        overtimeMinutes: Math.max(0, Math.round(Number(r.overtimeMinutes || 0))),
+        lateMinutes: Math.max(0, Math.round(Number(r.lateMinutes || 0))),
+        notes: 'Imported attendance',
+        locked: false,
+      };
+      memoryStore.enterprise.attendanceDaily.push(rec);
+      if (client) await upsertAttendanceDailyRel(client, rec);
+      imported++;
+    }
+  });
+  return c.json({ imported, skippedDuplicates }, 201);
+});
+
+hrV1.get('/attendance/requests', requireAnyPermission([['hr_attendance', 'view'], ['hr_ess', 'view']]), (c) => {
+  const user = c.get('user');
+  const businessId = resolveEffectiveBusinessId(c);
+  let allowedEmps = filterByTenantAndBranch(memoryStore.enterprise.employees, c, { allowUnassignedBranch: !isBranchRestrictedUser(user) });
+  if (!hasMenuPermission(user, 'hr_attendance', 'view')) {
+    allowedEmps = allowedEmps.filter((e) => e.userId === user.id);
+  }
+  const empMap = new Map(allowedEmps.map((e) => [e.id, e]));
+  const requests = memoryStore.enterprise.attendanceRequests
+    .filter((r) => r.businessId === businessId && empMap.has(r.employeeId))
+    .map((r) => ({ ...r, empCode: empMap.get(r.employeeId)?.empCode, employeeName: empMap.get(r.employeeId)?.name }));
+  return c.json({ requests });
+});
+
+hrV1.post('/attendance/requests', requireAnyPermission([['hr_attendance', 'create'], ['hr_ess', 'create']]), async (c) => {
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c, body);
+  const user = c.get('user');
+  let emp = memoryStore.enterprise.employees.find((e) => e.id === body.employeeId && e.businessId === businessId);
+  if (!hasMenuPermission(user, 'hr_attendance', 'create')) {
+    emp = memoryStore.enterprise.employees.find((e) => e.userId === user.id && e.businessId === businessId);
+  }
+  if (!emp) return c.json({ error: { code: 'EMPLOYEE_NOT_FOUND', message: 'Employee not found' } }, 404);
+  assertBranchAccess(c, emp.branchId);
+  const requestType = body.requestType as AttendanceRequest['requestType'];
+  if (!['regularization', 'overtime', 'comp_off'].includes(requestType)) {
+    return c.json({ error: { code: 'INVALID_REQUEST_TYPE', message: 'requestType must be regularization, overtime, or comp_off' } }, 400);
+  }
+  const attendanceDate = String(body.attendanceDate || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(attendanceDate)) {
+    return c.json({ error: { code: 'INVALID_DATE', message: 'attendanceDate YYYY-MM-DD required' } }, 400);
+  }
+  const reqRec: AttendanceRequest = {
+    id: crypto.randomUUID(),
+    businessId,
+    employeeId: emp.id,
+    requestType,
+    attendanceDate,
+    requestedStatus: body.requestedStatus || (requestType === 'regularization' ? 'present' : null),
+    overtimeMinutes: Math.max(0, Math.round(Number(body.overtimeMinutes || 0))),
+    compOffDays: Math.max(0, Number(body.compOffDays || (requestType === 'comp_off' ? 1 : 0))),
+    reason: String(body.reason || 'Requested').trim(),
+    status: 'pending',
+    createdBy: user.id,
+    createdAt: new Date().toISOString(),
+  };
+  await memoryStore.runAtomic(async (client) => {
+    memoryStore.enterprise.attendanceRequests.push(reqRec);
+    if (client) await upsertAttendanceRequestRel(client, reqRec);
+  });
+  return c.json({ request: reqRec }, 201);
+});
+
+hrV1.post('/attendance/requests/:id/review', requirePermission('hr_attendance', 'edit'), async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c, body);
+  const user = c.get('user');
+  const reqRec = memoryStore.enterprise.attendanceRequests.find((r) => r.id === id && r.businessId === businessId);
+  if (!reqRec) return c.json({ error: { code: 'NOT_FOUND', message: 'Attendance request not found' } }, 404);
+  const emp = memoryStore.enterprise.employees.find((e) => e.id === reqRec.employeeId && e.businessId === businessId);
+  if (!emp) return c.json({ error: { code: 'EMPLOYEE_NOT_FOUND', message: 'Employee not found' } }, 404);
+  assertBranchAccess(c, emp.branchId);
+  if (emp.userId && emp.userId === user.id && user.role !== 'super_admin') {
+    return c.json({ error: { code: 'SELF_APPROVAL_FORBIDDEN', message: 'Employee cannot approve own attendance request' } }, 403);
+  }
+  if (reqRec.status !== 'pending') {
+    return c.json({ error: { code: 'INVALID_STATUS', message: `Request already ${reqRec.status}` } }, 409);
+  }
+  const decision = body.decision === 'rejected' ? 'rejected' : 'approved';
+  const periodYm = reqRec.attendanceDate.slice(0, 7);
+  if (decision === 'approved' && reqRec.requestType !== 'comp_off') {
+    const closed = memoryStore.enterprise.attendancePeriods.some((ap) => ap.businessId === businessId && ap.periodYm === periodYm && ap.status === 'closed');
+    if (closed) return c.json({ error: { code: 'ATTENDANCE_PERIOD_CLOSED', message: `Attendance period ${periodYm} is closed` } }, 403);
+  }
+
+  await withEntityLock(`att_req:${emp.id}`, () =>
+    memoryStore.runAtomic(async (client) => {
+      reqRec.status = decision;
+      reqRec.approvedBy = user.id;
+      if (decision === 'rejected') {
+        reqRec.rejectionReason = body.reason || 'Rejected';
+      } else {
+        if (reqRec.requestType === 'regularization' || reqRec.requestType === 'overtime') {
+          let dailyRec = memoryStore.enterprise.attendanceDaily.find(
+            (d) => d.businessId === businessId && d.employeeId === emp.id && d.attendanceDate === reqRec.attendanceDate
+          );
+          if (!dailyRec) {
+            dailyRec = {
+              id: crypto.randomUUID(),
+              businessId,
+              branchId: emp.branchId || null,
+              employeeId: emp.id,
+              attendanceDate: reqRec.attendanceDate,
+              shiftId: emp.shiftId || null,
+              status: reqRec.requestedStatus || 'present',
+              workMinutes: reqRec.requestedStatus === 'half_day' ? 240 : 480,
+              overtimeMinutes: reqRec.overtimeMinutes || 0,
+              lateMinutes: 0,
+              notes: `${reqRec.requestType}: ${reqRec.reason}`,
+              locked: false,
+            };
+            memoryStore.enterprise.attendanceDaily.push(dailyRec);
+          } else {
+            if (reqRec.requestType === 'regularization' && reqRec.requestedStatus) {
+              dailyRec.status = reqRec.requestedStatus;
+              if (dailyRec.workMinutes === 0) dailyRec.workMinutes = reqRec.requestedStatus === 'half_day' ? 240 : 480;
+            }
+            if (reqRec.overtimeMinutes && reqRec.overtimeMinutes > 0) {
+              dailyRec.overtimeMinutes = (dailyRec.overtimeMinutes || 0) + reqRec.overtimeMinutes;
+            }
+          }
+          if (client) await upsertAttendanceDailyRel(client, dailyRec);
+        } else if (reqRec.requestType === 'comp_off' && (reqRec.compOffDays || 0) > 0) {
+          const idem = `compoff:${reqRec.id}`;
+          if (!memoryStore.enterprise.leaveLedger.some((l) => l.businessId === businessId && l.idempotencyKey === idem)) {
+            const grant = Number(reqRec.compOffDays || 1);
+            emp.leaveBalance = Number((emp.leaveBalance + grant).toFixed(2));
+            if (client) await upsertEmployeeRel(client, emp);
+            const ledger: LeaveLedgerEntry = {
+              id: crypto.randomUUID(),
+              businessId,
+              employeeId: emp.id,
+              leaveTypeCode: 'CO',
+              entryType: 'adjustment',
+              unitDays: grant,
+              balanceAfter: emp.leaveBalance,
+              refId: reqRec.id,
+              idempotencyKey: idem,
+              notes: `Comp-off credit (${reqRec.attendanceDate}): ${reqRec.reason}`,
+              createdBy: user.id,
+              createdAt: new Date().toISOString(),
+            };
+            memoryStore.enterprise.leaveLedger.push(ledger);
+            if (client) await insertLeaveLedgerRel(client, ledger);
+          }
+        }
+      }
+      if (client) await upsertAttendanceRequestRel(client, reqRec);
+      recordAuditLog({ businessId, userId: user.id, action: `ATTENDANCE_REQUEST_${decision.toUpperCase()}`, entity: 'attendance_requests', entityId: reqRec.id, details: { requestType: reqRec.requestType, attendanceDate: reqRec.attendanceDate }, client });
+    })
+  );
+  return c.json({ request: reqRec, leaveBalance: emp.leaveBalance });
+});
+
+hrV1.get('/attendance/register', requirePermission('hr_attendance', 'view'), (c) => {
+  const user = c.get('user');
+  const businessId = resolveEffectiveBusinessId(c);
+  const periodYm = String(c.req.query('periodYm') || new Date().toISOString().slice(0, 7));
+  const branchFilter = c.req.query('branchId');
+  const deptFilter = c.req.query('department');
+  let emps = filterByTenantAndBranch(memoryStore.enterprise.employees, c, { allowUnassignedBranch: !isBranchRestrictedUser(user) });
+  if (branchFilter) emps = emps.filter((e) => e.branchId === branchFilter);
+  if (deptFilter) emps = emps.filter((e) => (e.department || '') === deptFilter);
+
+  const daily = memoryStore.enterprise.attendanceDaily.filter((d) => d.businessId === businessId && d.attendanceDate.startsWith(periodYm));
+  const rows = emps.map((e) => {
+    const empDaily = daily.filter((d) => d.employeeId === e.id);
+    return {
+      employeeId: e.id,
+      empCode: e.empCode,
+      name: e.name,
+      branchId: e.branchId || null,
+      department: e.department || 'Operations',
+      present: empDaily.filter((d) => d.status === 'present' || d.status === 'wfh').length,
+      halfDay: empDaily.filter((d) => d.status === 'half_day').length,
+      absent: empDaily.filter((d) => d.status === 'absent').length,
+      leave: empDaily.filter((d) => d.status === 'leave').length,
+      missingPunch: empDaily.filter((d) => d.status === 'missing_punch').length,
+      overtimeMinutes: empDaily.reduce((s, d) => s + (d.overtimeMinutes || 0), 0),
+      lateMinutes: empDaily.reduce((s, d) => s + (d.lateMinutes || 0), 0),
+    };
+  });
+  return c.json({ periodYm, rows });
 });
 
 // HR-003 & HR-009 Leave Types, Idempotent Accrual, Leave Requests & Ledger
@@ -704,7 +1449,13 @@ hrV1.post('/leave/types', requirePermission('hr_leave', 'create'), async (c) => 
     excludeHolidays: body.excludeHolidays !== false,
     accrualPerMonth: Number(body.accrualPerMonth || 0),
     maxCarryForward: Number(body.maxCarryForward || 0),
+    maxAccumulation: Number(body.maxAccumulation ?? 30),
     probationAllowed: body.probationAllowed !== false,
+    eligibleEmploymentTypes: Array.isArray(body.eligibleEmploymentTypes) ? body.eligibleEmploymentTypes : [],
+    allowNegativeBalance: Boolean(body.allowNegativeBalance),
+    maxNegativeDays: Number(body.maxNegativeDays || 0),
+    encashable: Boolean(body.encashable),
+    approvalLevels: Math.max(1, Math.min(3, Number(body.approvalLevels || 1))),
     isActive: true,
   };
   await memoryStore.runAtomic(async (client) => {
@@ -721,16 +1472,33 @@ hrV1.post('/leave/accrual', requirePermission('hr_leave', 'edit'), async (c) => 
   const periodYm = String(body.periodYm || new Date().toISOString().slice(0, 7));
   const leaveTypeCode = String(body.leaveTypeCode || 'EL').toUpperCase();
   const lt = memoryStore.enterprise.leaveTypes.find((t) => t.businessId === businessId && t.code === leaveTypeCode);
-  const units = Number(body.units ?? lt?.accrualPerMonth ?? 1);
-  if (!Number.isFinite(units) || units <= 0) return c.json({ error: { code: 'INVALID_UNITS', message: 'Accrual units must be > 0' } }, 400);
+  const baseUnits = Number(body.units ?? lt?.accrualPerMonth ?? 1);
+  if (!Number.isFinite(baseUnits) || baseUnits <= 0) return c.json({ error: { code: 'INVALID_UNITS', message: 'Accrual units must be > 0' } }, 400);
+  const calDays = getDaysInMonth(periodYm);
+  const monthEnd = `${periodYm}-${String(calDays).padStart(2, '0')}`;
 
   let creditedCount = 0;
   await memoryStore.runAtomic(async (client) => {
     const emps = memoryStore.enterprise.employees.filter((e) => e.businessId === businessId && e.isActive);
     for (const emp of emps) {
+      if (emp.joinedDate && emp.joinedDate > monthEnd) continue;
       const idemKey = `accrual:${emp.id}:${leaveTypeCode}:${periodYm}`;
       if (memoryStore.enterprise.leaveLedger.some((l) => l.businessId === businessId && l.idempotencyKey === idemKey)) continue;
-      emp.leaveBalance = Number((emp.leaveBalance + units).toFixed(2));
+
+      let empUnits = baseUnits;
+      if (emp.joinedDate && emp.joinedDate.startsWith(periodYm)) {
+        const joinDay = Number(emp.joinedDate.slice(8, 10));
+        const activeRatio = Math.max(0, (calDays - joinDay + 1) / calDays);
+        empUnits = Number((baseUnits * activeRatio).toFixed(2));
+        if (empUnits <= 0) continue;
+      }
+      if (lt?.maxAccumulation !== undefined && lt.maxAccumulation > 0) {
+        const room = Math.max(0, lt.maxAccumulation - emp.leaveBalance);
+        empUnits = Number(Math.min(empUnits, room).toFixed(2));
+        if (empUnits <= 0) continue;
+      }
+
+      emp.leaveBalance = Number((emp.leaveBalance + empUnits).toFixed(2));
       if (client) await upsertEmployeeRel(client, emp);
       const entry: LeaveLedgerEntry = {
         id: crypto.randomUUID(),
@@ -738,7 +1506,7 @@ hrV1.post('/leave/accrual', requirePermission('hr_leave', 'edit'), async (c) => 
         employeeId: emp.id,
         leaveTypeCode,
         entryType: 'accrual',
-        unitDays: units,
+        unitDays: empUnits,
         balanceAfter: emp.leaveBalance,
         idempotencyKey: idemKey,
         notes: `Monthly accrual ${periodYm} (${leaveTypeCode})`,
@@ -751,6 +1519,124 @@ hrV1.post('/leave/accrual', requirePermission('hr_leave', 'edit'), async (c) => 
     }
   });
   return c.json({ periodYm, leaveTypeCode, creditedEmployees: creditedCount });
+});
+
+hrV1.post('/leave/carry-forward', requirePermission('hr_leave', 'edit'), async (c) => {
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c, body);
+  const user = c.get('user');
+  const year = String(body.year || new Date().toISOString().slice(0, 4));
+  const leaveTypeCode = String(body.leaveTypeCode || 'EL').toUpperCase();
+  const lt = memoryStore.enterprise.leaveTypes.find((t) => t.businessId === businessId && t.code === leaveTypeCode);
+  const maxCf = Number(body.maxCarryForward ?? lt?.maxCarryForward ?? 15);
+  let lapsedEmployees = 0;
+
+  await memoryStore.runAtomic(async (client) => {
+    const emps = memoryStore.enterprise.employees.filter((e) => e.businessId === businessId && e.isActive);
+    for (const emp of emps) {
+      const idemKey = `carry:${emp.id}:${leaveTypeCode}:${year}`;
+      if (memoryStore.enterprise.leaveLedger.some((l) => l.businessId === businessId && l.idempotencyKey === idemKey)) continue;
+      if (emp.leaveBalance > maxCf) {
+        const lapsed = Number((emp.leaveBalance - maxCf).toFixed(2));
+        emp.leaveBalance = Number(maxCf.toFixed(2));
+        if (client) await upsertEmployeeRel(client, emp);
+        const expEntry: LeaveLedgerEntry = {
+          id: crypto.randomUUID(),
+          businessId,
+          employeeId: emp.id,
+          leaveTypeCode,
+          entryType: 'expiry',
+          unitDays: -lapsed,
+          balanceAfter: emp.leaveBalance,
+          idempotencyKey: idemKey,
+          notes: `Year-end carry-forward cap (${year}, max ${maxCf}d)`,
+          createdBy: user.id,
+          createdAt: new Date().toISOString(),
+        };
+        memoryStore.enterprise.leaveLedger.push(expEntry);
+        if (client) await insertLeaveLedgerRel(client, expEntry);
+        lapsedEmployees++;
+      }
+    }
+  });
+  return c.json({ year, leaveTypeCode, maxCarryForward: maxCf, lapsedEmployees });
+});
+
+hrV1.post('/leave/encashment', requirePermission('hr_leave', 'edit'), async (c) => {
+  const body = await c.req.json();
+  const businessId = resolveEffectiveBusinessId(c, body);
+  const user = c.get('user');
+  const emp = memoryStore.enterprise.employees.find((e) => e.id === body.employeeId && e.businessId === businessId);
+  if (!emp) return c.json({ error: { code: 'EMPLOYEE_NOT_FOUND', message: 'Employee not found' } }, 404);
+  assertBranchAccess(c, emp.branchId);
+  const days = Number(body.days || 0);
+  const leaveTypeCode = String(body.leaveTypeCode || 'EL').toUpperCase();
+  const lt = memoryStore.enterprise.leaveTypes.find((t) => t.businessId === businessId && t.code === leaveTypeCode);
+  if (lt && lt.encashable === false && body.overridePolicy !== true) {
+    return c.json({ error: { code: 'NOT_ENCASHABLE', message: `Leave type ${leaveTypeCode} is not encashable` } }, 400);
+  }
+  if (!Number.isFinite(days) || days <= 0 || days > emp.leaveBalance) {
+    return c.json({ error: { code: 'INVALID_ENCASHMENT_DAYS', message: `Requested ${days}d exceeds available balance ${emp.leaveBalance}d` } }, 400);
+  }
+
+  let encashAmountPaise = 0;
+  await withEntityLock(`leave_emp:${emp.id}`, () =>
+    memoryStore.runAtomic(async (client) => {
+      emp.leaveBalance = Number((emp.leaveBalance - days).toFixed(2));
+      if (client) await upsertEmployeeRel(client, emp);
+      encashAmountPaise = Math.round(((emp.basicSalary + emp.hra) / 30) * days);
+      const entry: LeaveLedgerEntry = {
+        id: crypto.randomUUID(),
+        businessId,
+        employeeId: emp.id,
+        leaveTypeCode,
+        entryType: 'encashment',
+        unitDays: -days,
+        balanceAfter: emp.leaveBalance,
+        idempotencyKey: body.idempotencyKey || `encash:${emp.id}:${Date.now()}`,
+        notes: `Leave encashment ${days}d (payout ${encashAmountPaise} paise)`,
+        createdBy: user.id,
+        createdAt: new Date().toISOString(),
+      };
+      memoryStore.enterprise.leaveLedger.push(entry);
+      if (client) await insertLeaveLedgerRel(client, entry);
+      recordAuditLog({ businessId, userId: user.id, action: 'HR_LEAVE_ENCASHED', entity: 'leave_ledger', entityId: entry.id, details: { days, encashAmountPaise }, client });
+    })
+  );
+  return c.json({ employeeId: emp.id, daysEncashed: days, encashAmountPaise, leaveBalance: emp.leaveBalance });
+});
+
+hrV1.get('/leave/calendar', requireAnyPermission([['hr_leave', 'view'], ['hr_ess', 'view']]), (c) => {
+  const user = c.get('user');
+  const businessId = resolveEffectiveBusinessId(c);
+  const fromDate = c.req.query('fromDate') || '2000-01-01';
+  const toDate = c.req.query('toDate') || '2099-12-31';
+  const branchFilter = c.req.query('branchId');
+  let emps = filterByTenantAndBranch(memoryStore.enterprise.employees, c, { allowUnassignedBranch: !isBranchRestrictedUser(user) });
+  if (branchFilter) emps = emps.filter((e) => e.branchId === branchFilter);
+  const empMap = new Map(emps.map((e) => [e.id, e]));
+  const events = memoryStore.enterprise.attendanceLeaves
+    .filter(
+      (l) =>
+        l.businessId === businessId &&
+        l.recordType === 'leave' &&
+        (l.status === 'approved' || l.status === 'pending') &&
+        empMap.has(l.employeeId) &&
+        !(l.toDate < fromDate || l.fromDate > toDate)
+    )
+    .map((l) => ({
+      id: l.id,
+      employeeId: l.employeeId,
+      empCode: empMap.get(l.employeeId)?.empCode,
+      employeeName: empMap.get(l.employeeId)?.name,
+      leaveTypeCode: l.leaveTypeCode,
+      fromDate: l.fromDate,
+      toDate: l.toDate,
+      days: l.days,
+      isHalfDay: l.isHalfDay,
+      status: l.status,
+    }));
+  return c.json({ events });
 });
 
 hrV1.get('/leave/ledger', requireAnyPermission([['hr_leave', 'view'], ['hr_ess', 'view']]), (c) => {
@@ -831,7 +1717,18 @@ hrV1.post('/leave/requests', requireAnyPermission([['hr_leave', 'create'], ['hr_
   if (overlap) return c.json({ error: { code: 'OVERLAPPING_LEAVE', message: 'Overlapping leave request already exists' } }, 409);
 
   const isUnpaid = lt ? !lt.isPaid : Boolean(body.isUnpaid);
-  if (!isUnpaid && emp.leaveBalance < days && !body.unpaidApproved) {
+  if (lt && lt.probationAllowed === false && emp.employmentStatus === 'probation') {
+    return c.json({ error: { code: 'PROBATION_LEAVE_RESTRICTED', message: `Leave type ${leaveTypeCode} is restricted during probation` } }, 400);
+  }
+  if (lt && Array.isArray(lt.eligibleEmploymentTypes) && lt.eligibleEmploymentTypes.length > 0) {
+    const empType = emp.employmentType || 'full_time';
+    if (!lt.eligibleEmploymentTypes.includes(empType)) {
+      return c.json({ error: { code: 'EMPLOYMENT_TYPE_INELIGIBLE', message: `Leave type ${leaveTypeCode} not applicable to ${empType}` } }, 400);
+    }
+  }
+
+  const maxNeg = lt?.allowNegativeBalance ? Number(lt.maxNegativeDays || 0) : 0;
+  if (!isUnpaid && emp.leaveBalance + maxNeg < days && !body.unpaidApproved) {
     return c.json({ error: { code: 'INSUFFICIENT_LEAVE_BALANCE', message: `Balance ${emp.leaveBalance}d is less than requested ${days}d` } }, 400);
   }
 
@@ -850,6 +1747,10 @@ hrV1.post('/leave/requests', requireAnyPermission([['hr_leave', 'create'], ['hr_
     status: 'pending',
     reason: body.reason || null,
     approvedBy: null,
+    currentApprovalLevel: 1,
+    requiredApprovalLevels: lt?.approvalLevels || 1,
+    approvalHistory: [],
+    isCompOff: leaveTypeCode === 'CO',
   };
   await memoryStore.runAtomic(async (client) => {
     memoryStore.enterprise.attendanceLeaves.push(rec);
@@ -860,7 +1761,8 @@ hrV1.post('/leave/requests', requireAnyPermission([['hr_leave', 'create'], ['hr_
 
 hrV1.post('/leave/requests/:id/approve', requirePermission('hr_leave', 'edit'), async (c) => {
   const id = c.req.param('id');
-  const businessId = resolveEffectiveBusinessId(c);
+  const body = await c.req.json().catch(() => ({}));
+  const businessId = resolveEffectiveBusinessId(c, body);
   const user = c.get('user');
   const rec = memoryStore.enterprise.attendanceLeaves.find((r) => r.id === id && r.businessId === businessId);
   if (!rec) return c.json({ error: { code: 'NOT_FOUND', message: 'Leave request not found' } }, 404);
@@ -884,7 +1786,27 @@ hrV1.post('/leave/requests/:id/approve', requirePermission('hr_leave', 'edit'), 
         if (rec.status !== 'pending') {
           throw Object.assign(new Error(`Leave already ${rec.status}`), { statusCode: 409, code: 'INVALID_STATUS' });
         }
-        if (!rec.isUnpaid && emp.leaveBalance < rec.days) {
+
+        const lt = memoryStore.enterprise.leaveTypes.find((t) => t.businessId === businessId && t.code === (rec.leaveTypeCode || 'EL'));
+        const reqLevels = rec.requiredApprovalLevels || lt?.approvalLevels || 1;
+        const curLevel = rec.currentApprovalLevel || 1;
+        const history = Array.isArray(rec.approvalHistory) ? rec.approvalHistory : [];
+        if (history.some((h) => h.approvedBy === user.id) && user.role !== 'super_admin') {
+          throw Object.assign(new Error('Same approver cannot approve multiple levels of this leave request'), { statusCode: 403, code: 'DUPLICATE_APPROVER' });
+        }
+
+        history.push({ level: curLevel, approvedBy: user.id, approvedAt: new Date().toISOString(), notes: body.notes || null });
+        rec.approvalHistory = history;
+
+        if (curLevel < reqLevels) {
+          rec.currentApprovalLevel = curLevel + 1;
+          if (client) await upsertAttendanceLeaveRel(client, rec);
+          recordAuditLog({ businessId, userId: user.id, action: 'HR_LEAVE_LEVEL_APPROVED', entity: 'attendance_leaves', entityId: rec.id, details: { level: curLevel, nextLevel: curLevel + 1 }, client });
+          return;
+        }
+
+        const maxNeg = lt?.allowNegativeBalance ? Number(lt.maxNegativeDays || 0) : 0;
+        if (!rec.isUnpaid && emp.leaveBalance + maxNeg < rec.days) {
           throw Object.assign(new Error(`Insufficient balance (${emp.leaveBalance}d) for ${rec.days}d leave`), { statusCode: 400, code: 'INSUFFICIENT_LEAVE_BALANCE' });
         }
         rec.status = 'approved';
@@ -918,6 +1840,29 @@ hrV1.post('/leave/requests/:id/approve', requirePermission('hr_leave', 'edit'), 
     throw err;
   }
   return c.json({ request: rec, leaveBalance: emp.leaveBalance });
+});
+
+hrV1.post('/leave/requests/:id/reject', requirePermission('hr_leave', 'edit'), async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req.json().catch(() => ({}));
+  const businessId = resolveEffectiveBusinessId(c, body);
+  const user = c.get('user');
+  const rec = memoryStore.enterprise.attendanceLeaves.find((r) => r.id === id && r.businessId === businessId);
+  if (!rec) return c.json({ error: { code: 'NOT_FOUND', message: 'Leave request not found' } }, 404);
+  const emp = memoryStore.enterprise.employees.find((e) => e.id === rec.employeeId && e.businessId === businessId);
+  if (!emp) return c.json({ error: { code: 'EMPLOYEE_NOT_FOUND', message: 'Employee not found' } }, 404);
+  assertBranchAccess(c, emp.branchId);
+  if (rec.status !== 'pending') {
+    return c.json({ error: { code: 'INVALID_STATUS', message: `Leave already ${rec.status}` } }, 409);
+  }
+  await memoryStore.runAtomic(async (client) => {
+    rec.status = 'rejected';
+    rec.approvedBy = user.id;
+    rec.rejectionReason = String(body.reason || 'Rejected').trim();
+    if (client) await upsertAttendanceLeaveRel(client, rec);
+    recordAuditLog({ businessId, userId: user.id, action: 'HR_LEAVE_REJECTED', entity: 'attendance_leaves', entityId: rec.id, details: { reason: rec.rejectionReason }, client });
+  });
+  return c.json({ request: rec });
 });
 
 hrV1.post('/leave/requests/:id/cancel', requireAnyPermission([['hr_leave', 'edit'], ['hr_ess', 'edit']]), async (c) => {

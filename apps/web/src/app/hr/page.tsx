@@ -101,8 +101,25 @@ export default function HrmsPage() {
   const [searchTerm, setSearchTerm] = useState('');
   const [daily, setDaily] = useState<any[]>([]);
   const [shifts, setShifts] = useState<any[]>([]);
+  const [rosters, setRosters] = useState<any[]>([]);
+  const [attRequests, setAttRequests] = useState<any[]>([]);
+  const [expiringDocs, setExpiringDocs] = useState<any[]>([]);
+  const [attPeriodYm, setAttPeriodYm] = useState(new Date().toISOString().slice(0, 7));
+  const [attReqType, setAttReqType] = useState<'regularization' | 'overtime' | 'comp_off'>('regularization');
+  const [attReqDate, setAttReqDate] = useState(new Date().toISOString().split('T')[0]);
+  const [attReqReason, setAttReqReason] = useState('');
+  const [attReqOtMins, setAttReqOtMins] = useState('60');
   const [leaves, setLeaves] = useState<any[]>([]);
-  const [recruitment, setRecruitment] = useState<any>({ requisitions: [], candidates: [] });
+  const [recruitment, setRecruitment] = useState<any>({ requisitions: [], candidates: [], interviews: [], onboardingTasks: [] });
+  const [perfData, setPerfData] = useState<any>({ kpiConfigs: [], cycles: [], reviews: [], incentives: [] });
+  const [essQueue, setEssQueue] = useState<any[]>([]);
+  const [reqTitle, setReqTitle] = useState('');
+  const [reqVacancies, setReqVacancies] = useState('1');
+  const [kpiCode, setKpiCode] = useState('DGP');
+  const [kpiName, setKpiName] = useState('Dealer Gross Penetration');
+  const [kpiFormula, setKpiFormula] = useState('ACH_PCT * 100');
+  const [kpiTarget, setKpiTarget] = useState('100');
+  const [cycleName, setCycleName] = useState('FY 2026-27 Annual Appraisal');
   const [incentives, setIncentives] = useState<any[]>([]);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -140,15 +157,20 @@ export default function HrmsPage() {
 
   const loadData = async (bizId?: string, showExited = includeExited) => {
     const activeBiz = bizId ?? business?.id;
-    const [dRes, eRes, bRes, aRes, sRes, lRes, rRes, iRes] = await Promise.allSettled([
+    const [dRes, eRes, bRes, aRes, sRes, rosRes, arRes, expRes, lRes, rRes, iRes, pRes, essQRes] = await Promise.allSettled([
       canDir ? api.get('/api/v1/hr/dashboard') : Promise.resolve(null),
       canDir ? api.get(`/api/v1/hr/employees?includeExited=${showExited ? 'true' : 'false'}`) : Promise.resolve({ employees: [] }),
       api.get('/api/v1/enterprise/branches'),
       canAtt ? api.get('/api/v1/hr/attendance/daily') : Promise.resolve({ daily: [] }),
       canAtt ? api.get('/api/v1/hr/attendance/setup') : Promise.resolve({ shifts: [] }),
+      canAtt ? api.get('/api/v1/hr/shifts/rosters') : Promise.resolve({ rosters: [] }),
+      canAtt ? api.get('/api/v1/hr/attendance/requests') : Promise.resolve({ requests: [] }),
+      canDir ? api.get('/api/v1/hr/employees/documents/expiring?days=30') : Promise.resolve({ expiringDocuments: [] }),
       canLeave ? api.get('/api/v1/hr/leave/requests') : Promise.resolve({ requests: [] }),
-      canRecruit ? api.get('/api/v1/hr/recruitment') : Promise.resolve({ requisitions: [], candidates: [] }),
+      canRecruit ? api.get('/api/v1/hr/recruitment') : Promise.resolve({ requisitions: [], candidates: [], interviews: [], onboardingTasks: [] }),
       canPerf ? api.get('/api/v1/hr/incentives') : Promise.resolve({ incentives: [] }),
+      canPerf ? api.get('/api/v1/hr/performance/overview') : Promise.resolve({ kpiConfigs: [], cycles: [], reviews: [], incentives: [] }),
+      canEditEmp ? api.get('/api/v1/hr/ess/requests') : Promise.resolve({ requests: [] }),
     ]);
     if (activeBiz && business?.id && activeBiz !== business.id) return;
     if (dRes.status === 'fulfilled' && dRes.value) setDash(dRes.value.metrics);
@@ -161,9 +183,14 @@ export default function HrmsPage() {
     if (bRes.status === 'fulfilled') setBranches(bRes.value.branches || []);
     if (aRes.status === 'fulfilled') setDaily(aRes.value.daily || []);
     if (sRes.status === 'fulfilled') setShifts(sRes.value.shifts || []);
+    if (rosRes.status === 'fulfilled') setRosters(rosRes.value.rosters || []);
+    if (arRes.status === 'fulfilled') setAttRequests(arRes.value.requests || []);
+    if (expRes.status === 'fulfilled') setExpiringDocs(expRes.value.expiringDocuments || []);
     if (lRes.status === 'fulfilled') setLeaves(lRes.value.requests || []);
     if (rRes.status === 'fulfilled') setRecruitment(rRes.value);
     if (iRes.status === 'fulfilled') setIncentives(iRes.value.incentives || []);
+    if (pRes.status === 'fulfilled') setPerfData(pRes.value);
+    if (essQRes.status === 'fulfilled') setEssQueue(essQRes.value.requests || []);
   };
 
   useEffect(() => {
@@ -346,6 +373,46 @@ export default function HrmsPage() {
     }
   };
 
+  const submitAttRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selEmp) return;
+    try {
+      await api.post('/api/v1/hr/attendance/requests', {
+        employeeId: selEmp,
+        requestType: attReqType,
+        attendanceDate: attReqDate,
+        overtimeMinutes: attReqType === 'overtime' ? Number(attReqOtMins || 0) : 0,
+        compOffDays: attReqType === 'comp_off' ? 1 : 0,
+        reason: attReqReason || 'Attendance update',
+      });
+      setAttReqReason('');
+      setMsg({ type: 'ok', text: `Submitted ${attReqType} request.` });
+      await loadData();
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'Request failed' });
+    }
+  };
+
+  const reviewAttRequest = async (id: string, decision: 'approved' | 'rejected') => {
+    try {
+      await api.post(`/api/v1/hr/attendance/requests/${id}/review`, { decision });
+      setMsg({ type: 'ok', text: `Request ${decision}.` });
+      await loadData();
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'Review failed' });
+    }
+  };
+
+  const closeAttendanceMonth = async () => {
+    try {
+      await api.post(`/api/v1/hr/attendance/periods/${attPeriodYm}/close`, {});
+      setMsg({ type: 'ok', text: `Attendance period ${attPeriodYm} closed.` });
+      await loadData();
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'Attendance closure blocked' });
+    }
+  };
+
   const applyLeave = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
@@ -362,13 +429,116 @@ export default function HrmsPage() {
     }
   };
 
-  const actLeave = async (id: string, action: 'approve' | 'cancel') => {
+  const actLeave = async (id: string, action: 'approve' | 'reject' | 'cancel') => {
     try {
       await api.post(`/api/v1/hr/leave/requests/${id}/${action}`, {});
-      setMsg({ type: 'ok', text: `Leave ${action}d.` });
+      setMsg({ type: 'ok', text: `Leave ${action}ed.` });
       await loadData();
     } catch (err: any) {
       setMsg({ type: 'err', text: err?.message || 'Action failed' });
+    }
+  };
+
+  const addRequisition = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await api.post('/api/v1/hr/recruitment/requisitions', {
+        title: reqTitle,
+        vacancies: Math.max(1, Number(reqVacancies || 1)),
+      });
+      setReqTitle('');
+      setMsg({ type: 'ok', text: 'Vacancy requisition created.' });
+      await loadData();
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'Failed to create requisition' });
+    }
+  };
+
+  const approveRequisition = async (id: string) => {
+    try {
+      await api.post(`/api/v1/hr/recruitment/requisitions/${id}/approve`, {});
+      setMsg({ type: 'ok', text: 'Vacancy requisition approved.' });
+      await loadData();
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'Approval failed' });
+    }
+  };
+
+  const issueOffer = async (cand: any) => {
+    try {
+      await api.post(`/api/v1/hr/recruitment/candidates/${cand.id}/offer`, {
+        offeredBasic: cand.offeredBasic || 2000000,
+        offeredHra: cand.offeredHra || 500000,
+      });
+      setMsg({ type: 'ok', text: `Offer letter issued to ${cand.name}.` });
+      await loadData();
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'Failed to issue offer' });
+    }
+  };
+
+  const toggleOnboarding = async (task: any) => {
+    try {
+      await api.patch(`/api/v1/hr/recruitment/onboarding/${task.id}`, {
+        completed: !task.completed,
+        verified: !task.completed,
+      });
+      await loadData();
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'Onboarding update failed' });
+    }
+  };
+
+  const saveKpiConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await api.post('/api/v1/hr/performance/kpi-configs', {
+        code: kpiCode,
+        name: kpiName,
+        category: 'fmcg',
+        unit: 'score',
+        formula: kpiFormula,
+        targetDefault: Number(kpiTarget || 100),
+      });
+      setMsg({ type: 'ok', text: `KPI rule ${kpiCode} saved.` });
+      await loadData();
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'KPI config failed' });
+    }
+  };
+
+  const createPerfCycle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await api.post('/api/v1/hr/performance/cycles', {
+        name: cycleName,
+        periodFrom: '2026-04-01',
+        periodTo: '2027-03-31',
+      });
+      setMsg({ type: 'ok', text: 'Appraisal cycle created.' });
+      await loadData();
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'Cycle creation failed' });
+    }
+  };
+
+  const approveIncentive = async (id: string) => {
+    try {
+      await api.post(`/api/v1/hr/incentives/${id}/approve`, {});
+      setMsg({ type: 'ok', text: 'Incentive approved for next payroll run.' });
+      await loadData();
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'Approve failed' });
+    }
+  };
+
+  const reviewEssReq = async (id: string, decision: 'approved' | 'rejected') => {
+    try {
+      await api.post(`/api/v1/hr/ess/requests/${id}/review`, { decision });
+      setMsg({ type: 'ok', text: `ESS request ${decision}.` });
+      await loadData();
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'ESS review failed' });
     }
   };
 
@@ -433,12 +603,32 @@ export default function HrmsPage() {
         {msg && <div className={`p-3 rounded-lg text-sm border ${msg.type === 'ok' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-red-50 border-red-200 text-red-800'}`}>{msg.text}</div>}
 
         {tab === 'dashboard' && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase flex items-center gap-1"><LayoutDashboard className="w-3.5 h-3.5" /> Active Headcount</div><div className="text-2xl font-bold mt-1">{dash?.totalHeadcount ?? employees.filter((e) => e.isActive).length}</div></div>
-            <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Present Today</div><div className="text-2xl font-bold mt-1 text-emerald-700">{dash?.presentToday ?? 0}</div></div>
-            <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Pending Leave Requests</div><div className="text-2xl font-bold mt-1 text-amber-700">{dash?.pendingLeaveApprovals ?? 0}</div></div>
-            {dash?.salaryPayablePaise !== undefined && (
-              <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Salary Payable (2060)</div><div className="text-2xl font-bold mt-1 text-indigo-700">{formatPaise(dash.salaryPayablePaise)}</div></div>
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase flex items-center gap-1"><LayoutDashboard className="w-3.5 h-3.5" /> Active Headcount</div><div className="text-2xl font-bold mt-1">{dash?.totalHeadcount ?? employees.filter((e) => e.isActive).length}</div></div>
+              <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Present Today</div><div className="text-2xl font-bold mt-1 text-emerald-700">{dash?.presentToday ?? 0}</div></div>
+              <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Pending Approvals (Leave / Att / ESS)</div><div className="text-2xl font-bold mt-1 text-amber-700">{(dash?.pendingLeaveApprovals ?? 0) + (dash?.pendingAttRequests ?? 0) + (dash?.pendingEssRequests ?? 0)}</div></div>
+              {dash?.salaryPayablePaise !== undefined && (
+                <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Salary Payable (2060)</div><div className="text-2xl font-bold mt-1 text-indigo-700">{formatPaise(dash.salaryPayablePaise)}</div></div>
+              )}
+              <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Open Requisitions</div><div className="text-xl font-bold mt-1 text-slate-800">{dash?.openRequisitions ?? 0}</div></div>
+              <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Candidates In Pipeline</div><div className="text-xl font-bold mt-1 text-indigo-700">{dash?.candidatesInPipeline ?? 0}</div></div>
+              <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Expiring Docs (30d)</div><div className="text-xl font-bold mt-1 text-rose-700">{dash?.expiringDocsCount ?? expiringDocs.length}</div></div>
+              <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Joiners / Exits (Month)</div><div className="text-xl font-bold mt-1 text-slate-800">{dash?.joinersThisMonth ?? 0} / {dash?.exitsThisMonth ?? 0}</div></div>
+            </div>
+            {essQueue.filter((r) => r.status === 'pending').length > 0 && (
+              <div className="bg-white p-4 rounded-xl border border-slate-200 space-y-2 text-xs">
+                <h3 className="font-bold uppercase text-slate-600">Pending ESS Requests (Claims, Profile, Bank Change &amp; Documents)</h3>
+                {essQueue.filter((r) => r.status === 'pending').map((r) => (
+                  <div key={r.id} className="py-1.5 border-b border-slate-100 flex justify-between items-center">
+                    <span>{r.empCode} — {r.employeeName} • <strong>{r.requestCategory}</strong>: {r.title} {r.amount > 0 ? `(${formatPaise(r.amount)})` : ''}</span>
+                    <div className="flex gap-2">
+                      <button onClick={() => reviewEssReq(r.id, 'approved')} className="px-2 py-0.5 bg-emerald-600 text-white rounded">Approve</button>
+                      <button onClick={() => reviewEssReq(r.id, 'rejected')} className="px-2 py-0.5 bg-rose-600 text-white rounded">Reject</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         )}
@@ -536,6 +726,12 @@ export default function HrmsPage() {
           </div>
         )}
 
+        {expiringDocs.length > 0 && (
+          <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs">
+            <strong>Document Expiry Alerts (30d):</strong> {expiringDocs.map((d) => `${d.empCode} ${d.docType} (${d.expiryDate})`).join(', ')}
+          </div>
+        )}
+
         {tab === 'attendance' && canAtt && (
           <div className="space-y-4">
             <div className="bg-white p-4 rounded-xl border border-slate-200 flex flex-wrap gap-3 items-center">
@@ -544,7 +740,36 @@ export default function HrmsPage() {
               </select>
               <button onClick={() => punchNow('in')} className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm font-medium flex items-center gap-1"><Clock className="w-4 h-4" /> Punch In</button>
               <button onClick={() => punchNow('out')} className="bg-slate-700 text-white px-4 py-2 rounded-lg text-sm font-medium">Punch Out</button>
+              <input type="month" value={attPeriodYm} onChange={(e) => setAttPeriodYm(e.target.value)} className="border border-slate-300 rounded-lg px-2.5 py-2 text-xs" />
+              <button onClick={closeAttendanceMonth} className="bg-indigo-600 text-white px-3 py-2 rounded-lg text-xs font-medium">Close Month</button>
             </div>
+            <form onSubmit={submitAttRequest} className="bg-white p-4 rounded-xl border border-slate-200 flex flex-wrap gap-2.5 items-center text-sm">
+              <select value={attReqType} onChange={(e) => setAttReqType(e.target.value as any)} className="border border-slate-300 rounded-lg px-2.5 py-2 text-xs">
+                <option value="regularization">Regularization / Missing Punch</option>
+                <option value="overtime">Overtime Claim</option>
+                <option value="comp_off">Compensatory Off</option>
+              </select>
+              <input type="date" value={attReqDate} onChange={(e) => setAttReqDate(e.target.value)} className="border border-slate-300 rounded-lg px-2.5 py-2 text-xs" required />
+              {attReqType === 'overtime' && <input type="number" value={attReqOtMins} onChange={(e) => setAttReqOtMins(e.target.value)} placeholder="OT mins" className="border border-slate-300 rounded-lg px-2.5 py-2 text-xs w-24" />}
+              <input value={attReqReason} onChange={(e) => setAttReqReason(e.target.value)} placeholder="Reason..." className="border border-slate-300 rounded-lg px-2.5 py-2 text-xs flex-1" required />
+              <button type="submit" className="bg-emerald-600 text-white px-3 py-2 rounded-lg text-xs font-medium">Submit Request</button>
+            </form>
+            {attRequests.length > 0 && (
+              <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2">
+                <h3 className="text-xs font-bold uppercase text-slate-600">Regularization, Overtime &amp; Comp-Off Approvals ({rosters.length} rosters active)</h3>
+                {attRequests.map((rq) => (
+                  <div key={rq.id} className="py-1.5 border-b border-slate-100 text-xs flex justify-between items-center">
+                    <span>{rq.empCode} — {rq.employeeName} • {rq.requestType} ({rq.attendanceDate}) • {rq.reason} • <strong>{rq.status}</strong></span>
+                    {rq.status === 'pending' && (
+                      <div className="flex gap-2">
+                        <button onClick={() => reviewAttRequest(rq.id, 'approved')} className="px-2 py-0.5 bg-emerald-600 text-white rounded">Approve</button>
+                        <button onClick={() => reviewAttRequest(rq.id, 'rejected')} className="px-2 py-0.5 bg-rose-600 text-white rounded">Reject</button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
             <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2">
               {daily.map((d) => (
                 <div key={d.id} className="py-2 border-b border-slate-100 text-sm flex justify-between">
@@ -571,7 +796,8 @@ export default function HrmsPage() {
                 <div key={r.id} className="py-2 border-b border-slate-100 text-sm flex justify-between items-center">
                   <span>{r.employeeName} • {r.fromDate}→{r.toDate} ({r.days}d • {r.leaveTypeCode}) • <strong>{r.status}</strong></span>
                   <div className="flex gap-2">
-                    {r.status === 'pending' && <button onClick={() => actLeave(r.id, 'approve')} className="px-2.5 py-1 bg-emerald-600 text-white rounded text-xs">Approve</button>}
+                    {r.status === 'pending' && <button onClick={() => actLeave(r.id, 'approve')} className="px-2.5 py-1 bg-emerald-600 text-white rounded text-xs">Approve (L{r.currentApprovalLevel || 1}/{r.requiredApprovalLevels || 1})</button>}
+                    {r.status === 'pending' && <button onClick={() => actLeave(r.id, 'reject')} className="px-2.5 py-1 bg-rose-600 text-white rounded text-xs">Reject</button>}
                     {(r.status === 'pending' || r.status === 'approved') && <button onClick={() => actLeave(r.id, 'cancel')} className="px-2.5 py-1 bg-slate-200 text-slate-800 rounded text-xs">Cancel</button>}
                   </div>
                 </div>
@@ -582,6 +808,22 @@ export default function HrmsPage() {
 
         {tab === 'recruitment' && canRecruit && (
           <div className="space-y-4">
+            <form onSubmit={addRequisition} className="bg-white p-4 rounded-xl border border-slate-200 flex flex-wrap gap-3 items-center text-sm">
+              <input value={reqTitle} onChange={(e) => setReqTitle(e.target.value)} placeholder="Vacancy Role Title (e.g. Territory Sales Officer)" className="border border-slate-300 rounded-lg px-3 py-2 flex-1" required />
+              <input type="number" min="1" value={reqVacancies} onChange={(e) => setReqVacancies(e.target.value)} placeholder="Vacancies" className="border border-slate-300 rounded-lg px-3 py-2 w-28" />
+              <button type="submit" className="bg-slate-800 text-white px-4 py-2 rounded-lg font-medium">Create Requisition</button>
+            </form>
+            {(recruitment.requisitions || []).length > 0 && (
+              <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2 text-xs">
+                <h3 className="font-bold uppercase text-slate-600">Vacancy Requisitions</h3>
+                {recruitment.requisitions.map((r: any) => (
+                  <div key={r.id} className="py-1.5 border-b border-slate-100 flex justify-between items-center">
+                    <span><strong>{r.title}</strong> • Vacancies: {r.vacancies} • Status: <strong>{r.status}</strong></span>
+                    {r.status === 'open' && <button onClick={() => approveRequisition(r.id)} className="px-2.5 py-1 bg-emerald-600 text-white rounded">Approve Vacancy</button>}
+                  </div>
+                ))}
+              </div>
+            )}
             <form onSubmit={addCandidate} className="bg-white p-4 rounded-xl border border-slate-200 flex gap-3">
               <input value={candName} onChange={(e) => setCandName(e.target.value)} placeholder="Candidate Name" className="border border-slate-300 rounded-lg px-3 py-2 text-sm flex-1" required />
               <input type="number" value={candBasic} onChange={(e) => setCandBasic(e.target.value)} placeholder="Offered Basic (Rs)" className="border border-slate-300 rounded-lg px-3 py-2 text-sm w-44" />
@@ -589,27 +831,61 @@ export default function HrmsPage() {
             </form>
             <div className="bg-white rounded-xl border border-slate-200 p-4">
               {(recruitment.candidates || []).map((c: any) => (
-                <div key={c.id} className="py-2 border-b border-slate-100 text-sm flex justify-between items-center">
-                  <span>{c.name} • Stage: <strong>{c.stage}</strong> • Basic Offer: {formatPaise(c.offeredBasic || 0)}</span>
-                  {!c.convertedEmployeeId ? (
-                    <button onClick={() => hireCandidate(c.id)} className="px-3 py-1 bg-emerald-600 text-white rounded text-xs">Hire & Onboard</button>
-                  ) : <span className="text-xs text-emerald-700 font-medium">Converted</span>}
+                <div key={c.id} className="py-2 border-b border-slate-100 text-sm flex flex-wrap justify-between items-center gap-2">
+                  <span>{c.name} • Stage: <strong>{c.stage}</strong> • Offer: {c.offerStatus || 'none'} • Basic: {formatPaise(c.offeredBasic || 0)}</span>
+                  <div className="flex gap-2">
+                    {!c.convertedEmployeeId && c.offerStatus !== 'issued' && c.stage !== 'rejected' && (
+                      <button onClick={() => issueOffer(c)} className="px-2.5 py-1 bg-slate-200 text-slate-800 rounded text-xs">Issue Offer</button>
+                    )}
+                    {!c.convertedEmployeeId && c.stage !== 'rejected' ? (
+                      <button onClick={() => hireCandidate(c.id)} className="px-3 py-1 bg-emerald-600 text-white rounded text-xs">Hire &amp; Onboard</button>
+                    ) : c.convertedEmployeeId ? <span className="text-xs text-emerald-700 font-medium">Converted</span> : null}
+                  </div>
                 </div>
               ))}
             </div>
+            {(recruitment.onboardingTasks || []).length > 0 && (
+              <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-1.5 text-xs">
+                <h3 className="font-bold uppercase text-slate-600">Onboarding Checklist &amp; Document Verification</h3>
+                {recruitment.onboardingTasks.map((t: any) => (
+                  <div key={t.id} className="py-1 border-b border-slate-100 flex justify-between items-center">
+                    <span className={t.completed ? 'line-through text-slate-400' : ''}>{t.title} ({t.category || 'general'}) {t.verified ? '• Verified' : ''}</span>
+                    <button onClick={() => toggleOnboarding(t)} className="px-2 py-0.5 border border-slate-300 rounded">{t.completed ? 'Reopen' : 'Verify & Complete'}</button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
         {tab === 'incentives' && canPerf && (
-          <div className="bg-white rounded-xl border border-slate-200 p-4">
-            <h2 className="font-semibold text-sm mb-2 flex items-center gap-1"><Award className="w-4 h-4 text-amber-600" /> Approved Employee / DSE Incentives</h2>
-            {incentives.map((ia) => (
-              <div key={ia.id} className="py-2 border-b border-slate-100 text-sm flex justify-between">
-                <span>Period: {ia.periodYm} • Status: {ia.status}</span>
-                <span className="font-semibold">{formatPaise(ia.amount)}</span>
-              </div>
-            ))}
-            {incentives.length === 0 && <p className="text-sm text-slate-500">No incentives recorded.</p>}
+          <div className="space-y-4">
+            <form onSubmit={saveKpiConfig} className="bg-white p-4 rounded-xl border border-slate-200 grid grid-cols-1 sm:grid-cols-5 gap-2.5 text-xs">
+              <input value={kpiCode} onChange={(e) => setKpiCode(e.target.value)} placeholder="KPI Code (DGP/SBD/SRN)" className="border border-slate-300 rounded px-2.5 py-1.5 uppercase" required />
+              <input value={kpiName} onChange={(e) => setKpiName(e.target.value)} placeholder="KPI Name" className="border border-slate-300 rounded px-2.5 py-1.5" required />
+              <input value={kpiFormula} onChange={(e) => setKpiFormula(e.target.value)} placeholder="Formula (e.g. ACH_PCT * 100)" className="border border-slate-300 rounded px-2.5 py-1.5" />
+              <input type="number" value={kpiTarget} onChange={(e) => setKpiTarget(e.target.value)} placeholder="Default Target" className="border border-slate-300 rounded px-2.5 py-1.5" />
+              <button type="submit" className="bg-indigo-600 text-white rounded px-3 py-1.5 font-medium">Save KPI Config</button>
+            </form>
+            <form onSubmit={createPerfCycle} className="bg-white p-4 rounded-xl border border-slate-200 flex gap-2.5 text-xs items-center">
+              <input value={cycleName} onChange={(e) => setCycleName(e.target.value)} placeholder="Appraisal Cycle Name" className="border border-slate-300 rounded px-2.5 py-1.5 flex-1" required />
+              <button type="submit" className="bg-slate-800 text-white rounded px-3 py-1.5 font-medium">Create Appraisal Cycle ({(perfData.cycles || []).length} active)</button>
+            </form>
+            <div className="bg-white rounded-xl border border-slate-200 p-4">
+              <h2 className="font-semibold text-sm mb-2 flex items-center gap-1"><Award className="w-4 h-4 text-amber-600" /> Employee / DSE Incentives &amp; Configured KPIs ({(perfData.kpiConfigs || []).length} KPIs)</h2>
+              {incentives.map((ia) => (
+                <div key={ia.id} className="py-2 border-b border-slate-100 text-sm flex justify-between items-center">
+                  <span>Period: {ia.periodYm} • Status: <strong>{ia.status}</strong></span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold">{formatPaise(ia.amount)}</span>
+                    {ia.status === 'draft' && (
+                      <button onClick={() => approveIncentive(ia.id)} className="px-2.5 py-1 bg-emerald-600 text-white rounded text-xs">Approve</button>
+                    )}
+                  </div>
+                </div>
+              ))}
+              {incentives.length === 0 && <p className="text-sm text-slate-500">No incentives recorded.</p>}
+            </div>
           </div>
         )}
 

@@ -1867,3 +1867,117 @@ export function downloadGstReportPdf(data: GstReportPdfData) {
   const safeBiz = (business.name || 'Distributor').replace(/[^a-zA-Z0-9]/g, '_');
   doc.save(`GST_Summary_Report_${safeBiz}_${todayStr.replace(/\//g, '')}.pdf`);
 }
+
+export function generatePayslipPdf(params: {
+  business: { name: string; address?: string; gstin?: string };
+  periodYm: string;
+  runDate: string;
+  paymentState?: string;
+  employee: { empCode: string; name: string; department?: string | null; designation?: string | null; joinedDate?: string | null; uan?: string | null; panMasked?: string | null; bankAccountMasked?: string | null };
+  payslip: {
+    payableDays?: number;
+    lopDays?: number;
+    gross: number;
+    deductions: number;
+    net: number;
+    employerCost?: number;
+    components?: Record<string, number>;
+    statutory?: Record<string, any>;
+    deductionLines?: Array<{ code: string; name: string; amount: number }>;
+  };
+}) {
+  const doc = new jsPDF({ unit: 'pt', format: 'a4', orientation: 'portrait' });
+  const { business, periodYm, runDate, paymentState, employee, payslip } = params;
+  const pw = 595.28;
+  const margin = 32;
+  const cw = pw - margin * 2;
+
+  doc.setDrawColor(40, 40, 40);
+  doc.setLineWidth(1);
+  doc.rect(margin, margin, cw, 770);
+
+  doc.setFillColor(245, 245, 245);
+  doc.rect(margin, margin, cw, 28, 'F');
+  doc.line(margin, margin + 28, margin + cw, margin + 28);
+  doc.setTextColor(0, 0, 0);
+  doc.setFontSize(12);
+  doc.setFont('helvetica', 'bold');
+  doc.text(`PAYSLIP — ${periodYm}`, pw / 2, margin + 18, { align: 'center' });
+
+  doc.setFontSize(11);
+  doc.text((business.name || 'Employer').toUpperCase(), margin + 10, margin + 48);
+  doc.setFontSize(8.5);
+  doc.setFont('helvetica', 'normal');
+  doc.text(`${business.address || ''} ${business.gstin ? `| GSTIN: ${business.gstin}` : ''}`, margin + 10, margin + 62);
+  doc.text(`Run Date: ${runDate} | Status: ${(paymentState || 'unpaid').toUpperCase()}`, margin + cw - 10, margin + 48, { align: 'right' });
+
+  doc.line(margin, margin + 74, margin + cw, margin + 74);
+
+  autoTable(doc, {
+    startY: margin + 82,
+    theme: 'grid',
+    styles: { fontSize: 8.5, cellPadding: 4, textColor: [0, 0, 0], lineColor: [120, 120, 120], lineWidth: 0.5 },
+    body: [
+      ['Employee Code', employee.empCode, 'Employee Name', employee.name],
+      ['Department', employee.department || '-', 'Designation', employee.designation || '-'],
+      ['Payable / LOP Days', `${payslip.payableDays ?? '-'} / ${payslip.lopDays ?? 0}`, 'Joined Date', employee.joinedDate || '-'],
+      ['PAN / UAN', `${employee.panMasked || '-'} / ${employee.uan || '-'}`, 'Bank A/c', employee.bankAccountMasked || '-'],
+    ],
+    margin: { left: margin + 10, right: margin + 10 },
+  });
+
+  const earningsRows: Array<[string, string]> = Object.entries(payslip.components || {})
+    .filter(([, v]) => Number(v) > 0)
+    .map(([k, v]) => [k, formatPaise(Number(v))]);
+
+  const st = payslip.statutory || {};
+  const dedRows: Array<[string, string]> = [];
+  if (Number(st.pfEe || 0) > 0) dedRows.push(['EPF (Employee 12%)', formatPaise(Number(st.pfEe))]);
+  if (Number(st.esiEe || 0) > 0) dedRows.push(['ESIC (Employee 0.75%)', formatPaise(Number(st.esiEe))]);
+  if (Number(st.pt || 0) > 0) dedRows.push(['Professional Tax', formatPaise(Number(st.pt))]);
+  if (Number(st.lwfEe || 0) > 0) dedRows.push(['Labour Welfare Fund', formatPaise(Number(st.lwfEe))]);
+  if (Number(st.tds || 0) > 0) dedRows.push(['Income Tax (TDS u/s 192)', formatPaise(Number(st.tds))]);
+  if (Number(st.loanRecovery || 0) > 0) dedRows.push(['Loan / Advance EMI Recovery', formatPaise(Number(st.loanRecovery))]);
+  for (const dl of payslip.deductionLines || []) {
+    if (dl.amount > 0) dedRows.push([dl.name, formatPaise(dl.amount)]);
+  }
+
+  const maxLen = Math.max(earningsRows.length, dedRows.length, 1);
+  const combinedBody: any[] = [];
+  for (let i = 0; i < maxLen; i++) {
+    combinedBody.push([
+      earningsRows[i]?.[0] || '',
+      earningsRows[i]?.[1] || '',
+      dedRows[i]?.[0] || '',
+      dedRows[i]?.[1] || '',
+    ]);
+  }
+
+  autoTable(doc, {
+    startY: (doc as any).lastAutoTable.finalY + 12,
+    theme: 'grid',
+    head: [['Earnings Component', 'Amount', 'Deduction Component', 'Amount']],
+    headStyles: { fillColor: [30, 30, 30], textColor: [255, 255, 255], fontSize: 8.5, fontStyle: 'bold' },
+    styles: { fontSize: 8.5, cellPadding: 4, textColor: [0, 0, 0], lineColor: [100, 100, 100], lineWidth: 0.5 },
+    columnStyles: { 1: { halign: 'right' }, 3: { halign: 'right' } },
+    body: combinedBody,
+    foot: [['TOTAL GROSS', formatPaise(payslip.gross), 'TOTAL DEDUCTIONS', formatPaise(payslip.deductions)]],
+    footStyles: { fillColor: [240, 240, 240], textColor: [0, 0, 0], fontStyle: 'bold', fontSize: 8.5 },
+    margin: { left: margin + 10, right: margin + 10 },
+  });
+
+  const netY = (doc as any).lastAutoTable.finalY + 20;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.text(`NET PAYABLE: ${formatPaise(payslip.net)}`, margin + 12, netY);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.text(`Amount in Words: ${paiseToWords(payslip.net)}`, margin + 12, netY + 15);
+  if (payslip.employerCost) {
+    doc.text(`Employer Statutory Contributions (EPF/ESI/LWF): ${formatPaise(payslip.employerCost)}`, margin + 12, netY + 30);
+  }
+  doc.setFontSize(7.5);
+  doc.text('System-generated corporate payslip. Confidential.', pw / 2, 785, { align: 'center' });
+
+  doc.save(`Payslip_${employee.empCode}_${periodYm}.pdf`);
+}
