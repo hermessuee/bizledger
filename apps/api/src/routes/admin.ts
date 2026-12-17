@@ -15,7 +15,11 @@ import {
   insertJournalEntryRel,
   insertStockMovementRel,
   upsertPartyRel,
+  upsertItemRel,
+  upsertItemWarehouseStockRel,
 } from '../db-relational';
+import { upsertSalesDocRel } from '../db-enterprise';
+import { withEntityLock, lockDocPostDependenciesRel } from '../enterprise-utils';
 
 const admin = new Hono<AppContext>();
 
@@ -1069,81 +1073,239 @@ admin.put('/transactions/:type/:id', async (c) => {
   return c.json({ error: { code: 'INVALID_TYPE', message: `Unknown transaction type: ${type}` } }, 400);
 });
 
-// DELETE /api/v1/admin/transactions/:type/:id - Delete draft/void transactions only; posted financial entries require Void/Reversal
+// DELETE /api/v1/admin/transactions/:type/:id - Super Admin safe void/reversal for posted entries, hard delete for draft/void entries
 admin.delete('/transactions/:type/:id', async (c) => {
   const type = c.req.param('type');
   const id = c.req.param('id');
   const currentUser = c.get('user');
+  const unallocate = c.req.query('unallocate') === 'true';
+  const todayStr = new Date().toISOString().split('T')[0];
 
   if (type === 'sales_invoice' || type === 'purchase_bill' || type === 'credit_note' || type === 'debit_note' || type === 'document') {
-    const idx = memoryStore.documents.findIndex((d) => d.id === id);
-    if (idx === -1) return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
-    const doc = memoryStore.documents[idx];
-    if (doc.status === 'posted') {
-      return c.json(
-        { error: { code: 'FORBIDDEN', message: 'Posted documents cannot be deleted. Use Void / Reversal instead.' } },
-        403
-      );
-    }
+    return withEntityLock(`admin_del_doc:${id}`, async () => {
+      const idx = memoryStore.documents.findIndex((d) => d.id === id);
+      if (idx === -1) return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
+      const doc = memoryStore.documents[idx];
 
-    await memoryStore.runAtomic(async (client) => {
-      if (client) {
-        await client.query(`DELETE FROM payment_allocations WHERE document_id = $1`, [doc.id]);
-        await client.query(`DELETE FROM document_lines WHERE document_id = $1`, [doc.id]);
-        await client.query(`DELETE FROM documents WHERE id = $1`, [doc.id]);
+      if (doc.status === 'posted') {
+        const lockedUntil =
+          memoryStore.isDateLocked(doc.businessId, doc.docDate) ||
+          memoryStore.isDateLocked(doc.businessId, todayStr);
+        if (lockedUntil) {
+          return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+        }
+
+        const linkedPayments = memoryStore.payments.filter(
+          (p) =>
+            p.businessId === doc.businessId &&
+            p.status !== 'void' &&
+            Array.isArray(p.allocations) &&
+            p.allocations.some((a) => a.documentId === doc.id)
+        );
+        if (((doc.paidAmount || 0) > 0 || linkedPayments.length > 0) && !unallocate) {
+          return c.json(
+            {
+              error: {
+                code: 'ACTIVE_ALLOCATIONS',
+                message: `Document #${doc.docNo} has linked payment/receipt allocations. Void those payments first or confirm unallocation to void & reverse this transaction.`,
+              },
+            },
+            409
+          );
+        }
+
+        let reversalEntry: any = null;
+        await memoryStore.runAtomic(async (client) => {
+          if (client) {
+            await lockDocPostDependenciesRel(client, doc);
+          }
+          if (linkedPayments.length > 0 && unallocate) {
+            for (const p of linkedPayments) {
+              p.allocations = (p.allocations || []).filter((a) => a.documentId !== doc.id);
+              p.version = Number(p.version ?? 1) + 1;
+              if (client) await insertPaymentRel(client, p);
+            }
+            doc.paidAmount = 0;
+          }
+
+          const voidRes = memoryStore.voidDocument(doc.id, currentUser.id);
+          reversalEntry = voidRes.reversalEntry;
+
+          if (client) {
+            if (reversalEntry) await insertJournalEntryRel(client, reversalEntry);
+            if (doc.entryId) {
+              const origJe = memoryStore.journalEntries.find((e) => e.id === doc.entryId);
+              if (origJe) await insertJournalEntryRel(client, origJe);
+            }
+            await upsertDocumentRel(client, doc as any);
+            for (const it of voidRes.updatedItems) await upsertItemRel(client, it);
+            for (const mv of voidRes.stockReversals) {
+              await insertStockMovementRel(client, mv);
+              if (mv.warehouseId) {
+                const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === mv.warehouseId);
+                if (iws) await upsertItemWarehouseStockRel(client, iws);
+              }
+            }
+          }
+
+          if (doc.docType === 'sales_invoice' && doc.sourceDocId) {
+            const srcOrder = memoryStore.enterprise.salesDocuments.find(
+              (s) => s.id === doc.sourceDocId && s.businessId === doc.businessId
+            );
+            if (srcOrder) {
+              for (const invLine of doc.lines || []) {
+                const ordLine = srcOrder.lines.find(
+                  (ol) => ol.id === invLine.sourceLineId || (invLine.itemId && ol.itemId === invLine.itemId)
+                );
+                if (ordLine) {
+                  ordLine.fulfilledQty = Math.max(0, Number(((ordLine.fulfilledQty || 0) - Number(invLine.qty || 0)).toFixed(4)));
+                }
+              }
+              const anyFulfilled = srcOrder.lines.some((ol) => (ol.fulfilledQty || 0) > 0);
+              srcOrder.status = anyFulfilled ? 'partially_converted' : 'open';
+              srcOrder.version += 1;
+              if (client) await upsertSalesDocRel(client, srcOrder);
+            }
+          }
+
+          recordAuditLog({
+            businessId: doc.businessId,
+            userId: currentUser.id,
+            action: 'SUPER_ADMIN_VOID_DOCUMENT',
+            entity: 'documents',
+            entityId: doc.id,
+            details: { docNo: doc.docNo, type: doc.docType, unallocated: unallocate, reversalEntryId: reversalEntry?.id || null },
+            client,
+          });
+        });
+
+        return c.json({
+          success: true,
+          voided: true,
+          message: `Document #${doc.docNo} voided and ledger/stock entries reversed`,
+        });
       }
-      const removed = memoryStore.documents.splice(idx, 1)[0];
-      recordAuditLog({
-        businessId: removed.businessId,
-        userId: currentUser.id,
-        action: 'SUPER_ADMIN_DELETE_DOCUMENT',
-        entity: 'documents',
-        entityId: removed.id,
-        details: { id: removed.id, docNo: removed.docNo, type: removed.docType },
-        client,
+
+      await memoryStore.runAtomic(async (client) => {
+        if (client) {
+          await client.query(`DELETE FROM payment_allocations WHERE document_id = $1`, [doc.id]);
+          await client.query(`DELETE FROM document_lines WHERE document_id = $1`, [doc.id]);
+          await client.query(`DELETE FROM documents WHERE id = $1`, [doc.id]);
+        }
+        const removed = memoryStore.documents.splice(idx, 1)[0];
+        recordAuditLog({
+          businessId: removed.businessId,
+          userId: currentUser.id,
+          action: 'SUPER_ADMIN_DELETE_DOCUMENT',
+          entity: 'documents',
+          entityId: removed.id,
+          details: { id: removed.id, docNo: removed.docNo, type: removed.docType },
+          client,
+        });
       });
+      return c.json({ success: true, message: `Document #${doc.docNo} deleted permanently` });
     });
-    return c.json({ success: true, message: `Document #${doc.docNo} deleted successfully` });
   }
 
   if (type === 'receipt' || type === 'payment') {
-    const idx = memoryStore.payments.findIndex((p) => p.id === id);
-    if (idx === -1) return c.json({ error: { code: 'NOT_FOUND', message: 'Payment not found' } }, 404);
-    const pay = memoryStore.payments[idx];
-    if (pay.status !== 'void' && pay.entryId) {
-      return c.json(
-        { error: { code: 'FORBIDDEN', message: 'Active posted payments cannot be deleted. Use Void / Reversal instead.' } },
-        403
-      );
-    }
+    return withEntityLock(`admin_del_pay:${id}`, async () => {
+      const idx = memoryStore.payments.findIndex((p) => p.id === id);
+      if (idx === -1) return c.json({ error: { code: 'NOT_FOUND', message: 'Payment not found' } }, 404);
+      const pay = memoryStore.payments[idx];
 
-    await memoryStore.runAtomic(async (client) => {
-      if (pay.allocations && pay.allocations.length > 0 && pay.status !== 'void') {
-        for (const alloc of pay.allocations) {
-          const doc = memoryStore.documents.find((d) => d.id === alloc.documentId);
-          if (doc) {
-            doc.paidAmount = Math.max(0, (doc.paidAmount || 0) - alloc.amount);
-            doc.version = Number(doc.version ?? 1) + 1;
-            if (client) await upsertDocumentRel(client, doc as any);
-          }
+      if (pay.status !== 'void' && (pay.entryId || pay.status === 'posted')) {
+        const lockedUntil =
+          memoryStore.isDateLocked(pay.businessId, pay.payDate) ||
+          memoryStore.isDateLocked(pay.businessId, todayStr);
+        if (lockedUntil) {
+          return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
         }
+
+        let reversalEntry: any = null;
+        await memoryStore.runAtomic(async (client) => {
+          const touchedDocs: any[] = [];
+          pay.status = 'void';
+          pay.voidedAt = new Date().toISOString();
+          pay.version = Number(pay.version ?? 1) + 1;
+
+          if (pay.allocations && pay.allocations.length > 0) {
+            for (const alloc of pay.allocations) {
+              const doc = memoryStore.documents.find((d) => d.id === alloc.documentId && d.businessId === pay.businessId);
+              if (doc) {
+                doc.paidAmount = Math.max(0, (doc.paidAmount || 0) - alloc.amount);
+                doc.version = Number(doc.version ?? 1) + 1;
+                touchedDocs.push(doc);
+              }
+            }
+          }
+
+          if (pay.entryId) {
+            const origEntry = memoryStore.journalEntries.find((e) => e.id === pay.entryId);
+            if (origEntry && !origEntry.isReversed) {
+              reversalEntry = memoryStore.createJournalEntry({
+                businessId: pay.businessId,
+                entryDate: todayStr,
+                narration: `Super-Admin Reversal of ${pay.kind} #${pay.reference || pay.id.slice(0, 8)}`,
+                sourceType: pay.kind,
+                sourceId: pay.id,
+                createdBy: currentUser.id,
+                lines: origEntry.lines.map((l) => ({
+                  accountId: l.accountId,
+                  partyId: l.partyId,
+                  debit: l.credit,
+                  credit: l.debit,
+                })),
+              });
+              reversalEntry.reversalOf = origEntry.id;
+              origEntry.isReversed = true;
+              origEntry.reversedByEntryId = reversalEntry.id;
+              origEntry.voidedAt = pay.voidedAt;
+              pay.reversalEntryId = reversalEntry.id;
+            }
+          }
+
+          if (client) {
+            if (reversalEntry) await insertJournalEntryRel(client, reversalEntry);
+            if (pay.entryId) {
+              const orig = memoryStore.journalEntries.find((e) => e.id === pay.entryId);
+              if (orig) await insertJournalEntryRel(client, orig);
+            }
+            await insertPaymentRel(client, pay);
+            for (const d of touchedDocs) await upsertDocumentRel(client, d);
+          }
+
+          recordAuditLog({
+            businessId: pay.businessId,
+            userId: currentUser.id,
+            action: `SUPER_ADMIN_VOID_${pay.kind.toUpperCase()}`,
+            entity: 'payments',
+            entityId: pay.id,
+            details: { amount: pay.amount, restoredDocsCount: touchedDocs.length, reversalEntryId: reversalEntry?.id || null },
+            client,
+          });
+        });
+
+        return c.json({ success: true, voided: true, message: `${pay.kind} record voided and ledger reversed` });
       }
-      if (client) {
-        await client.query(`DELETE FROM payment_allocations WHERE payment_id = $1`, [pay.id]);
-        await client.query(`DELETE FROM payments_received_paid WHERE id = $1`, [pay.id]);
-      }
-      const removed = memoryStore.payments.splice(idx, 1)[0];
-      recordAuditLog({
-        businessId: removed.businessId,
-        userId: currentUser.id,
-        action: 'SUPER_ADMIN_DELETE_PAYMENT',
-        entity: 'payments',
-        entityId: removed.id,
-        details: { id: removed.id, kind: removed.kind, amount: removed.amount },
-        client,
+
+      await memoryStore.runAtomic(async (client) => {
+        if (client) {
+          await client.query(`DELETE FROM payment_allocations WHERE payment_id = $1`, [pay.id]);
+          await client.query(`DELETE FROM payments_received_paid WHERE id = $1`, [pay.id]);
+        }
+        const removed = memoryStore.payments.splice(idx, 1)[0];
+        recordAuditLog({
+          businessId: removed.businessId,
+          userId: currentUser.id,
+          action: 'SUPER_ADMIN_DELETE_PAYMENT',
+          entity: 'payments',
+          entityId: removed.id,
+          details: { id: removed.id, kind: removed.kind, amount: removed.amount },
+          client,
+        });
       });
+      return c.json({ success: true, message: `${pay.kind} record deleted permanently` });
     });
-    return c.json({ success: true, message: `${pay.kind} record deleted successfully` });
   }
 
   if (type === 'cheque') {
@@ -1151,6 +1313,33 @@ admin.delete('/transactions/:type/:id', async (c) => {
     if (idx === -1) return c.json({ error: { code: 'NOT_FOUND', message: 'Cheque not found' } }, 404);
     const ch = memoryStore.cheques[idx];
     await memoryStore.runAtomic(async (client) => {
+      const activeJes = memoryStore.journalEntries.filter(
+        (e) => e.businessId === ch.businessId && e.sourceId === ch.id && !e.isVoid && !e.isReversed
+      );
+      for (const origJe of activeJes) {
+        const rev = memoryStore.createJournalEntry({
+          businessId: ch.businessId,
+          entryDate: todayStr,
+          narration: `Reversal for deleted cheque #${ch.chequeNo}`,
+          sourceType: 'cheque',
+          sourceId: ch.id,
+          createdBy: currentUser.id,
+          lines: origJe.lines.map((l) => ({
+            accountId: l.accountId,
+            partyId: l.partyId,
+            debit: l.credit,
+            credit: l.debit,
+          })),
+        });
+        rev.reversalOf = origJe.id;
+        origJe.isReversed = true;
+        origJe.reversedByEntryId = rev.id;
+        origJe.voidedAt = new Date().toISOString();
+        if (client) {
+          await insertJournalEntryRel(client, rev);
+          await insertJournalEntryRel(client, origJe);
+        }
+      }
       if (client) {
         await client.query(`DELETE FROM cheques WHERE id = $1`, [ch.id]);
       }
@@ -1171,10 +1360,62 @@ admin.delete('/transactions/:type/:id', async (c) => {
   if (type === 'journal') {
     const j = memoryStore.journalEntries.find((item) => item.id === id);
     if (!j) return c.json({ error: { code: 'NOT_FOUND', message: 'Journal entry not found' } }, 404);
-    return c.json(
-      { error: { code: 'FORBIDDEN', message: 'Journal entries cannot be deleted permanently. Use Void / Reversal instead.' } },
-      403
-    );
+    if (j.sourceType && j.sourceType !== 'manual') {
+      return c.json(
+        {
+          error: {
+            code: 'SYSTEM_JOURNAL_PROTECTED',
+            message: `System-generated journal (${j.sourceType}) must be reversed via its source transaction.`,
+          },
+        },
+        403
+      );
+    }
+    if (j.isVoid || j.isReversed) {
+      return c.json({ error: { code: 'ALREADY_REVERSED', message: 'Journal entry is already reversed/voided.' } }, 400);
+    }
+    const lockedUntil =
+      memoryStore.isDateLocked(j.businessId, j.entryDate) ||
+      memoryStore.isDateLocked(j.businessId, todayStr);
+    if (lockedUntil) {
+      return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+    }
+
+    await memoryStore.runAtomic(async (client) => {
+      const rev = memoryStore.createJournalEntry({
+        businessId: j.businessId,
+        entryDate: todayStr,
+        narration: `Super-Admin Reversal of entry ${j.entryNo}: ${j.narration || ''}`,
+        sourceType: 'manual',
+        sourceId: j.id,
+        createdBy: currentUser.id,
+        lines: j.lines.map((l) => ({
+          accountId: l.accountId,
+          partyId: l.partyId,
+          debit: l.credit,
+          credit: l.debit,
+        })),
+      });
+      rev.reversalOf = j.id;
+      j.isReversed = true;
+      j.reversedByEntryId = rev.id;
+      j.voidedAt = new Date().toISOString();
+      if (client) {
+        await insertJournalEntryRel(client, rev);
+        await insertJournalEntryRel(client, j);
+      }
+      recordAuditLog({
+        businessId: j.businessId,
+        userId: currentUser.id,
+        action: 'SUPER_ADMIN_VOID_JOURNAL',
+        entity: 'journal_entries',
+        entityId: j.id,
+        details: { entryNo: j.entryNo, reversalEntryNo: rev.entryNo },
+        client,
+      });
+    });
+
+    return c.json({ success: true, voided: true, message: `Journal #${j.entryNo} reversed cleanly` });
   }
 
   return c.json({ error: { code: 'INVALID_TYPE', message: `Unknown transaction type: ${type}` } }, 400);

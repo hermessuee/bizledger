@@ -149,6 +149,8 @@ export default function SuperAdminPage() {
   // Transaction Delete Modal
   const [deleteTx, setDeleteTx] = useState<MasterTransaction | null>(null);
   const [deleteSubmitting, setDeleteSubmitting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteUnallocate, setDeleteUnallocate] = useState(false);
 
   // Create Transaction Modal
   const [createTxOpen, setCreateTxOpen] = useState(false);
@@ -419,18 +421,25 @@ export default function SuperAdminPage() {
     }
   };
 
-  // Submit Delete
+  // Submit Delete / Void
   const handleConfirmDelete = async () => {
     if (!deleteTx) return;
+    setDeleteError(null);
     try {
       setDeleteSubmitting(true);
-      await api.delete(`/api/v1/admin/transactions/${deleteTx.type}/${deleteTx.id}`);
-      setSuccessMessage(`Transaction ${deleteTx.refNo} permanently deleted`);
+      const url = `/api/v1/admin/transactions/${deleteTx.type}/${deleteTx.id}${deleteUnallocate ? '?unallocate=true' : ''}`;
+      const res: any = await api.delete(url);
+      setSuccessMessage(
+        res?.message ||
+          (res?.voided
+            ? `Transaction ${deleteTx.refNo} voided and reversed cleanly`
+            : `Transaction ${deleteTx.refNo} permanently deleted`)
+      );
       setDeleteTx(null);
-      fetchTransactions();
-      fetchDistributors();
+      setDeleteUnallocate(false);
+      await Promise.all([fetchTransactions(), fetchDistributors()]);
     } catch (err: any) {
-      setError(err.message || 'Failed to delete transaction');
+      setDeleteError(err?.message || 'Failed to delete transaction');
     } finally {
       setDeleteSubmitting(false);
     }
@@ -1412,9 +1421,13 @@ export default function SuperAdminPage() {
 
                               {/* Super Admin Delete */}
                               <button
-                                onClick={() => setDeleteTx(tx)}
+                                onClick={() => {
+                                  setDeleteTx(tx);
+                                  setDeleteError(null);
+                                  setDeleteUnallocate(false);
+                                }}
                                 className="p-1.5 text-slate-600 hover:text-red-700 bg-slate-100 hover:bg-red-50 rounded-lg border border-slate-200 transition"
-                                title="Super Admin Delete: Remove this entry permanently"
+                                title={tx.status === 'posted' ? 'Void & Reverse or Delete transaction' : 'Super Admin Delete: Remove this entry permanently'}
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -2007,51 +2020,85 @@ export default function SuperAdminPage() {
                   <div className="p-2 bg-red-100 text-red-600 rounded-xl">
                     <Trash2 className="w-5 h-5" />
                   </div>
-                  <div>
-                    <h3 className="text-sm font-bold text-slate-900">
-                      Delete Transaction Permanently
-                    </h3>
-                    <p className="text-[11px] text-red-700">Super-Admin Ledger Reversal</p>
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        {deleteTx.status === 'posted' && deleteTx.type !== 'cheque'
+                          ? 'Void & Reverse Transaction'
+                          : 'Delete Transaction Permanently'}
+                      </h3>
+                      <p className="text-[11px] text-red-700">Super-Admin Ledger Reversal</p>
+                    </div>
                   </div>
+                  <button
+                    onClick={() => {
+                      setDeleteTx(null);
+                      setDeleteError(null);
+                      setDeleteUnallocate(false);
+                    }}
+                    className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
                 </div>
-                <button
-                  onClick={() => setDeleteTx(null)}
-                  className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
 
-              <div className="p-6 space-y-3">
-                <p className="text-xs text-slate-700">
-                  Are you sure you want to permanently delete transaction{' '}
-                  <strong className="text-slate-900 font-mono font-bold">#{deleteTx.refNo}</strong> (
-                  {deleteTx.businessName}) of amount{' '}
-                  <strong className="text-emerald-700 font-mono font-bold">
-                    ₹{((deleteTx.amount || 0) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                  </strong>
-                  ?
-                </p>
-                <div className="p-3 bg-red-50 rounded-xl border border-red-200 text-[11px] text-red-800">
-                  ⚠️ This action will remove the entry from the distributor's ledgers, reverse any linked journal entries, and create an audit log entry.
+                <div className="p-6 space-y-3">
+                  {deleteError && (
+                    <div className="p-3 bg-red-50 rounded-xl border border-red-200 text-xs text-red-700 font-semibold">
+                      {deleteError}
+                    </div>
+                  )}
+                  <p className="text-xs text-slate-700">
+                    {deleteTx.status === 'posted' && deleteTx.type !== 'cheque'
+                      ? 'Are you sure you want to void and reverse transaction '
+                      : 'Are you sure you want to permanently delete transaction '}
+                    <strong className="text-slate-900 font-mono font-bold">#{deleteTx.refNo}</strong> (
+                    {deleteTx.businessName}) of amount{' '}
+                    <strong className="text-emerald-700 font-mono font-bold">
+                      ₹{((deleteTx.amount || 0) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                    </strong>
+                    ?
+                  </p>
+                  <div className="p-3 bg-red-50 rounded-xl border border-red-200 text-[11px] text-red-800">
+                    {deleteTx.status === 'posted' && deleteTx.type !== 'cheque'
+                      ? '⚠️ This action will mark the entry Void, post balanced contra journal & stock reversals, and record an audit log entry.'
+                      : '⚠️ This action will permanently remove the draft/void record and create an audit log entry.'}
+                  </div>
+                  {deleteTx.status === 'posted' && (deleteTx.type === 'sales_invoice' || deleteTx.type === 'purchase_bill') && (
+                    <label className="flex items-start space-x-2 text-xs text-slate-700 pt-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={deleteUnallocate}
+                        onChange={(e) => setDeleteUnallocate(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-300 text-red-600 focus:ring-red-500"
+                      />
+                      <span>Unallocate any linked receipt/payment allocations before voiding</span>
+                    </label>
+                  )}
                 </div>
-              </div>
 
-              <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex items-center justify-end space-x-3">
-                <button
-                  onClick={() => setDeleteTx(null)}
-                  className="px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-200 rounded-xl transition"
-                >
-                  Cancel
-                </button>
-                <button
-                  onClick={handleConfirmDelete}
-                  disabled={deleteSubmitting}
-                  className="px-5 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-xl transition shadow-md shadow-red-500/20 disabled:opacity-50"
-                >
-                  {deleteSubmitting ? 'Deleting...' : 'Confirm & Delete'}
-                </button>
-              </div>
+                <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex items-center justify-end space-x-3">
+                  <button
+                    onClick={() => {
+                      setDeleteTx(null);
+                      setDeleteError(null);
+                      setDeleteUnallocate(false);
+                    }}
+                    className="px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-200 rounded-xl transition"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={handleConfirmDelete}
+                    disabled={deleteSubmitting}
+                    className="px-5 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-xl transition shadow-md shadow-red-500/20 disabled:opacity-50"
+                  >
+                    {deleteSubmitting
+                      ? 'Processing...'
+                      : deleteTx.status === 'posted' && deleteTx.type !== 'cheque'
+                      ? 'Confirm Void & Reverse'
+                      : 'Confirm & Delete'}
+                  </button>
+                </div>
             </div>
           </div>
         )}

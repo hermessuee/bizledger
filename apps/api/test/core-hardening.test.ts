@@ -783,6 +783,60 @@ describe('Core ERP Stability & Production Hardening (P0-01..P1-18 + Mandatory Re
     const tb = await (await app.request('/api/v1/reports/trial-balance', { headers: hdrs })).json();
     expect(tb.isBalanced).toBe(true);
   });
+
+  it('Super Admin /admin/transactions delete cleanly voids posted entries & hard-deletes void/draft entries', async () => {
+    const custRes = await app.request('/api/v1/parties', {
+      method: 'POST', headers: hdrs,
+      body: JSON.stringify({ kind: 'customer', name: `SA Del Cust ${Date.now()}` }),
+    });
+    const cust = (await custRes.json()).party;
+
+    const invRes = await app.request('/api/v1/documents', {
+      method: 'POST', headers: hdrs,
+      body: JSON.stringify({
+        docType: 'sales_invoice', docDate: '2026-10-18', partyId: cust.id, warehouseId, placeOfSupply: '32',
+        subtotal: 10000, taxTotal: 0, roundOff: 0, total: 10000, autoPost: true,
+        lines: [{ description: 'SA Del Service', qty: 1, rate: 10000, discount: 0, gstRate: 0, cgst: 0, sgst: 0, igst: 0, lineTotal: 10000 }],
+      }),
+    });
+    expect(invRes.status).toBe(201);
+    const inv = (await invRes.json()).document;
+
+    // Login as super_admin (or promote temp user cleanly in memory mode)
+    let saToken = token;
+    const curUser = memoryStore.users.find((u) => u.username === 'admin');
+    const prevRole = curUser?.role;
+    if (curUser && curUser.role !== 'super_admin') {
+      curUser.role = 'super_admin';
+      const reLogin = await app.request('/api/v1/auth/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ usernameOrEmail: 'admin', password: 'Admin@1234' }),
+      });
+      if (reLogin.status === 200) saToken = (await reLogin.json()).accessToken;
+    }
+    const saHdrs = { ...hdrs, Authorization: `Bearer ${saToken}` };
+    try {
+      // System-generated journal cannot be deleted directly
+      const sysJeRes = await app.request(`/api/v1/admin/transactions/journal/${inv.entryId}`, { method: 'DELETE', headers: saHdrs });
+      expect(sysJeRes.status).toBe(403);
+
+      // Delete on posted invoice voids & reverses cleanly
+      const saVoidRes = await app.request(`/api/v1/admin/transactions/sales_invoice/${inv.id}`, { method: 'DELETE', headers: saHdrs });
+      expect(saVoidRes.status).toBe(200);
+      expect((await saVoidRes.json()).voided).toBe(true);
+      expect(memoryStore.documents.find((d) => d.id === inv.id)?.status).toBe('void');
+
+      // Delete on void invoice permanently removes it
+      const saDelRes = await app.request(`/api/v1/admin/transactions/sales_invoice/${inv.id}`, { method: 'DELETE', headers: saHdrs });
+      expect(saDelRes.status).toBe(200);
+      expect(memoryStore.documents.find((d) => d.id === inv.id)).toBeUndefined();
+
+      const tb = await (await app.request('/api/v1/reports/trial-balance', { headers: saHdrs })).json();
+      expect(tb.isBalanced).toBe(true);
+    } finally {
+      if (curUser && prevRole) curUser.role = prevRole;
+    }
+  });
 });
 
 describe.runIf(Boolean(DB_URL))('Core Hardening PostgreSQL Concurrency & Reload (dev-v4-hardening)', () => {
@@ -923,5 +977,25 @@ describe.runIf(Boolean(DB_URL))('Core Hardening PostgreSQL Concurrency & Reload 
 
     const tb = await (await app.request('/api/v1/reports/trial-balance', { headers: hdrs })).json();
     expect(tb.isBalanced).toBe(true);
+
+    // Super Admin transaction delete voids posted entry first, then hard-deletes void entry cleanly across DB reload
+    const wonInv = postA.status === 200 ? dA : dB;
+    const saVoidDel = await app.request(`/api/v1/admin/transactions/sales_invoice/${wonInv.id}`, {
+      method: 'DELETE',
+      headers: hdrs,
+    });
+    expect(saVoidDel.status).toBe(200);
+    expect((await saVoidDel.json()).voided).toBe(true);
+    expect(memoryStore.documents.find((d) => d.id === wonInv.id)?.status).toBe('void');
+
+    const saHardDel = await app.request(`/api/v1/admin/transactions/sales_invoice/${wonInv.id}`, {
+      method: 'DELETE',
+      headers: hdrs,
+    });
+    expect(saHardDel.status).toBe(200);
+    expect(memoryStore.documents.find((d) => d.id === wonInv.id)).toBeUndefined();
+
+    const tbAfterSaDel = await (await app.request('/api/v1/reports/trial-balance', { headers: hdrs })).json();
+    expect(tbAfterSaDel.isBalanced).toBe(true);
   });
 });
