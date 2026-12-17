@@ -6,6 +6,7 @@ import { requirePermission } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
 import { insertJournalEntryRel } from '../db-relational';
+import { withEntityLock } from '../enterprise-utils';
 
 const journal = new Hono<AppContext>();
 journal.use('/*', authMiddleware);
@@ -124,70 +125,102 @@ journal.post('/:id/void', requirePermission('journal', 'delete'), async (c) => {
   const id = c.req.param('id');
   const isSuperAdmin = user.role === 'super_admin';
 
-  const existing = memoryStore.journalEntries.find(
-    (e) => e.id === id && (isSuperAdmin || e.businessId === businessId)
-  );
-  if (!existing) {
-    return c.json({ error: { code: 'NOT_FOUND', message: 'Journal entry not found' } }, 404);
-  }
-  if (existing.isVoid || existing.isReversed) {
-    return c.json({ error: { code: 'BAD_REQUEST', message: 'Journal entry is already reversed/void' } }, 400);
-  }
+  return withEntityLock(`journal_void:${id}`, async () => {
+    const existing = memoryStore.journalEntries.find(
+      (e) => e.id === id && (isSuperAdmin || e.businessId === businessId)
+    );
+    if (!existing) {
+      return c.json({ error: { code: 'NOT_FOUND', message: 'Journal entry not found' } }, 404);
+    }
+    // P0-01: Prevent standalone reversal of system-generated journals; require reversal through original service
+    if (existing.sourceType && existing.sourceType !== 'manual') {
+      return c.json(
+        {
+          error: {
+            code: 'SYSTEM_JOURNAL_PROTECTED',
+            message: `System-generated journal (${existing.sourceType}) cannot be reversed directly. Void or reverse via the originating transaction module.`,
+          },
+        },
+        403
+      );
+    }
+    if (existing.isVoid || existing.isReversed) {
+      return c.json({ error: { code: 'ALREADY_REVERSED', message: 'Journal entry is already reversed/void' } }, 400);
+    }
 
-  const lockedUntil = memoryStore.isDateLocked(existing.businessId, existing.entryDate);
-  if (lockedUntil) {
-    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
-  }
+    const todayStr = new Date().toISOString().split('T')[0];
+    const lockedUntil =
+      memoryStore.isDateLocked(existing.businessId, existing.entryDate) ||
+      memoryStore.isDateLocked(existing.businessId, todayStr);
+    if (lockedUntil) {
+      return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+    }
 
-  // Keep original entry active (isVoid: false, isReversed: true) and create contra reversal entry so net = 0
-  const reversalLines = existing.lines.map((l) => ({
-    accountId: l.accountId,
-    partyId: l.partyId,
-    debit: l.credit,
-    credit: l.debit,
-  }));
+    const reversalLines = existing.lines.map((l) => ({
+      accountId: l.accountId,
+      partyId: l.partyId,
+      debit: l.credit,
+      credit: l.debit,
+    }));
 
-  let reversalEntry: any;
-  const prevLen = memoryStore.journalEntries.length;
-  try {
-    await memoryStore.runAtomic(async (client) => {
-      reversalEntry = memoryStore.createJournalEntry({
-        businessId: existing.businessId,
-        entryDate: new Date().toISOString().split('T')[0],
-        narration: `Reversal of entry ${existing.entryNo}: ${existing.narration || ''}`,
-        sourceType: 'manual',
-        sourceId: existing.id,
-        createdBy: user.id,
-        lines: reversalLines,
+    let reversalEntry: any;
+    const prevLen = memoryStore.journalEntries.length;
+    try {
+      await memoryStore.runAtomic(async (client) => {
+        if (client) {
+          const { rows } = await client.query(
+            `SELECT is_void, is_reversed FROM journal_entries WHERE id = $1 FOR UPDATE`,
+            [existing.id]
+          );
+          if (rows[0]?.is_void || rows[0]?.is_reversed) {
+            const err: any = new Error('Journal entry is already reversed/void');
+            err.status = 409;
+            err.code = 'ALREADY_REVERSED';
+            throw err;
+          }
+        }
+        reversalEntry = memoryStore.createJournalEntry({
+          businessId: existing.businessId,
+          entryDate: todayStr,
+          narration: `Reversal of entry ${existing.entryNo}: ${existing.narration || ''}`,
+          sourceType: 'manual',
+          sourceId: existing.id,
+          createdBy: user.id,
+          lines: reversalLines,
+        });
+        reversalEntry.reversalOf = existing.id;
+        existing.isReversed = true;
+        existing.reversedByEntryId = reversalEntry.id;
+        existing.voidedAt = new Date().toISOString();
+
+        if (client) {
+          await insertJournalEntryRel(client, reversalEntry);
+          await insertJournalEntryRel(client, existing);
+        }
+
+        recordAuditLog({
+          businessId: existing.businessId,
+          userId: user.id,
+          action: 'VOID_JOURNAL_ENTRY',
+          entity: 'journal_entries',
+          entityId: existing.id,
+          details: { reversalEntryNo: reversalEntry.entryNo },
+          client,
+        });
       });
-      reversalEntry.reversalOf = existing.id;
-      existing.isReversed = true;
-      existing.reversedByEntryId = reversalEntry.id;
-      existing.voidedAt = new Date().toISOString();
-
-      if (client) {
-        await insertJournalEntryRel(client, existing);
-        await insertJournalEntryRel(client, reversalEntry);
+    } catch (err: any) {
+      existing.isReversed = false;
+      existing.reversedByEntryId = null;
+      existing.voidedAt = undefined;
+      memoryStore.journalEntries.length = prevLen;
+      if (err?.status === 409) {
+        return c.json({ error: { code: err.code || 'ALREADY_REVERSED', message: err.message } }, 409);
       }
+      throw err;
+    }
 
-      recordAuditLog({
-        businessId: existing.businessId,
-        userId: user.id,
-        action: 'VOID_JOURNAL_ENTRY',
-        entity: 'journal_entries',
-        entityId: existing.id,
-        details: { reversalEntryNo: reversalEntry.entryNo },
-        client,
-      });
-    });
-  } catch (err) {
-    existing.isReversed = false;
-    existing.reversedByEntryId = null;
-    memoryStore.journalEntries.length = prevLen;
-    throw err;
-  }
-
-  return c.json({ success: true, reversalEntry });
+    return c.json({ success: true, reversalEntry });
+  });
 });
 
 export { journal as journalRoutes };

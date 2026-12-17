@@ -443,103 +443,158 @@ payments.post(
     const id = c.req.param('id');
     const isSuperAdmin = user.role === 'super_admin';
 
-    const pay = memoryStore.payments.find((p) => p.id === id && (isSuperAdmin || p.businessId === businessId));
-    if (!pay) {
-      return c.json({ error: { code: 'NOT_FOUND', message: 'Payment record not found' } }, 404);
-    }
-    if (!hasExactPaymentPermission(user, pay.kind, 'delete')) {
-      return c.json(
-        { error: { code: 'FORBIDDEN', message: `Permission denied for voiding ${pay.kind} transactions.` } },
-        403
-      );
-    }
-    if (pay.status === 'void') {
-      return c.json({ error: { code: 'BAD_REQUEST', message: 'Payment is already voided' } }, 400);
-    }
+    const idempotencyKey = c.req.header('Idempotency-Key') || c.req.header('X-Idempotency-Key') || '';
 
-    const lockedUntil = memoryStore.isDateLocked(pay.businessId, pay.payDate);
-    if (lockedUntil) {
-      return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
-    }
+    return withEntityLock(`payment_void:${id}`, async () => {
+      const pay = memoryStore.payments.find((p) => p.id === id && (isSuperAdmin || p.businessId === businessId));
+      if (!pay) {
+        return c.json({ error: { code: 'NOT_FOUND', message: 'Payment record not found' } }, 404);
+      }
+      if (!hasExactPaymentPermission(user, pay.kind, 'delete')) {
+        return c.json(
+          { error: { code: 'FORBIDDEN', message: `Permission denied for voiding ${pay.kind} transactions.` } },
+          403
+        );
+      }
+      assertBranchAccess(c, (pay as any).branchId);
+      if (pay.status === 'void') {
+        if (idempotencyKey && (pay as any).voidIdempotencyKey === idempotencyKey) {
+          const rev = pay.reversalEntryId
+            ? memoryStore.journalEntries.find((e) => e.id === pay.reversalEntryId) || null
+            : null;
+          return c.json({ success: true, idempotentReplay: true, payment: pay, reversalEntry: rev });
+        }
+        return c.json({ error: { code: 'BAD_REQUEST', message: 'Payment is already voided' } }, 400);
+      }
 
-    const prevJeLen = memoryStore.journalEntries.length;
-    const touchedDocs: Array<{ doc: any; prevPaid: number }> = [];
-    let reversalEntry: any = null;
+      if (pay.allocations && pay.allocations.length > 0) {
+        for (const alloc of pay.allocations) {
+          const allocDoc = memoryStore.documents.find((d) => d.id === alloc.documentId && d.businessId === pay.businessId);
+          if (allocDoc) assertBranchAccess(c, allocDoc.branchId);
+        }
+      }
 
-    try {
-      await memoryStore.runAtomic(async (client) => {
-        pay.status = 'void';
-        pay.voidedAt = new Date().toISOString();
-        pay.version = (pay.version || 1) + 1;
+      const todayStr = new Date().toISOString().split('T')[0];
+      const lockedUntil =
+        memoryStore.isDateLocked(pay.businessId, pay.payDate) ||
+        memoryStore.isDateLocked(pay.businessId, todayStr);
+      if (lockedUntil) {
+        return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+      }
 
-        // Restore invoice/bill paidAmount for every allocation
-        if (pay.allocations && pay.allocations.length > 0) {
-          for (const alloc of pay.allocations) {
-            const doc = memoryStore.documents.find((d) => d.id === alloc.documentId && d.businessId === pay.businessId);
-            if (doc) {
-              touchedDocs.push({ doc, prevPaid: doc.paidAmount });
-              doc.paidAmount = Math.max(0, (doc.paidAmount || 0) - alloc.amount);
+      const prevJeLen = memoryStore.journalEntries.length;
+      const prevVersion = pay.version || 1;
+      const touchedDocs: Array<{ doc: any; prevPaid: number; prevVersion: number }> = [];
+      let reversalEntry: any = null;
+
+      try {
+        await memoryStore.runAtomic(async (client) => {
+          if (client) {
+            const { rows: payRows } = await client.query(
+              `SELECT status, amount, entry_id FROM payments_received_paid WHERE id = $1 FOR UPDATE`,
+              [pay.id]
+            );
+            if (payRows[0]?.status === 'void') {
+              const err: any = new Error('Payment is already voided');
+              err.status = 409;
+              err.code = 'ALREADY_VOIDED';
+              throw err;
             }
           }
-        }
 
-        // Create contra reversal journal entry (keeping original entry intact so net = 0)
-        if (pay.entryId) {
-          const origEntry = memoryStore.journalEntries.find((e) => e.id === pay.entryId);
-          if (origEntry && !origEntry.isReversed) {
-            const reversalLines = origEntry.lines.map((l) => ({
-              accountId: l.accountId,
-              partyId: l.partyId,
-              debit: l.credit,
-              credit: l.debit,
-            }));
-            reversalEntry = memoryStore.createJournalEntry({
-              businessId: pay.businessId,
-              entryDate: new Date().toISOString().split('T')[0],
-              narration: `Reversal of voided ${pay.kind} #${pay.reference || pay.id.slice(0, 8)}`,
-              sourceType: pay.kind,
-              sourceId: pay.id,
-              createdBy: user.id,
-              lines: reversalLines,
-            });
-            reversalEntry.reversalOf = origEntry.id;
-            origEntry.isReversed = true;
-            origEntry.reversedByEntryId = reversalEntry.id;
-            origEntry.voidedAt = pay.voidedAt;
-            pay.reversalEntryId = reversalEntry.id;
+          pay.status = 'void';
+          pay.voidedAt = new Date().toISOString();
+          pay.version = (pay.version || 1) + 1;
+          if (idempotencyKey) (pay as any).voidIdempotencyKey = idempotencyKey;
+
+          // Lock & restore authoritative document paid_amount for every allocation inside the transaction
+          if (pay.allocations && pay.allocations.length > 0) {
+            const sortedAllocs = [...pay.allocations].sort((a, b) => a.documentId.localeCompare(b.documentId));
+            for (const alloc of sortedAllocs) {
+              const doc = memoryStore.documents.find((d) => d.id === alloc.documentId && d.businessId === pay.businessId);
+              if (doc) {
+                if (client) {
+                  const { rows: docRows } = await client.query(
+                    `SELECT paid_amount, version FROM documents WHERE id = $1 FOR UPDATE`,
+                    [doc.id]
+                  );
+                  if (docRows[0]?.paid_amount !== undefined) {
+                    doc.paidAmount = Number(docRows[0].paid_amount);
+                  }
+                }
+                touchedDocs.push({ doc, prevPaid: doc.paidAmount || 0, prevVersion: doc.version || 1 });
+                doc.paidAmount = Math.max(0, (doc.paidAmount || 0) - alloc.amount);
+                doc.version = (doc.version || 1) + 1;
+              }
+            }
           }
-        }
 
-        if (client) {
+          // Create contra reversal journal entry (keeping original entry intact so net = 0)
           if (pay.entryId) {
-            const orig = memoryStore.journalEntries.find((e) => e.id === pay.entryId);
-            if (orig) await insertJournalEntryRel(client, orig);
+            const origEntry = memoryStore.journalEntries.find((e) => e.id === pay.entryId);
+            if (origEntry && !origEntry.isReversed) {
+              const reversalLines = origEntry.lines.map((l) => ({
+                accountId: l.accountId,
+                partyId: l.partyId,
+                debit: l.credit,
+                credit: l.debit,
+              }));
+              reversalEntry = memoryStore.createJournalEntry({
+                businessId: pay.businessId,
+                entryDate: todayStr,
+                narration: `Reversal of voided ${pay.kind} #${pay.reference || pay.id.slice(0, 8)}`,
+                sourceType: pay.kind,
+                sourceId: pay.id,
+                createdBy: user.id,
+                lines: reversalLines,
+              });
+              reversalEntry.reversalOf = origEntry.id;
+              origEntry.isReversed = true;
+              origEntry.reversedByEntryId = reversalEntry.id;
+              origEntry.voidedAt = pay.voidedAt;
+              pay.reversalEntryId = reversalEntry.id;
+            }
           }
-          if (reversalEntry) await insertJournalEntryRel(client, reversalEntry);
-          await insertPaymentRel(client, pay);
-          for (const item of touchedDocs) {
-            await upsertDocumentRel(client, item.doc);
-          }
-        }
 
-        recordAuditLog({
-          businessId: pay.businessId,
-          userId: user.id,
-          action: `VOID_${pay.kind.toUpperCase()}`,
-          entity: 'payments',
-          entityId: pay.id,
-          details: { amount: pay.amount, restoredDocsCount: touchedDocs.length, reversalEntryId: reversalEntry?.id },
-          client,
+          if (client) {
+            if (reversalEntry) await insertJournalEntryRel(client, reversalEntry);
+            if (pay.entryId) {
+              const orig = memoryStore.journalEntries.find((e) => e.id === pay.entryId);
+              if (orig) await insertJournalEntryRel(client, orig);
+            }
+            await insertPaymentRel(client, pay);
+            for (const item of touchedDocs) {
+              await upsertDocumentRel(client, item.doc);
+            }
+          }
+
+          recordAuditLog({
+            businessId: pay.businessId,
+            userId: user.id,
+            action: `VOID_${pay.kind.toUpperCase()}`,
+            entity: 'payments',
+            entityId: pay.id,
+            details: { amount: pay.amount, restoredDocsCount: touchedDocs.length, reversalEntryId: reversalEntry?.id },
+            client,
+          });
         });
-      });
-    } catch (err) {
-      pay.status = 'posted';
-      memoryStore.journalEntries.length = prevJeLen;
-      for (const s of touchedDocs) s.doc.paidAmount = s.prevPaid;
-      throw err;
-    }
+      } catch (err: any) {
+        pay.status = 'posted';
+        pay.version = prevVersion;
+        pay.voidedAt = undefined;
+        memoryStore.journalEntries.length = prevJeLen;
+        for (const s of touchedDocs) {
+          s.doc.paidAmount = s.prevPaid;
+          s.doc.version = s.prevVersion;
+        }
+        if (err?.status === 409) {
+          return c.json({ error: { code: err.code || 'ALREADY_VOIDED', message: err.message } }, 409);
+        }
+        throw err;
+      }
 
-    return c.json({ success: true, payment: pay, reversalEntry });
+      return c.json({ success: true, payment: pay, reversalEntry });
+    });
   }
 );
 

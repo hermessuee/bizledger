@@ -803,7 +803,35 @@ export async function upsertItemRel(client: PoolClient, it: Item, expectedVersio
   it.version = Number(res.rows[0]?.version || 1);
 }
 
+export async function allocateNextJournalNoRel(
+  client: PoolClient,
+  businessId: string,
+  fy: string
+): Promise<string> {
+  const maxRes = await client.query(
+    `SELECT COALESCE(MAX(NULLIF((regexp_match(entry_no, '/(\\d+)$'))[1], '')::int), 0) AS max_seq
+     FROM journal_entries
+     WHERE business_id = $1 AND entry_no LIKE $2`,
+    [businessId, `JV/${fy}/%`]
+  );
+  const maxSeq = Number(maxRes.rows[0]?.max_seq || 0);
+  const res = await client.query(
+    `INSERT INTO doc_counters (business_id, doc_type, fy, last_no)
+     VALUES ($1, 'journal_voucher', $2, $3)
+     ON CONFLICT (business_id, doc_type, fy) DO UPDATE SET last_no = GREATEST(doc_counters.last_no, $4) + 1
+     RETURNING last_no`,
+    [businessId, fy, maxSeq + 1, maxSeq]
+  );
+  const nextNo = Number(res.rows[0]?.last_no || maxSeq + 1);
+  return `JV/${fy}/${String(nextNo).padStart(4, '0')}`;
+}
+
 export async function insertJournalEntryRel(client: PoolClient, je: any) {
+  if (je._needsDbSeq) {
+    const fy = String(je._fy || (je.entryDate ? je.entryDate.slice(0, 4) : new Date().getFullYear()));
+    je.entryNo = await allocateNextJournalNoRel(client, je.businessId, fy);
+    je._needsDbSeq = false;
+  }
   await client.query(
     `INSERT INTO journal_entries (id, business_id, entry_no, entry_date, narration, source_type, source_id, is_void, is_reversed, reversed_by_entry_id, reversal_of, voided_at, created_by, created_at)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14::timestamptz, now()))
@@ -1047,7 +1075,8 @@ export async function upsertChequeRel(client: PoolClient, ch: ChequeItem, expect
 export async function insertStockMovementRel(client: PoolClient, mv: StockMovement) {
   await client.query(
     `INSERT INTO stock_movements (id, business_id, item_id, warehouse_id, document_id, document_line_id, movement_type, qty_delta, unit_cost, balance_after, movement_date, reference, created_by, created_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14::timestamptz, now()))`,
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14::timestamptz, now()))
+     ON CONFLICT (id) DO NOTHING`,
     [
       mv.id,
       mv.businessId,
@@ -1183,7 +1212,24 @@ export async function allocateNextDocNoRel(
      RETURNING last_no`,
     [businessId, docType, fy, initialSeq, maxExistingSeq]
   );
-  return Number(res.rows[0]?.last_no || initialSeq);
+  const nextNo = Number(res.rows[0]?.last_no || initialSeq);
+  return nextNo;
+}
+
+export async function recordFixedAssetDepreciationRel(
+  client: PoolClient,
+  rec: { id: string; businessId: string; assetId: string; periodYm: string; amount: number; journalId?: string | null; createdBy?: string | null }
+): Promise<boolean> {
+  const chk = await client.query(`SELECT to_regclass('public.fixed_asset_depreciations') IS NOT NULL AS ok`);
+  if (!chk.rows[0]?.ok) return true;
+  const res = await client.query(
+    `INSERT INTO fixed_asset_depreciations (id, business_id, asset_id, period_ym, amount, journal_id, created_by)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)
+     ON CONFLICT (business_id, asset_id, period_ym) DO NOTHING
+     RETURNING id`,
+    [rec.id, rec.businessId, rec.assetId, rec.periodYm, rec.amount, rec.journalId || null, rec.createdBy || null]
+  );
+  return (res.rowCount || 0) > 0;
 }
 
 export async function insertAuditLogRel(poolOrClient: Pool | PoolClient, log: {

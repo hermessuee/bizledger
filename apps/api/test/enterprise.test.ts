@@ -307,7 +307,7 @@ describe('Phases 2–7 Enterprise ERP Modules (BL-017 to BL-081)', () => {
     const faRes = await app.request('/api/v1/finance-gst/fixed-assets', {
       method: 'POST',
       headers: authHeaders(),
-      body: JSON.stringify({ name: 'Delivery Van', cost: 12000000, usefulLifeMonths: 60 }),
+      body: JSON.stringify({ name: 'Delivery Van', purchaseDate: '2026-11-01', cost: 12000000, usefulLifeMonths: 60 }),
     });
     expect(faRes.status).toBe(201);
 

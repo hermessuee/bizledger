@@ -20,7 +20,7 @@ import {
   upsertManufacturingBomRel,
   upsertProductionOrderRel,
 } from '../db-enterprise';
-import { upsertPartyRel, insertJournalEntryRel } from '../db-relational';
+import { upsertPartyRel, insertJournalEntryRel, upsertItemRel } from '../db-relational';
 import {
   resolveEffectiveBusinessId,
   resolveEffectiveBranchId,
@@ -513,75 +513,120 @@ hrCrmMfg.post('/manufacturing/production-orders/:id/complete', requirePermission
   const isAll = isGlobalSuperAdmin(c);
   const reqBizId = resolveEffectiveBusinessId(c);
   const user = c.get('user');
-  const po = memoryStore.enterprise.productionOrders.find((p) => p.id === id && (isAll || p.businessId === reqBizId));
-  if (!po) return c.json({ error: { code: 'NOT_FOUND', message: 'Production order not found' } }, 404);
-  const businessId = po.businessId;
-  if (po.status === 'completed') return c.json({ error: { code: 'ALREADY_COMPLETED', message: 'Production order already completed' } }, 400);
 
-  const bom = memoryStore.enterprise.manufacturingBoms.find((b) => b.id === po.bomId && b.businessId === businessId);
-  if (!bom) return c.json({ error: { code: 'BOM_NOT_FOUND', message: 'BOM not found' } }, 404);
+  return withEntityLock(`prod_order:${id}`, async () => {
+    const po = memoryStore.enterprise.productionOrders.find((p) => p.id === id && (isAll || p.businessId === reqBizId));
+    if (!po) return c.json({ error: { code: 'NOT_FOUND', message: 'Production order not found' } }, 404);
+    assertBranchAccess(c, (po as any).branchId);
+    const businessId = po.businessId;
+    if (po.status === 'completed') return c.json({ error: { code: 'ALREADY_COMPLETED', message: 'Production order already completed' } }, 400);
 
-  const producedQty = Number(body.producedQty || po.plannedQty);
-  const multiplier = producedQty / Math.max(1, bom.outputQty);
+    const bom = memoryStore.enterprise.manufacturingBoms.find((b) => b.id === po.bomId && b.businessId === businessId);
+    if (!bom) return c.json({ error: { code: 'BOM_NOT_FOUND', message: 'BOM not found' } }, 404);
 
-  await memoryStore.runAtomic(async (client) => {
-    let rawMaterialCostTotal = 0;
-    for (const comp of bom.components) {
-      const consumeQty = Number((comp.qty * multiplier).toFixed(4));
-      const compItem = memoryStore.items.find((i) => i.id === comp.itemId);
-      const unitCost = compItem?.purchasePrice || 0;
-      rawMaterialCostTotal += Math.round(consumeQty * unitCost);
+    const producedQty = Number(body.producedQty !== undefined ? body.producedQty : po.plannedQty);
+    if (!Number.isFinite(producedQty) || producedQty <= 0) {
+      return c.json({ error: { code: 'INVALID_QTY', message: 'Produced quantity must be greater than 0' } }, 400);
+    }
+
+    const completionDate = body.completionDate || po.plannedDate || new Date().toISOString().split('T')[0];
+    const lockedUntil = memoryStore.isDateLocked(businessId, completionDate);
+    if (lockedUntil) {
+      return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+    }
+
+    const multiplier = producedQty / Math.max(1, bom.outputQty);
+
+    await memoryStore.runAtomic(async (client) => {
+      if (client) {
+        const { rows: poRows } = await client.query(`SELECT status FROM production_orders WHERE id = $1 FOR UPDATE`, [po.id]);
+        if (poRows[0]?.status === 'completed') {
+          const err: any = new Error('Production order already completed');
+          err.status = 409;
+          throw err;
+        }
+      }
+
+      let rawMaterialCostTotal = 0;
+      for (const comp of bom.components) {
+        const consumeQty = Number((comp.qty * multiplier).toFixed(4));
+        if (consumeQty <= 0) continue;
+        const compItem = memoryStore.items.find((i) => i.id === comp.itemId && i.businessId === businessId);
+        if (!compItem) {
+          const err: any = new Error(`Raw material item ${comp.itemId} not found`);
+          err.status = 400;
+          throw err;
+        }
+        const unitCost = compItem.avgCost || compItem.purchasePrice || 0;
+        rawMaterialCostTotal += Math.round(consumeQty * unitCost);
+        await adjustStockAndBatch({
+          businessId,
+          itemId: comp.itemId,
+          warehouseId: po.warehouseId,
+          deltaQty: -consumeQty,
+          unitCost,
+          movementDate: completionDate,
+          refType: 'production_consume',
+          refId: po.id,
+          notes: `Consumed in ${po.orderNo}`,
+          client,
+        });
+      }
+
+      const finishedItem = memoryStore.items.find((i) => i.id === bom.finishedItemId && i.businessId === businessId);
+      const prevFinishedQty = Number(finishedItem?.stockQty || 0);
+      const prevFinishedAvg = Number(finishedItem?.avgCost || finishedItem?.purchasePrice || 0);
+      const finishedUnitCost = producedQty > 0 ? Math.round(rawMaterialCostTotal / producedQty) : 0;
+
       await adjustStockAndBatch({
         businessId,
-        itemId: comp.itemId,
+        itemId: bom.finishedItemId,
         warehouseId: po.warehouseId,
-        deltaQty: -consumeQty,
-        unitCost,
-        refType: 'production_consume',
+        deltaQty: producedQty,
+        unitCost: finishedUnitCost,
+        movementDate: completionDate,
+        refType: 'production_output',
         refId: po.id,
-        notes: `Consumed in ${po.orderNo}`,
+        notes: `Produced by ${po.orderNo}`,
         client,
       });
-    }
 
-    const finishedUnitCost = producedQty > 0 ? Math.round(rawMaterialCostTotal / producedQty) : 0;
-    await adjustStockAndBatch({
-      businessId,
-      itemId: bom.finishedItemId,
-      warehouseId: po.warehouseId,
-      deltaQty: producedQty,
-      unitCost: finishedUnitCost,
-      refType: 'production_output',
-      refId: po.id,
-      notes: `Produced by ${po.orderNo}`,
-      client,
+      // P1-18: Update finished item weighted average valuation cleanly
+      if (finishedItem) {
+        const totalQtyAfter = Math.max(0, prevFinishedQty) + producedQty;
+        if (totalQtyAfter > 0 && rawMaterialCostTotal > 0) {
+          const prevVal = Math.max(0, prevFinishedQty) * prevFinishedAvg;
+          finishedItem.avgCost = Math.round((prevVal + rawMaterialCostTotal) / totalQtyAfter);
+          if (client) await upsertItemRel(client, finishedItem);
+        }
+      }
+
+      if (rawMaterialCostTotal > 0) {
+        const invAcc = await ensureSystemAccount(businessId, '1060', 'Inventory Asset', 'asset', client);
+        const je = memoryStore.createJournalEntry({
+          businessId,
+          entryDate: completionDate,
+          narration: `Production Cost Transfer (${po.orderNo}): Raw -> Finished Goods`,
+          sourceType: 'production_order',
+          sourceId: po.id,
+          createdBy: user.id,
+          lines: [
+            { accountId: invAcc.id, debit: rawMaterialCostTotal, credit: 0 },
+            { accountId: invAcc.id, debit: 0, credit: rawMaterialCostTotal },
+          ],
+        });
+        po.journalId = je.id;
+        if (client) await insertJournalEntryRel(client, je);
+      }
+
+      po.producedQty = producedQty;
+      po.status = 'completed';
+      if (client) await upsertProductionOrderRel(client, po);
+      recordAuditLog({ businessId, userId: user.id, action: 'PRODUCTION_ORDER_COMPLETED', entity: 'production_orders', entityId: po.id, details: { orderNo: po.orderNo, producedQty, rawMaterialCostTotal, finishedUnitCost }, client });
     });
 
-    if (rawMaterialCostTotal > 0) {
-      const invAcc = await ensureSystemAccount(businessId, '1060', 'Inventory Asset', 'asset', client);
-      const je = memoryStore.createJournalEntry({
-        businessId,
-        entryDate: po.plannedDate,
-        narration: `Production Cost Transfer (${po.orderNo}): Raw -> Finished Goods`,
-        sourceType: 'production_order',
-        sourceId: po.id,
-        createdBy: user.id,
-        lines: [
-          { accountId: invAcc.id, debit: rawMaterialCostTotal, credit: 0 },
-          { accountId: invAcc.id, debit: 0, credit: rawMaterialCostTotal },
-        ],
-      });
-      po.journalId = je.id;
-      if (client) await insertJournalEntryRel(client, je);
-    }
-
-    po.producedQty = producedQty;
-    po.status = 'completed';
-    if (client) await upsertProductionOrderRel(client, po);
-    recordAuditLog({ businessId, userId: user.id, action: 'PRODUCTION_ORDER_COMPLETED', entity: 'production_orders', entityId: po.id, details: { orderNo: po.orderNo, producedQty, rawMaterialCostTotal }, client });
+    return c.json({ order: po });
   });
-
-  return c.json({ order: po });
 });
 
 export { hrCrmMfg as hrCrmMfgRoutes };

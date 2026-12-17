@@ -697,6 +697,9 @@ describe.runIf(Boolean(LIVE_V3_DB_URL))('Live Neon PostgreSQL (dev-v3-hardening)
       expect(soRes.status).toBe(201);
       const so = (await soRes.json()).document;
       soId = so.id;
+      if (so.approvalStatus === 'pending') {
+        await app.request(`/api/v1/sales-ops/documents/${so.id}/approve`, { method: 'POST', headers: h, body: '{}' });
+      }
 
       const [c1, c2] = await Promise.all([
         app.request(`/api/v1/sales-ops/documents/${so.id}/convert-to-invoice`, { method: 'POST', headers: h, body: '{}' }),

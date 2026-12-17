@@ -93,6 +93,9 @@ banking.post('/statements/import', requirePermission('banking', 'create'), async
   if (!acct) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Bank account not found for business' } }, 404);
   }
+  if (acct.type !== 'asset') {
+    return c.json({ error: { code: 'INVALID_ACCOUNT', message: 'Reconciliation is allowed only for bank/cash asset accounts' } }, 400);
+  }
 
   const targetBizId = acct.businessId;
   const rows = Array.isArray(body.rows) ? body.rows : [];
@@ -100,21 +103,37 @@ banking.post('/statements/import', requirePermission('banking', 'create'), async
     return c.json({ error: { code: 'VALIDATION_ERROR', message: 'At least one statement row is required' } }, 400);
   }
 
+  const existingKeys = new Set(
+    memoryStore.bankStatementLines
+      .filter((l) => l.businessId === targetBizId && l.bankAccountId === acct.id)
+      .map((l) => `${l.txnDate}|${l.debit}|${l.credit}|${l.description.toLowerCase()}|${(l.reference || '').toLowerCase()}`)
+  );
+
   const newLines: BankStatementLine[] = [];
+  let skippedDuplicates = 0;
   for (const r of rows) {
     if (!r.txnDate || !r.description) continue;
     const scale = r.amountInRupees ? 100 : 1;
     const debit = Math.max(0, Math.round(Number(r.debit || 0) * scale));
     const credit = Math.max(0, Math.round(Number(r.credit || 0) * scale));
     if (debit === 0 && credit === 0) continue;
+    const txnDate = String(r.txnDate).slice(0, 10);
+    const description = String(r.description).trim();
+    const reference = r.reference ? String(r.reference).trim() : null;
+    const dedupKey = `${txnDate}|${debit}|${credit}|${description.toLowerCase()}|${(reference || '').toLowerCase()}`;
+    if (existingKeys.has(dedupKey)) {
+      skippedDuplicates++;
+      continue;
+    }
+    existingKeys.add(dedupKey);
 
     newLines.push({
       id: crypto.randomUUID(),
       businessId: targetBizId,
       bankAccountId: acct.id,
-      txnDate: String(r.txnDate).slice(0, 10),
-      description: String(r.description).trim(),
-      reference: r.reference ? String(r.reference).trim() : null,
+      txnDate,
+      description,
+      reference,
       debit,
       credit,
       balance: Math.round(Number(r.balance || 0) * scale),
@@ -127,27 +146,29 @@ banking.post('/statements/import', requirePermission('banking', 'create'), async
     });
   }
 
-  if (newLines.length === 0) {
+  if (newLines.length === 0 && skippedDuplicates === 0) {
     return c.json({ error: { code: 'VALIDATION_ERROR', message: 'No valid statement rows with non-zero debit/credit found' } }, 400);
   }
 
-  await memoryStore.runAtomic(async (client) => {
-    memoryStore.bankStatementLines.unshift(...newLines);
-    if (client) {
-      await insertBankStatementLinesRel(client, newLines);
-    }
-    recordAuditLog({
-      businessId: targetBizId,
-      userId: user.id,
-      action: 'IMPORT_BANK_STATEMENT',
-      entity: 'bank_statement_lines',
-      entityId: acct.id,
-      details: { accountCode: acct.code, count: newLines.length },
-      client,
+  if (newLines.length > 0) {
+    await memoryStore.runAtomic(async (client) => {
+      memoryStore.bankStatementLines.unshift(...newLines);
+      if (client) {
+        await insertBankStatementLinesRel(client, newLines);
+      }
+      recordAuditLog({
+        businessId: targetBizId,
+        userId: user.id,
+        action: 'IMPORT_BANK_STATEMENT',
+        entity: 'bank_statement_lines',
+        entityId: acct.id,
+        details: { accountCode: acct.code, count: newLines.length, skippedDuplicates },
+        client,
+      });
     });
-  });
+  }
 
-  return c.json({ success: true, count: newLines.length, statements: newLines }, 201);
+  return c.json({ success: true, count: newLines.length, skippedDuplicates, statements: newLines }, 201);
 });
 
 // POST /api/v1/banking/reconcile - Match or update reconciliation status of a statement line
@@ -170,21 +191,64 @@ banking.post('/reconcile', requirePermission('banking', 'edit'), async (c) => {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Statement line not found' } }, 404);
   }
 
-  // Tenant isolation validation on matched references
+  if (line.status === 'reconciled' && body.status === 'reconciled') {
+    return c.json({ error: { code: 'ALREADY_RECONCILED', message: 'Statement line is already reconciled; unmatch before re-linking.' } }, 409);
+  }
+
+  if (body.status === 'reconciled') {
+    if (!body.matchedEntryId && !body.matchedPaymentId && !body.matchedChequeId) {
+      return c.json({ error: { code: 'REFERENCE_REQUIRED', message: 'A matched journal entry, payment, or cheque reference is required to mark reconciled.' } }, 400);
+    }
+
+    const conflict = memoryStore.bankStatementLines.find(
+      (other) =>
+        other.id !== line.id &&
+        other.businessId === line.businessId &&
+        other.status === 'reconciled' &&
+        ((body.matchedEntryId && other.matchedEntryId === body.matchedEntryId) ||
+          (body.matchedPaymentId && other.matchedPaymentId === body.matchedPaymentId) ||
+          (body.matchedChequeId && other.matchedChequeId === body.matchedChequeId))
+    );
+    if (conflict) {
+      return c.json({ error: { code: 'ALREADY_MATCHED', message: 'Referenced transaction is already reconciled to another statement line.' } }, 409);
+    }
+  }
+
+  // Tenant, bank-account, amount, and direction validation on matched references
   if (body.matchedEntryId) {
     const je = memoryStore.journalEntries.find(
       (j) => j.id === body.matchedEntryId && j.businessId === line.businessId
     );
-    if (!je) {
-      return c.json({ error: { code: 'FORBIDDEN', message: 'Matched journal entry does not belong to this business' } }, 403);
+    if (!je || je.isVoid) {
+      return c.json({ error: { code: 'FORBIDDEN', message: 'Matched journal entry does not exist for business or is voided' } }, 403);
+    }
+    const acctLine = je.lines.find((l) => l.accountId === line.bankAccountId);
+    if (!acctLine) {
+      return c.json({ error: { code: 'RECONCILIATION_MISMATCH', message: 'Matched journal entry does not affect this bank account' } }, 400);
+    }
+    const dirOk = (line.credit > 0 && acctLine.debit === line.credit && acctLine.credit === 0) ||
+      (line.debit > 0 && acctLine.credit === line.debit && acctLine.debit === 0);
+    if (!dirOk) {
+      return c.json({ error: { code: 'RECONCILIATION_MISMATCH', message: 'Journal entry amount or debit/credit direction does not match bank statement line' } }, 400);
     }
   }
   if (body.matchedPaymentId) {
     const pay = memoryStore.payments.find(
       (p) => p.id === body.matchedPaymentId && p.businessId === line.businessId
     );
-    if (!pay) {
-      return c.json({ error: { code: 'FORBIDDEN', message: 'Matched payment does not belong to this business' } }, 403);
+    if (!pay || pay.status === 'void') {
+      return c.json({ error: { code: 'FORBIDDEN', message: 'Matched payment does not exist for business or is voided' } }, 403);
+    }
+    const payJe = pay.entryId ? memoryStore.journalEntries.find((j) => j.id === pay.entryId) : null;
+    const bankLine = payJe?.lines.find((l) => l.accountId === line.bankAccountId);
+    if (!bankLine) {
+      return c.json({ error: { code: 'RECONCILIATION_MISMATCH', message: 'Matched payment does not settle to this bank account' } }, 400);
+    }
+    const expectedLineOk =
+      (pay.kind === 'receipt' && line.credit === pay.amount && line.debit === 0 && bankLine.debit === pay.amount) ||
+      (pay.kind === 'payment' && line.debit === pay.amount && line.credit === 0 && bankLine.credit === pay.amount);
+    if (!expectedLineOk) {
+      return c.json({ error: { code: 'RECONCILIATION_MISMATCH', message: 'Payment kind or amount does not match statement line direction/amount' } }, 400);
     }
   }
   if (body.matchedChequeId) {
@@ -193,6 +257,12 @@ banking.post('/reconcile', requirePermission('banking', 'edit'), async (c) => {
     );
     if (!ch) {
       return c.json({ error: { code: 'FORBIDDEN', message: 'Matched cheque does not belong to this business' } }, 403);
+    }
+    const dirOk =
+      (ch.direction === 'received' && line.credit === ch.amount && line.debit === 0) ||
+      (ch.direction === 'issued' && line.debit === ch.amount && line.credit === 0);
+    if (!dirOk) {
+      return c.json({ error: { code: 'RECONCILIATION_MISMATCH', message: 'Cheque direction or amount does not match statement line' } }, 400);
     }
   }
 

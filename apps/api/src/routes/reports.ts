@@ -22,30 +22,49 @@ function getReportBranchScope(c: any): string | null {
   return null;
 }
 
-function doesJournalMatchBranch(entry: any, branchFilter: string | null): boolean {
-  if (!branchFilter) return true;
-  if (entry.branchId) return entry.branchId === branchFilter;
-  if (!entry.sourceId) return false;
+function getJournalBranchRatio(entry: any, branchFilter: string | null): number {
+  if (!branchFilter) return 1;
+  if (entry.branchId) return entry.branchId === branchFilter ? 1 : 0;
+  if (!entry.sourceId) return 0;
   const doc = memoryStore.documents.find((d) => d.id === entry.sourceId);
-  if (doc) return doc.branchId === branchFilter;
+  if (doc) return doc.branchId === branchFilter ? 1 : 0;
   const sDoc = memoryStore.enterprise.salesDocuments.find((d) => d.id === entry.sourceId);
-  if (sDoc) return sDoc.branchId === branchFilter;
+  if (sDoc) return sDoc.branchId === branchFilter ? 1 : 0;
   const pDoc = memoryStore.enterprise.purchaseDocuments.find((d) => d.id === entry.sourceId);
-  if (pDoc) return pDoc.branchId === branchFilter;
+  if (pDoc) return pDoc.branchId === branchFilter ? 1 : 0;
   const sc = memoryStore.enterprise.stockCounts.find((s) => s.id === entry.sourceId);
-  if (sc) return sc.branchId === branchFilter;
+  if (sc) return sc.branchId === branchFilter ? 1 : 0;
+  // P0-11: Attribute multi-branch receipt/payment journal amounts proportionally by allocated document branch
   const pay = memoryStore.payments.find((p) => p.id === entry.sourceId);
   if (pay) {
     const allocs = Array.isArray(pay.allocations) ? pay.allocations : [];
-    return allocs.some((a) => memoryStore.documents.find((d) => d.id === a.documentId)?.branchId === branchFilter);
+    if (allocs.length === 0) return (pay as any).branchId === branchFilter ? 1 : 0;
+    let totalAlloc = 0;
+    let branchAlloc = 0;
+    for (const a of allocs) {
+      const amt = Number(a.amount || 0);
+      totalAlloc += amt;
+      const allocDoc = memoryStore.documents.find((d) => d.id === a.documentId);
+      if (allocDoc?.branchId === branchFilter) branchAlloc += amt;
+    }
+    const unallocated = Math.max(0, Number(pay.amount || 0) - totalAlloc);
+    if (unallocated > 0 && (pay as any).branchId === branchFilter) branchAlloc += unallocated;
+    const denom = Number(pay.amount || 0) || totalAlloc;
+    return denom > 0 ? Math.min(1, branchAlloc / denom) : 0;
   }
   const vl = memoryStore.enterprise.vanLoads.find((v) => v.id === entry.sourceId);
-  if (vl) return vl.branchId === branchFilter;
+  if (vl) return vl.branchId === branchFilter ? 1 : 0;
   const exp = memoryStore.enterprise.expenseClaims.find((e) => e.id === entry.sourceId);
-  if (exp) return exp.branchId === branchFilter;
+  if (exp) return exp.branchId === branchFilter ? 1 : 0;
   const adj = memoryStore.enterprise.landedCostAdjustments.find((a) => a.id === entry.sourceId);
-  if (adj) return adj.branchId === branchFilter;
-  return false;
+  if (adj) return adj.branchId === branchFilter ? 1 : 0;
+  const fa = memoryStore.enterprise.fixedAssets.find((a) => a.id === entry.sourceId);
+  if (fa) return fa.branchId === branchFilter ? 1 : 0;
+  return 0;
+}
+
+function doesJournalMatchBranch(entry: any, branchFilter: string | null): boolean {
+  return getJournalBranchRatio(entry, branchFilter) > 0;
 }
 
 // GET /reports/trial-balance
@@ -65,11 +84,12 @@ reports.get('/trial-balance', requirePermission('reports', 'view'), (c) => {
   }
 
   for (const entry of memoryStore.journalEntries) {
-    if ((isAll || entry.businessId === businessId) && !entry.isVoid && doesJournalMatchBranch(entry, branchScope)) {
+    const ratio = (isAll || entry.businessId === businessId) && !entry.isVoid ? getJournalBranchRatio(entry, branchScope) : 0;
+    if (ratio > 0) {
       for (const line of entry.lines) {
         if (accountBalances[line.accountId]) {
-          accountBalances[line.accountId].debit += line.debit;
-          accountBalances[line.accountId].credit += line.credit;
+          accountBalances[line.accountId].debit += ratio === 1 ? line.debit : Math.round(line.debit * ratio);
+          accountBalances[line.accountId].credit += ratio === 1 ? line.credit : Math.round(line.credit * ratio);
         }
       }
     }
@@ -142,11 +162,12 @@ reports.get('/profit-loss', requirePermission('reports', 'view'), (c) => {
     let debit = 0;
     let credit = 0;
     for (const entry of memoryStore.journalEntries) {
-      if ((isAll || entry.businessId === businessId) && !entry.isVoid && doesJournalMatchBranch(entry, branchScope)) {
+      const ratio = (isAll || entry.businessId === businessId) && !entry.isVoid ? getJournalBranchRatio(entry, branchScope) : 0;
+      if (ratio > 0) {
         for (const line of entry.lines) {
           if (line.accountId === acct.id) {
-            debit += line.debit;
-            credit += line.credit;
+            debit += ratio === 1 ? line.debit : Math.round(line.debit * ratio);
+            credit += ratio === 1 ? line.credit : Math.round(line.credit * ratio);
           }
         }
       }
@@ -196,11 +217,12 @@ reports.get('/balance-sheet', requirePermission('reports', 'view'), (c) => {
     let debit = 0;
     let credit = 0;
     for (const entry of memoryStore.journalEntries) {
-      if ((isAll || entry.businessId === businessId) && !entry.isVoid && doesJournalMatchBranch(entry, branchScope)) {
+      const ratio = (isAll || entry.businessId === businessId) && !entry.isVoid ? getJournalBranchRatio(entry, branchScope) : 0;
+      if (ratio > 0) {
         for (const line of entry.lines) {
           if (line.accountId === acct.id) {
-            debit += line.debit;
-            credit += line.credit;
+            debit += ratio === 1 ? line.debit : Math.round(line.debit * ratio);
+            credit += ratio === 1 ? line.credit : Math.round(line.credit * ratio);
           }
         }
       }
@@ -227,11 +249,14 @@ reports.get('/balance-sheet', requirePermission('reports', 'view'), (c) => {
   for (const acct of accounts) {
     if (acct.type === 'income' || acct.type === 'expense') {
       for (const entry of memoryStore.journalEntries) {
-        if ((isAll || entry.businessId === businessId) && !entry.isVoid && doesJournalMatchBranch(entry, branchScope)) {
+        const ratio = (isAll || entry.businessId === businessId) && !entry.isVoid ? getJournalBranchRatio(entry, branchScope) : 0;
+        if (ratio > 0) {
           for (const line of entry.lines) {
             if (line.accountId === acct.id) {
-              if (acct.type === 'income') pnlIncome += line.credit - line.debit;
-              else pnlExpense += line.debit - line.credit;
+              const d = ratio === 1 ? line.debit : Math.round(line.debit * ratio);
+              const cr = ratio === 1 ? line.credit : Math.round(line.credit * ratio);
+              if (acct.type === 'income') pnlIncome += cr - d;
+              else pnlExpense += d - cr;
             }
           }
         }
@@ -270,20 +295,23 @@ reports.get('/ledger/:accountId', requirePermission('reports', 'view'), (c) => {
   let runningBalance = 0;
 
   for (const entry of memoryStore.journalEntries) {
-    if (entry.businessId === acct.businessId && !entry.isVoid && doesJournalMatchBranch(entry, branchScope)) {
+    const ratio = entry.businessId === acct.businessId && !entry.isVoid ? getJournalBranchRatio(entry, branchScope) : 0;
+    if (ratio > 0) {
       for (const line of entry.lines) {
         if (line.accountId === accountId) {
+          const ld = ratio === 1 ? line.debit : Math.round(line.debit * ratio);
+          const lcr = ratio === 1 ? line.credit : Math.round(line.credit * ratio);
           if (acct.type === 'asset' || acct.type === 'expense') {
-            runningBalance += line.debit - line.credit;
+            runningBalance += ld - lcr;
           } else {
-            runningBalance += line.credit - line.debit;
+            runningBalance += lcr - ld;
           }
           entries.push({
             date: entry.entryDate,
             entryNo: entry.entryNo,
             narration: entry.narration,
-            debit: line.debit,
-            credit: line.credit,
+            debit: ld,
+            credit: lcr,
             runningBalance,
           });
         }
@@ -382,8 +410,14 @@ reports.get('/detailed-trading', requirePermission('reports', 'view'), async (c)
     ? null
     : memoryStore.businesses.find((b) => b.id === targetBizId) || memoryStore.businesses[0];
 
+  // P1-12: Exclude drafts from financial sales/purchase totals by default; allow explicit operational status filter
+  const includeDrafts = c.req.query('includeDrafts') === 'true' || c.req.query('status') === 'all' || c.req.query('status') === 'draft';
   const branchScope = getReportBranchScope(c);
-  let docs = memoryStore.documents.filter((d) => d.status !== 'void' && (!branchScope || d.branchId === branchScope));
+  let docs = memoryStore.documents.filter(
+    (d) =>
+      (includeDrafts ? d.status !== 'void' : d.status === 'posted') &&
+      (!branchScope || d.branchId === branchScope)
+  );
 
   if (!isAll) {
     docs = docs.filter((d) => d.businessId === targetBizId);

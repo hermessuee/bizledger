@@ -6,6 +6,7 @@ import {
   formatPaise,
   calculateLineTax,
   calculateRoundOff,
+  validateDocumentTotals,
 } from '@bizledger/shared';
 import { AppContext } from '../types';
 import { authMiddleware } from '../middleware/auth';
@@ -15,6 +16,7 @@ import { recordAuditLog } from '../audit';
 import {
   upsertDocumentRel,
   insertJournalEntryRel,
+  insertPaymentRel,
   upsertItemRel,
   insertStockMovementRel,
   upsertDocCounterRel,
@@ -23,7 +25,14 @@ import {
   upsertItemWarehouseStockRel,
 } from '../db-relational';
 import { upsertSalesDocRel } from '../db-enterprise';
-import { filterByTenantAndBranch, resolveEffectiveBranchId, assertBranchAccess, isBranchRestrictedUser } from '../enterprise-utils';
+import {
+  filterByTenantAndBranch,
+  resolveEffectiveBranchId,
+  assertBranchAccess,
+  isBranchRestrictedUser,
+  lockDocPostDependenciesRel,
+  withEntityLock,
+} from '../enterprise-utils';
 
 const documents = new Hono<AppContext>();
 documents.use('/*', authMiddleware);
@@ -117,6 +126,10 @@ documents.post(
     }
 
     const data = parsed.data;
+    const totalsCheck = validateDocumentTotals(data);
+    if (!totalsCheck.ok) {
+      return c.json({ error: { code: 'VALIDATION_ERROR', message: totalsCheck.error || 'Document totals mismatch' } }, 400);
+    }
     if (!hasExactDocPermission(user, data.docType, 'create')) {
       return c.json(
         { error: { code: 'FORBIDDEN', message: `Permission denied to create ${data.docType} documents.` } },
@@ -220,7 +233,23 @@ documents.post(
 
         let stockRes: { movements: any[]; updatedItems: any[] } = { movements: [], updatedItems: [] };
         if (body.autoPost) {
+          if (client) await lockDocPostDependenciesRel(client, newDoc);
+          const projectedOutstanding =
+            newDoc.docType === 'sales_invoice' && party.creditLimit && party.creditLimit > 0
+              ? memoryStore.getPartyOutstanding(targetBusinessId, party.id) + newDoc.total
+              : 0;
           const postResult = memoryStore.postDocument(newDoc.id, user.id, { overrideCreditLimit });
+          if (overrideCreditLimit && party.creditLimit && projectedOutstanding > party.creditLimit) {
+            recordAuditLog({
+              businessId: targetBusinessId,
+              userId: user.id,
+              action: 'CREDIT_LIMIT_OVERRIDE',
+              entity: 'documents',
+              entityId: newDoc.id,
+              details: { docNo: newDoc.docNo, partyId: party.id, creditLimit: party.creditLimit, projectedOutstanding },
+              client,
+            });
+          }
           // Collect newly created movements linked to this doc
           stockRes.movements = memoryStore.stockMovements.filter((m) => m.documentId === newDoc.id);
           const itemIdSet = new Set(stockRes.movements.map((m) => m.itemId));
@@ -298,6 +327,10 @@ documents.post(
         return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid document in batch', details: parsed.error.format() } }, 400);
       }
       const data = parsed.data;
+      const batchTotalsCheck = validateDocumentTotals(data);
+      if (!batchTotalsCheck.ok) {
+        return c.json({ error: { code: 'VALIDATION_ERROR', message: batchTotalsCheck.error || 'Document totals mismatch in batch' } }, 400);
+      }
       if (!hasExactDocPermission(user, data.docType, 'create')) {
         return c.json(
           { error: { code: 'FORBIDDEN', message: `Permission denied to create ${data.docType} documents.` } },
@@ -307,6 +340,9 @@ documents.post(
       const targetBusinessId = (isSuperAdmin && (item.businessId || body.businessId))
         ? (item.businessId || body.businessId)
         : (businessId !== 'all' ? businessId : (memoryStore.businesses[0]?.id || '11111111-1111-1111-1111-111111111111'));
+      if (data.warehouseId && !memoryStore.warehouses.some((w) => w.id === data.warehouseId && w.businessId === targetBusinessId && w.isActive !== false)) {
+        return c.json({ error: { code: 'INVALID_WAREHOUSE', message: 'Selected warehouse does not belong to target business.' } }, 400);
+      }
 
       const lockedUntil = memoryStore.isDateLocked(targetBusinessId, data.docDate);
       if (lockedUntil) {
@@ -354,6 +390,7 @@ documents.post(
           const newDoc: any = {
             id: crypto.randomUUID(),
             businessId: targetBusinessId,
+            branchId: resolveEffectiveBranchId(c, item.branchId),
             docType: data.docType,
             docNo,
             docDate: data.docDate,
@@ -379,6 +416,7 @@ documents.post(
           createdDocs.push(newDoc);
 
           if (finalizeAndLock) {
+            if (client) await lockDocPostDependenciesRel(client, newDoc);
             const posted = memoryStore.postDocument(newDoc.id, user.id);
             if (client && posted?.entryId) {
               const je = memoryStore.journalEntries.find((j) => j.id === posted.entryId);
@@ -387,6 +425,8 @@ documents.post(
           }
 
           if (client) {
+            const wh = memoryStore.warehouses.find((w) => w.id === warehouseId);
+            if (wh) await upsertWarehouseRel(client, wh);
             if (isManualNo) {
               const counterKey = `${targetBusinessId}_${data.docType}_${docFy}`;
               await upsertDocCounterRel(client, targetBusinessId, data.docType, docFy, memoryStore.docCounters[counterKey] || 1);
@@ -414,6 +454,10 @@ documents.post(
           }
           for (const mv of newMvs) {
             await insertStockMovementRel(client, mv);
+            if (mv.warehouseId) {
+              const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === mv.warehouseId);
+              if (iws) await upsertItemWarehouseStockRel(client, iws);
+            }
           }
         }
       });
@@ -525,9 +569,45 @@ documents.put(
       );
     }
 
+    if (wasPosted && !linesUnchanged) {
+      const hasActiveIrn = memoryStore.enterprise.gstComplianceRecords.some(
+        (g) => g.documentId === doc.id && g.irn && g.status !== 'cancelled'
+      );
+      if (hasActiveIrn) {
+        return c.json(
+          {
+            error: {
+              code: 'E_INVOICE_LOCKED',
+              message: 'Cannot modify line items of a posted invoice with an active E-Invoice IRN. Cancel IRN first.',
+            },
+          },
+          409
+        );
+      }
+    }
+
+    if (Array.isArray(body.lines)) {
+      const editTotalsCheck = validateDocumentTotals({
+        lines: body.lines,
+        subtotal: body.subtotal ?? doc.subtotal,
+        taxTotal: body.taxTotal ?? doc.taxTotal,
+        roundOff: body.roundOff ?? doc.roundOff,
+        total: body.total ?? doc.total,
+      });
+      if (!editTotalsCheck.ok) {
+        return c.json({ error: { code: 'VALIDATION_ERROR', message: editTotalsCheck.error || 'Invalid document totals' } }, 400);
+      }
+    }
+    if (body.warehouseId && !memoryStore.warehouses.some((w) => w.id === body.warehouseId && w.businessId === targetBizId)) {
+      return c.json({ error: { code: 'INVALID_WAREHOUSE', message: 'Selected warehouse does not belong to target business.' } }, 400);
+    }
+
+    const editOverrideCredit = Boolean(body.overrideCreditLimit) && (user.role === 'owner' || isSuperAdmin);
+
     await memoryStore.runAtomic(async (client) => {
       if (wasPosted && !linesUnchanged) {
-        // Reverse previous journal entry & stock movements cleanly before updating and re-posting
+        // P0-14: Lock dependencies & reverse previous journal entry (preserving original is_void=false, is_reversed=true) & stock movements
+        if (client) await lockDocPostDependenciesRel(client, doc);
         const origEntryId = doc.entryId;
         const voidRes = memoryStore.voidDocument(doc.id, user.id);
         doc.status = 'draft';
@@ -535,11 +615,16 @@ documents.put(
         if (client) {
           if (voidRes.reversalEntry) await insertJournalEntryRel(client, voidRes.reversalEntry);
           if (origEntryId) {
-            await client.query(`UPDATE journal_entries SET is_void = true WHERE id = $1`, [origEntryId]);
+            const origEntry = memoryStore.journalEntries.find((e) => e.id === origEntryId);
+            if (origEntry) await insertJournalEntryRel(client, origEntry);
           }
           for (const it of voidRes.updatedItems || []) await upsertItemRel(client, it);
           for (const mv of voidRes.stockReversals || []) {
             await insertStockMovementRel(client, mv);
+            if (mv.warehouseId) {
+              const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === mv.warehouseId);
+              if (iws) await upsertItemWarehouseStockRel(client, iws);
+            }
           }
         }
       }
@@ -547,6 +632,7 @@ documents.put(
       if (body.docDate) doc.docDate = body.docDate;
       if (body.dueDate !== undefined) doc.dueDate = body.dueDate;
       if (body.partyId) doc.partyId = body.partyId;
+      if (body.warehouseId) doc.warehouseId = body.warehouseId;
       if (body.placeOfSupply) doc.placeOfSupply = body.placeOfSupply;
       if (body.docNo) doc.docNo = body.docNo;
       if (body.subtotal !== undefined) doc.subtotal = body.subtotal;
@@ -563,13 +649,17 @@ documents.put(
       }
 
       if (wasPosted && !linesUnchanged) {
-        const postedDoc = memoryStore.postDocument(doc.id, user.id, { overrideCreditLimit: true });
+        if (client) await lockDocPostDependenciesRel(client, doc);
+        const prePostMvIds = new Set(
+          memoryStore.stockMovements.filter((m) => m.documentId === doc.id).map((m) => m.id)
+        );
+        const postedDoc = memoryStore.postDocument(doc.id, user.id, { overrideCreditLimit: editOverrideCredit });
         const je = postedDoc?.entryId
           ? memoryStore.journalEntries.find((j) => j.id === postedDoc.entryId)
           : null;
         if (client) {
           if (je) await insertJournalEntryRel(client, je);
-          const newMvs = memoryStore.stockMovements.filter((m) => m.documentId === doc.id);
+          const newMvs = memoryStore.stockMovements.filter((m) => m.documentId === doc.id && !prePostMvIds.has(m.id));
           const itemIds = new Set(newMvs.map((m) => m.itemId));
           for (const it of memoryStore.items.filter((i) => itemIds.has(i.id))) {
             await upsertItemRel(client, it);
@@ -783,83 +873,120 @@ documents.post(
     const isSuperAdmin = user.role === 'super_admin';
     const body = await c.req.json().catch(() => ({}));
 
-    const doc = memoryStore.documents.find((d) => d.id === id && (isSuperAdmin || d.businessId === businessId));
-    if (!doc) {
-      return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
-    }
-    assertBranchAccess(c, doc.branchId);
-    if (!hasExactDocPermission(user, doc.docType, 'edit')) {
-      return c.json(
-        { error: { code: 'FORBIDDEN', message: `Permission denied to post ${doc.docType} documents.` } },
-        403
-      );
-    }
-    if (doc.status !== 'draft') {
-      return c.json({ error: { code: 'BAD_REQUEST', message: `Document is already ${doc.status}` } }, 400);
-    }
+    return withEntityLock(`doc_post:${id}`, async () => {
+      const doc = memoryStore.documents.find((d) => d.id === id && (isSuperAdmin || d.businessId === businessId));
+      if (!doc) {
+        return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
+      }
+      assertBranchAccess(c, doc.branchId);
+      if (!hasExactDocPermission(user, doc.docType, 'edit')) {
+        return c.json(
+          { error: { code: 'FORBIDDEN', message: `Permission denied to post ${doc.docType} documents.` } },
+          403
+        );
+      }
+      if (doc.status !== 'draft') {
+        return c.json({ error: { code: 'BAD_REQUEST', message: `Document is already ${doc.status}` } }, 400);
+      }
 
-    const expectedVersion = body.version !== undefined ? Number(body.version) : undefined;
-    if (expectedVersion !== undefined && (doc.version || 1) !== expectedVersion) {
-      return c.json({ error: { code: 'CONCURRENT_MODIFICATION', message: 'Document was modified concurrently.' } }, 409);
-    }
+      const expectedVersion = body.version !== undefined ? Number(body.version) : undefined;
+      if (expectedVersion !== undefined && (doc.version || 1) !== expectedVersion) {
+        return c.json({ error: { code: 'CONCURRENT_MODIFICATION', message: 'Document was modified concurrently.' } }, 409);
+      }
 
-    const lockedUntil = memoryStore.isDateLocked(doc.businessId, doc.docDate);
-    if (lockedUntil) {
-      return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
-    }
+      const lockedUntil = memoryStore.isDateLocked(doc.businessId, doc.docDate);
+      if (lockedUntil) {
+        return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+      }
 
-    const prevJeLen = memoryStore.journalEntries.length;
-    const prevStockLen = memoryStore.stockMovements.length;
-    const overrideCreditLimit = Boolean(body.overrideCreditLimit) && (user.role === 'owner' || isSuperAdmin);
+      if (doc.warehouseId && !memoryStore.warehouses.some((w) => w.id === doc.warehouseId && w.businessId === doc.businessId)) {
+        return c.json({ error: { code: 'INVALID_WAREHOUSE', message: 'Selected warehouse does not belong to document business.' } }, 400);
+      }
 
-    let journalEntry: any = null;
-    try {
-      await memoryStore.runAtomic(async (client) => {
-        const updatedDoc = memoryStore.postDocument(doc.id, user.id, { overrideCreditLimit });
-        journalEntry = updatedDoc?.entryId
-          ? memoryStore.journalEntries.find((j) => j.id === updatedDoc.entryId)
-          : null;
+      const prevJeLen = memoryStore.journalEntries.length;
+      const prevStockLen = memoryStore.stockMovements.length;
+      const overrideCreditLimit = Boolean(body.overrideCreditLimit) && (user.role === 'owner' || isSuperAdmin);
 
-        if (client) {
-          if (doc.warehouseId) {
-            const wh = memoryStore.warehouses.find((w) => w.id === doc.warehouseId);
-            if (wh) await upsertWarehouseRel(client, wh);
+      let journalEntry: any = null;
+      try {
+        await memoryStore.runAtomic(async (client) => {
+          if (client) {
+            const { rows: docRows } = await client.query(`SELECT status FROM documents WHERE id = $1 FOR UPDATE`, [doc.id]);
+            if (docRows[0] && docRows[0].status !== 'draft') {
+              const err: any = new Error(`Document is already ${docRows[0].status}`);
+              err.status = 409;
+              err.code = 'CONCURRENT_MODIFICATION';
+              throw err;
+            }
+            await lockDocPostDependenciesRel(client, doc);
           }
-          if (journalEntry) await insertJournalEntryRel(client, journalEntry);
-          await upsertDocumentRel(client, doc, expectedVersion);
-          const newMvs = memoryStore.stockMovements.filter((m) => m.documentId === doc.id);
-          const itemIds = new Set(newMvs.map((m) => m.itemId));
-          for (const it of memoryStore.items.filter((i) => itemIds.has(i.id))) {
-            await upsertItemRel(client, it);
+
+          const party = memoryStore.parties.find((p) => p.id === doc.partyId && p.businessId === doc.businessId);
+          const projectedOutstanding =
+            doc.docType === 'sales_invoice' && party?.creditLimit && party.creditLimit > 0
+              ? memoryStore.getPartyOutstanding(doc.businessId, party.id) + doc.total
+              : 0;
+
+          const updatedDoc = memoryStore.postDocument(doc.id, user.id, { overrideCreditLimit });
+          if (overrideCreditLimit && party?.creditLimit && projectedOutstanding > party.creditLimit) {
+            recordAuditLog({
+              businessId: doc.businessId,
+              userId: user.id,
+              action: 'CREDIT_LIMIT_OVERRIDE',
+              entity: 'documents',
+              entityId: doc.id,
+              details: { docNo: doc.docNo, partyId: party.id, creditLimit: party.creditLimit, projectedOutstanding },
+              client,
+            });
           }
-          for (const mv of newMvs) {
-            await insertStockMovementRel(client, mv);
-            if (mv.warehouseId) {
-              const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === mv.warehouseId);
-              if (iws) await upsertItemWarehouseStockRel(client, iws);
+          journalEntry = updatedDoc?.entryId
+            ? memoryStore.journalEntries.find((j) => j.id === updatedDoc.entryId)
+            : null;
+
+          if (client) {
+            if (doc.warehouseId) {
+              const wh = memoryStore.warehouses.find((w) => w.id === doc.warehouseId);
+              if (wh) await upsertWarehouseRel(client, wh);
+            }
+            if (journalEntry) await insertJournalEntryRel(client, journalEntry);
+            await upsertDocumentRel(client, doc, expectedVersion);
+            const newMvs = memoryStore.stockMovements.filter((m) => m.documentId === doc.id);
+            const itemIds = new Set(newMvs.map((m) => m.itemId));
+            for (const it of memoryStore.items.filter((i) => itemIds.has(i.id))) {
+              await upsertItemRel(client, it);
+            }
+            for (const mv of newMvs) {
+              await insertStockMovementRel(client, mv);
+              if (mv.warehouseId) {
+                const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === mv.warehouseId);
+                if (iws) await upsertItemWarehouseStockRel(client, iws);
+              }
             }
           }
-        }
 
-        recordAuditLog({
-          businessId: doc.businessId,
-          userId: user.id,
-          action: 'POST_DOCUMENT',
-          entity: 'documents',
-          entityId: doc.id,
-          details: { docNo: doc.docNo, journalEntryNo: journalEntry?.entryNo },
-          client,
+          recordAuditLog({
+            businessId: doc.businessId,
+            userId: user.id,
+            action: 'POST_DOCUMENT',
+            entity: 'documents',
+            entityId: doc.id,
+            details: { docNo: doc.docNo, journalEntryNo: journalEntry?.entryNo },
+            client,
+          });
         });
-      });
-    } catch (err) {
-      doc.status = 'draft';
-      doc.entryId = null;
-      memoryStore.journalEntries.length = prevJeLen;
-      memoryStore.stockMovements.length = prevStockLen;
-      throw err;
-    }
+      } catch (err: any) {
+        doc.status = 'draft';
+        doc.entryId = null;
+        memoryStore.journalEntries.length = prevJeLen;
+        memoryStore.stockMovements.length = prevStockLen;
+        if (err?.status === 409) {
+          return c.json({ error: { code: err.code || 'CONCURRENT_MODIFICATION', message: err.message } }, 409);
+        }
+        throw err;
+      }
 
-    return c.json({ success: true, document: doc, journalEntry });
+      return c.json({ success: true, document: doc, journalEntry });
+    });
   }
 );
 
@@ -877,55 +1004,109 @@ documents.post(
     const user = c.get('user');
     const id = c.req.param('id');
     const isSuperAdmin = user.role === 'super_admin';
+    const body = await c.req.json().catch(() => ({}));
 
-    const doc = memoryStore.documents.find((d) => d.id === id && (isSuperAdmin || d.businessId === businessId));
-    if (!doc) {
-      return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
-    }
-    assertBranchAccess(c, doc.branchId);
-    if (!hasExactDocPermission(user, doc.docType, 'delete')) {
-      return c.json(
-        { error: { code: 'FORBIDDEN', message: `Permission denied to void ${doc.docType} documents.` } },
-        403
+    return withEntityLock(`doc_void:${id}`, async () => {
+      const doc = memoryStore.documents.find((d) => d.id === id && (isSuperAdmin || d.businessId === businessId));
+      if (!doc) {
+        return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
+      }
+      assertBranchAccess(c, doc.branchId);
+      if (!hasExactDocPermission(user, doc.docType, 'delete')) {
+        return c.json(
+          { error: { code: 'FORBIDDEN', message: `Permission denied to void ${doc.docType} documents.` } },
+          403
+        );
+      }
+      if (doc.status === 'void') {
+        return c.json({ error: { code: 'BAD_REQUEST', message: 'Document is already void' } }, 400);
+      }
+
+      const todayStr = new Date().toISOString().split('T')[0];
+      const lockedUntil =
+        memoryStore.isDateLocked(doc.businessId, doc.docDate) ||
+        memoryStore.isDateLocked(doc.businessId, todayStr);
+      if (lockedUntil) {
+        return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+      }
+
+      // P0-09: Block cancellation with active payment allocations unless authorized explicit unallocation
+      const linkedPayments = memoryStore.payments.filter(
+        (p) =>
+          p.businessId === doc.businessId &&
+          p.status !== 'void' &&
+          Array.isArray(p.allocations) &&
+          p.allocations.some((a) => a.documentId === doc.id)
       );
-    }
-    if (doc.status === 'void') {
-      return c.json({ error: { code: 'BAD_REQUEST', message: 'Document is already void' } }, 400);
-    }
+      if ((doc.paidAmount || 0) > 0 || linkedPayments.length > 0) {
+        const canUnallocate =
+          body?.unallocateAction === 'unallocate' &&
+          (hasMenuPermission(user, 'receipts', 'edit') ||
+            hasMenuPermission(user, 'payments', 'edit') ||
+            hasMenuPermission(user, 'master_governance', 'edit'));
+        if (!canUnallocate) {
+          return c.json(
+            {
+              error: {
+                code: 'ACTIVE_ALLOCATIONS',
+                message: 'Document has active payment allocations. Void linked payments or pass authorized unallocateAction="unallocate" before voiding.',
+              },
+            },
+            409
+          );
+        }
+      }
 
-    const lockedUntil = memoryStore.isDateLocked(doc.businessId, doc.docDate);
-    if (lockedUntil) {
-      return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
-    }
+      const prevStatus = doc.status;
+      const prevPaid = doc.paidAmount;
+      const prevJeLen = memoryStore.journalEntries.length;
+      const prevStockLen = memoryStore.stockMovements.length;
+      const savedAllocs = linkedPayments.map((p) => ({ pay: p, prevAllocs: [...(p.allocations || [])] }));
 
-    const prevStatus = doc.status;
-    const prevJeLen = memoryStore.journalEntries.length;
-    const prevStockLen = memoryStore.stockMovements.length;
-
-    let reversalEntry: any = null;
-    try {
-      await memoryStore.runAtomic(async (client) => {
-        const res = memoryStore.voidDocument(doc.id, user.id);
-        reversalEntry = res.reversalEntry;
-
-        if (client) {
-          if (doc.entryId) {
-            const origEntry = memoryStore.journalEntries.find((e) => e.id === doc.entryId);
-            if (origEntry) await insertJournalEntryRel(client, origEntry);
+      let reversalEntry: any = null;
+      try {
+        await memoryStore.runAtomic(async (client) => {
+          if (client) {
+            const { rows: docRows } = await client.query(`SELECT status FROM documents WHERE id = $1 FOR UPDATE`, [doc.id]);
+            if (docRows[0]?.status === 'void') {
+              const err: any = new Error('Document is already void');
+              err.status = 409;
+              err.code = 'ALREADY_VOID';
+              throw err;
+            }
+            await lockDocPostDependenciesRel(client, doc);
           }
-          if (reversalEntry) {
-            await insertJournalEntryRel(client, reversalEntry);
+
+          if (linkedPayments.length > 0 && body?.unallocateAction === 'unallocate') {
+            for (const p of linkedPayments) {
+              p.allocations = (p.allocations || []).filter((a) => a.documentId !== doc.id);
+              p.version = (p.version || 1) + 1;
+              if (client) await insertPaymentRel(client, p);
+            }
+            doc.paidAmount = 0;
           }
-          await upsertDocumentRel(client, doc);
-          for (const it of res.updatedItems) await upsertItemRel(client, it);
-          for (const mv of res.stockReversals) {
-            await insertStockMovementRel(client, mv);
-            if (mv.warehouseId) {
-              const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === mv.warehouseId);
-              if (iws) await upsertItemWarehouseStockRel(client, iws);
+
+          const res = memoryStore.voidDocument(doc.id, user.id);
+          reversalEntry = res.reversalEntry;
+
+          if (client) {
+            if (reversalEntry) {
+              await insertJournalEntryRel(client, reversalEntry);
+            }
+            if (doc.entryId) {
+              const origEntry = memoryStore.journalEntries.find((e) => e.id === doc.entryId);
+              if (origEntry) await insertJournalEntryRel(client, origEntry);
+            }
+            await upsertDocumentRel(client, doc);
+            for (const it of res.updatedItems) await upsertItemRel(client, it);
+            for (const mv of res.stockReversals) {
+              await insertStockMovementRel(client, mv);
+              if (mv.warehouseId) {
+                const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === mv.warehouseId);
+                if (iws) await upsertItemWarehouseStockRel(client, iws);
+              }
             }
           }
-        }
 
         // BL-V3-010: Restore source Sales Order / Challan fulfilledQty when a converted invoice is voided
         if (doc.docType === 'sales_invoice' && doc.sourceDocId) {
@@ -958,14 +1139,20 @@ documents.post(
           client,
         });
       });
-    } catch (err) {
+    } catch (err: any) {
       doc.status = prevStatus;
+      doc.paidAmount = prevPaid;
+      for (const s of savedAllocs) s.pay.allocations = s.prevAllocs;
       memoryStore.journalEntries.length = prevJeLen;
       memoryStore.stockMovements.length = prevStockLen;
+      if (err?.status === 409) {
+        return c.json({ error: { code: err.code || 'ALREADY_VOID', message: err.message } }, 409);
+      }
       throw err;
     }
 
     return c.json({ success: true, document: doc, reversalEntry });
+    });
   }
 );
 

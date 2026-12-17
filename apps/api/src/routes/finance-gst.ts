@@ -20,7 +20,7 @@ import {
   upsertExpenseClaimRel,
   upsertGstComplianceRel,
 } from '../db-enterprise';
-import { insertJournalEntryRel } from '../db-relational';
+import { insertJournalEntryRel, recordFixedAssetDepreciationRel } from '../db-relational';
 import {
   resolveEffectiveBusinessId,
   resolveEffectiveBranchId,
@@ -28,6 +28,7 @@ import {
   isGlobalSuperAdmin,
   filterByTenantAndBranch,
   ensureSystemAccount,
+  withEntityLock,
 } from '../enterprise-utils';
 
 const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
@@ -70,6 +71,8 @@ financeGst.post('/contra', requireAnyPermission([['fixed_assets', 'create'], ['j
   if (!fromAcc || !toAcc) return c.json({ error: { code: 'ACCOUNT_NOT_FOUND', message: 'Account not found' } }, 404);
 
   const entryDate = body.entryDate || new Date().toISOString().split('T')[0];
+  const lockedUntil = memoryStore.isDateLocked(businessId, entryDate);
+  if (lockedUntil) return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period locked through ${lockedUntil}.` } }, 403);
   const je = await memoryStore.runAtomic(async (client) => {
     const entry = memoryStore.createJournalEntry({
       businessId,
@@ -156,6 +159,11 @@ financeGst.post('/fixed-assets', requirePermission('fixed_assets', 'create'), as
   const branchId = resolveEffectiveBranchId(c, body.branchId);
   const cost = Number(body.cost || 0);
   if (cost <= 0) return c.json({ error: { code: 'INVALID_COST', message: 'Asset cost must be > 0' } }, 400);
+  const purchaseDate = body.purchaseDate || new Date().toISOString().split('T')[0];
+  if (body.postPurchaseGl) {
+    const lockedUntil = memoryStore.isDateLocked(businessId, purchaseDate);
+    if (lockedUntil) return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period locked through ${lockedUntil}.` } }, 403);
+  }
   const asset: FixedAsset = {
     id: crypto.randomUUID(),
     businessId,
@@ -163,7 +171,7 @@ financeGst.post('/fixed-assets', requirePermission('fixed_assets', 'create'), as
     code: (body.code || `FA-${Date.now().toString().slice(-4)}`).trim().toUpperCase(),
     name: body.name || 'Fixed Asset',
     category: body.category || 'Equipment',
-    purchaseDate: body.purchaseDate || new Date().toISOString().split('T')[0],
+    purchaseDate,
     cost,
     salvageValue: Number(body.salvageValue || 0),
     usefulLifeMonths: Math.max(1, Number(body.usefulLifeMonths || 60)),
@@ -200,57 +208,93 @@ financeGst.post('/fixed-assets/run-depreciation', requirePermission('fixed_asset
   const body = await c.req.json();
   const businessId = resolveEffectiveBusinessId(c);
   const user = c.get('user');
-  const periodYm = body.periodYm || new Date().toISOString().slice(0, 7); // YYYY-MM
+  const periodYm = String(body.periodYm || new Date().toISOString().slice(0, 7)).trim();
+  if (!/^\d{4}-\d{2}$/.test(periodYm)) {
+    return c.json({ error: { code: 'INVALID_PERIOD', message: 'periodYm must be formatted YYYY-MM' } }, 400);
+  }
   const entryDate = `${periodYm}-28`;
-
-  const eligible = memoryStore.enterprise.fixedAssets.filter(
-    (a) => a.businessId === businessId && a.status === 'active' && a.lastDepYm !== periodYm && a.cost - a.salvageValue > a.accumulatedDep
-  );
-  if (eligible.length === 0) {
-    return c.json({ periodYm, totalDepreciation: 0, processedCount: 0, message: 'No eligible assets or depreciation already posted for this period' });
+  const lockedUntil = memoryStore.isDateLocked(businessId, entryDate);
+  if (lockedUntil) {
+    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period locked through ${lockedUntil}.` } }, 403);
   }
 
-  const result = await memoryStore.runAtomic(async (client) => {
-    const depExpAcc = await ensureSystemAccount(businessId, '5080', 'Depreciation Expense', 'expense', client);
-    const accDepAcc = await ensureSystemAccount(businessId, '1080', 'Accumulated Depreciation', 'asset', client);
-    let totalDep = 0;
+  return withEntityLock(`fa_dep:${businessId}:${periodYm}`, async () => {
+    const eligible = memoryStore.enterprise.fixedAssets.filter(
+      (a) =>
+        a.businessId === businessId &&
+        a.status === 'active' &&
+        a.lastDepYm !== periodYm &&
+        (!a.purchaseDate || a.purchaseDate.slice(0, 7) <= periodYm) &&
+        a.cost - a.salvageValue > a.accumulatedDep
+    );
+    if (eligible.length === 0) {
+      return c.json({ periodYm, totalDepreciation: 0, processedCount: 0, message: 'No eligible assets or depreciation already posted for this period' });
+    }
 
-    for (const a of eligible) {
-      const depreciable = Math.max(0, a.cost - a.salvageValue);
-      const monthly = Math.round(depreciable / Math.max(1, a.usefulLifeMonths));
-      const remaining = Math.max(0, depreciable - a.accumulatedDep);
-      const depAmt = Math.min(monthly, remaining);
-      if (depAmt > 0) {
-        a.accumulatedDep += depAmt;
-        a.lastDepYm = periodYm;
-        totalDep += depAmt;
-        if (client) await upsertFixedAssetRel(client, a);
+    const result = await memoryStore.runAtomic(async (client) => {
+      const depExpAcc = await ensureSystemAccount(businessId, '5080', 'Depreciation Expense', 'expense', client);
+      const accDepAcc = await ensureSystemAccount(businessId, '1080', 'Accumulated Depreciation', 'asset', client);
+      let totalDep = 0;
+      let processedCount = 0;
+      const pendingDepRecs: Array<{ asset: FixedAsset; depAmt: number }> = [];
+
+      for (const a of eligible) {
+        if (client) {
+          const { rows } = await client.query(`SELECT accumulated_dep, last_dep_ym, status FROM fixed_assets WHERE id = $1 FOR UPDATE`, [a.id]);
+          if (rows[0]?.last_dep_ym === periodYm || rows[0]?.status !== 'active') continue;
+          if (rows[0]?.accumulated_dep !== undefined) a.accumulatedDep = Number(rows[0].accumulated_dep);
+        }
+        const depreciable = Math.max(0, a.cost - a.salvageValue);
+        const monthly = Math.round(depreciable / Math.max(1, a.usefulLifeMonths));
+        const remaining = Math.max(0, depreciable - a.accumulatedDep);
+        const depAmt = Math.min(monthly, remaining);
+        if (depAmt > 0) {
+          a.accumulatedDep += depAmt;
+          a.lastDepYm = periodYm;
+          totalDep += depAmt;
+          processedCount++;
+          pendingDepRecs.push({ asset: a, depAmt });
+          if (client) await upsertFixedAssetRel(client, a);
+        }
       }
-    }
 
-    let journalId: string | null = null;
-    if (totalDep > 0) {
-      const je = memoryStore.createJournalEntry({
-        businessId,
-        entryDate,
-        narration: `Monthly Straight-Line Depreciation (${periodYm})`,
-        sourceType: 'depreciation',
-        sourceId: periodYm,
-        createdBy: user.id,
-        lines: [
-          { accountId: depExpAcc.id, debit: totalDep, credit: 0 },
-          { accountId: accDepAcc.id, debit: 0, credit: totalDep },
-        ],
-      });
-      journalId = je.id;
-      if (client) await insertJournalEntryRel(client, je);
-    }
+      let journalId: string | null = null;
+      if (totalDep > 0) {
+        const je = memoryStore.createJournalEntry({
+          businessId,
+          entryDate,
+          narration: `Monthly Straight-Line Depreciation (${periodYm})`,
+          sourceType: 'depreciation',
+          sourceId: periodYm,
+          createdBy: user.id,
+          lines: [
+            { accountId: depExpAcc.id, debit: totalDep, credit: 0 },
+            { accountId: accDepAcc.id, debit: 0, credit: totalDep },
+          ],
+        });
+        journalId = je.id;
+        if (client) {
+          await insertJournalEntryRel(client, je);
+          for (const rec of pendingDepRecs) {
+            await recordFixedAssetDepreciationRel(client, {
+              id: crypto.randomUUID(),
+              businessId,
+              assetId: rec.asset.id,
+              periodYm,
+              amount: rec.depAmt,
+              journalId: je.id,
+              createdBy: user.id,
+            });
+          }
+        }
+      }
 
-    recordAuditLog({ businessId, userId: user.id, action: 'DEPRECIATION_RUN', entity: 'fixed_assets', entityId: periodYm, details: { periodYm, totalDep, count: eligible.length }, client });
-    return { periodYm, totalDepreciation: totalDep, processedCount: eligible.length, journalId };
+      recordAuditLog({ businessId, userId: user.id, action: 'DEPRECIATION_RUN', entity: 'fixed_assets', entityId: periodYm, details: { periodYm, totalDep, count: processedCount }, client });
+      return { periodYm, totalDepreciation: totalDep, processedCount, journalId };
+    });
+
+    return c.json(result);
   });
-
-  return c.json(result);
 });
 
 // BL-051 Budgets vs Actual
@@ -443,6 +487,11 @@ financeGst.post('/expense-claims/:id/approve', requireAnyPermission([['fixed_ass
   }
   if (claim.userId === user.id && user.role !== 'super_admin' && user.role !== 'owner') {
     return c.json({ error: { code: 'SELF_APPROVAL_BLOCKED', message: 'Cannot approve your own expense claim' } }, 403);
+  }
+  const approvalDate = new Date().toISOString().split('T')[0];
+  const lockedUntil = memoryStore.isDateLocked(businessId, approvalDate);
+  if (lockedUntil) {
+    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
   }
 
   await memoryStore.runAtomic(async (client) => {

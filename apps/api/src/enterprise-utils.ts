@@ -239,6 +239,53 @@ export function getOrCreateDefaultWarehouse(businessId: string): Warehouse {
   return wh;
 }
 
+export async function lockDocPostDependenciesRel(client: PoolClient | null, doc: any) {
+  if (!client || !doc) return;
+  const businessId = doc.businessId;
+  if (doc.partyId) {
+    const pRes = await client.query(
+      `SELECT id, credit_limit, block_on_credit_limit, opening_balance FROM parties WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+      [doc.partyId, businessId]
+    );
+    const partyRow = pRes.rows[0];
+    const memParty = memoryStore.parties.find((p) => p.id === doc.partyId && p.businessId === businessId);
+    if (partyRow && memParty) {
+      memParty.creditLimit = Number(partyRow.credit_limit || 0);
+      memParty.blockOnCreditLimit = Boolean(partyRow.block_on_credit_limit);
+      memParty.openingBalance = Number(partyRow.opening_balance || 0);
+    }
+  }
+  const itemIds = Array.from(
+    new Set(
+      (doc.lines || [])
+        .map((l: any) => l.itemId)
+        .filter((id: any): id is string => Boolean(id))
+    )
+  ).sort();
+  if (itemIds.length > 0) {
+    const itRes = await client.query(
+      `SELECT id, stock_qty, avg_cost FROM items WHERE business_id = $1 AND id = ANY($2::uuid[]) ORDER BY id FOR UPDATE`,
+      [businessId, itemIds]
+    );
+    for (const r of itRes.rows) {
+      const it = memoryStore.items.find((i) => i.id === r.id && i.businessId === businessId);
+      if (it) {
+        it.stockQty = Number(r.stock_qty || 0);
+        if (r.avg_cost != null) it.avgCost = Number(r.avg_cost);
+      }
+    }
+    const targetWhId = doc.warehouseId || memoryStore.getDefaultWarehouse(businessId).id;
+    const iwsRes = await client.query(
+      `SELECT item_id, warehouse_id, qty FROM item_warehouse_stock WHERE business_id = $1 AND warehouse_id = $2 AND item_id = ANY($3::uuid[]) ORDER BY item_id FOR UPDATE`,
+      [businessId, targetWhId, itemIds]
+    );
+    for (const r of iwsRes.rows) {
+      const row = memoryStore.itemWarehouseStock.find((s) => s.itemId === r.item_id && s.warehouseId === r.warehouse_id);
+      if (row) row.qty = Number(r.qty || 0);
+    }
+  }
+}
+
 export async function adjustStockAndBatch(params: {
   businessId: string;
   itemId: string;
@@ -246,35 +293,88 @@ export async function adjustStockAndBatch(params: {
   batchId?: string | null;
   deltaQty: number;
   unitCost?: number;
+  movementDate?: string;
+  allowNegativeStock?: boolean;
   refType: string;
   refId: string;
   notes?: string;
   client: PoolClient | null;
 }) {
   const { businessId, itemId, deltaQty, refType, refId, notes, client } = params;
+  const movementDate = params.movementDate || new Date().toISOString().split('T')[0];
+  const lockedUntil = memoryStore.isDateLocked(businessId, movementDate);
+  if (lockedUntil) {
+    throw Object.assign(new Error(`Financial period locked through ${lockedUntil}. Stock adjustment rejected.`), { status: 403, statusCode: 403, code: 'PERIOD_LOCKED' });
+  }
+
+  let wh: Warehouse;
+  if (params.warehouseId) {
+    const foundWh = memoryStore.warehouses.find((w) => w.id === params.warehouseId && w.businessId === businessId && w.isActive !== false);
+    if (!foundWh) {
+      throw Object.assign(new Error('Invalid warehouse reference for business'), { status: 400, statusCode: 400, code: 'INVALID_WAREHOUSE' });
+    }
+    wh = foundWh;
+  } else {
+    wh = getOrCreateDefaultWarehouse(businessId);
+  }
+
   const item = memoryStore.items.find((i) => i.id === itemId && i.businessId === businessId);
   if (!item || !item.trackStock) return;
 
-  const wh = params.warehouseId
-    ? memoryStore.warehouses.find((w) => w.id === params.warehouseId && w.businessId === businessId) || getOrCreateDefaultWarehouse(businessId)
-    : getOrCreateDefaultWarehouse(businessId);
+  if (client) {
+    const itLock = await client.query(`SELECT stock_qty FROM items WHERE id = $1 AND business_id = $2 FOR UPDATE`, [itemId, businessId]);
+    if (itLock.rows[0]) item.stockQty = Number(itLock.rows[0].stock_qty || 0);
+    const iwsLock = await client.query(`SELECT qty FROM item_warehouse_stock WHERE business_id = $1 AND item_id = $2 AND warehouse_id = $3 FOR UPDATE`, [businessId, itemId, wh.id]);
+    if (iwsLock.rows[0]) {
+      let existingIws = memoryStore.itemWarehouseStock.find((s) => s.itemId === itemId && s.warehouseId === wh.id);
+      if (!existingIws) {
+        existingIws = { businessId, itemId, warehouseId: wh.id, qty: 0 };
+        memoryStore.itemWarehouseStock.push(existingIws);
+      }
+      existingIws.qty = Number(iwsLock.rows[0].qty || 0);
+    }
+    if (params.batchId) {
+      const bLock = await client.query(`SELECT qty FROM item_batches WHERE id = $1 AND business_id = $2 FOR UPDATE`, [params.batchId, businessId]);
+      const memB = memoryStore.enterprise.itemBatches.find((b) => b.id === params.batchId && b.businessId === businessId);
+      if (bLock.rows[0] && memB) memB.qty = Number(bLock.rows[0].qty || 0);
+    }
+  }
+
+  const nextItemQty = Number(((item.stockQty || 0) + deltaQty).toFixed(4));
+  let iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === itemId && s.warehouseId === wh.id);
+  const defWh = getOrCreateDefaultWarehouse(businessId);
+  const curWhQty = iws ? Number(iws.qty || 0) : (wh.id === defWh.id ? Number(item.stockQty || 0) : 0);
+  const nextWhQty = Number((curWhQty + deltaQty).toFixed(4));
+
+  if (!params.allowNegativeStock && deltaQty < 0) {
+    if (nextItemQty < 0 || nextWhQty < 0) {
+      throw Object.assign(
+        new Error(`Insufficient stock for ${item.name}: available ${Math.min(item.stockQty || 0, curWhQty)}, delta ${deltaQty}`),
+        { status: 400, statusCode: 400, code: 'INSUFFICIENT_STOCK' }
+      );
+    }
+  }
+
   if (client) await upsertWarehouseRel(client, wh);
 
-  item.stockQty = Number(((item.stockQty || 0) + deltaQty).toFixed(4));
+  item.stockQty = nextItemQty;
   if (client) await upsertItemRel(client, item);
 
-  let iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === itemId && s.warehouseId === wh.id);
   if (!iws) {
-    iws = { businessId, itemId, warehouseId: wh.id, qty: 0 };
+    iws = { businessId, itemId, warehouseId: wh.id, qty: curWhQty };
     memoryStore.itemWarehouseStock.push(iws);
   }
-  iws.qty = Number((iws.qty + deltaQty).toFixed(4));
+  iws.qty = nextWhQty;
   if (client) await upsertItemWarehouseStockRel(client, iws);
 
   if (params.batchId) {
     const batch = memoryStore.enterprise.itemBatches.find((b) => b.id === params.batchId && b.businessId === businessId);
     if (batch) {
-      batch.qty = Number((batch.qty + deltaQty).toFixed(4));
+      const nextBatchQty = Number((batch.qty + deltaQty).toFixed(4));
+      if (!params.allowNegativeStock && deltaQty < 0 && nextBatchQty < 0) {
+        throw Object.assign(new Error(`Insufficient batch stock for ${batch.batchNo}`), { status: 400, statusCode: 400, code: 'INSUFFICIENT_STOCK' });
+      }
+      batch.qty = nextBatchQty;
       if (client) await upsertItemBatchRel(client, batch);
     }
   }
@@ -289,7 +389,7 @@ export async function adjustStockAndBatch(params: {
     qtyDelta: deltaQty,
     unitCost: params.unitCost ?? item.purchasePrice ?? 0,
     balanceAfter: item.stockQty,
-    movementDate: new Date().toISOString().split('T')[0],
+    movementDate,
     reference: notes || `${refType}:${refId}`,
     createdAt: new Date().toISOString(),
   };

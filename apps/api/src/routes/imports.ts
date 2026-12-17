@@ -11,6 +11,7 @@ import {
   StockMovement,
   calculateLineTax,
   calculateRoundOff,
+  validateDocumentTotals,
 } from '@bizledger/shared';
 import { recordAuditLog } from '../audit';
 import {
@@ -23,7 +24,11 @@ import {
   insertPaymentRel,
   insertStockMovementRel,
   upsertDocCounterRel,
+  allocateNextDocNoRel,
+  upsertWarehouseRel,
+  upsertItemWarehouseStockRel,
 } from '../db-relational';
+import { lockDocPostDependenciesRel } from '../enterprise-utils';
 
 const imports = new Hono<AppContext>();
 
@@ -437,6 +442,12 @@ imports.post(
       if (memoryStore.isDateLocked(businessId, d)) {
         return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked on or before ${d}` } }, 403);
       }
+      if (r.qty !== undefined && (!Number.isFinite(Number(r.qty)) || Number(r.qty) <= 0)) {
+        return c.json({ error: { code: 'VALIDATION_ERROR', message: `Invalid qty (${r.qty}) in import row` } }, 400);
+      }
+      if (r.rate !== undefined && (!Number.isFinite(Number(r.rate)) || Number(r.rate) < 0)) {
+        return c.json({ error: { code: 'VALIDATION_ERROR', message: `Invalid rate (${r.rate}) in import row` } }, 400);
+      }
     }
 
     const business = memoryStore.businesses.find((b) => b.id === businessId);
@@ -446,11 +457,13 @@ imports.post(
     const outputCgst = findAccountByCode('2030');
     const outputSgst = findAccountByCode('2031');
     const outputIgst = findAccountByCode('2032');
+    const roundOffAcc = findAccountByCode('5050');
+    const defaultWh = memoryStore.getDefaultWarehouse(businessId);
 
     const insertedDocs: any[] = [];
-    const currentFy = `${new Date().getFullYear()}-${String(new Date().getFullYear() + 1).slice(-2)}`;
 
     await memoryStore.runAtomic(async (client) => {
+      if (client) await upsertWarehouseRel(client, defaultWh);
       for (const r of body.records) {
         if (!r.customerName) continue;
 
@@ -477,7 +490,7 @@ imports.post(
         const isInterState = pos !== (business?.stateCode || '32');
         const qty = Number(r.qty) || 1;
         const ratePaise = Math.round(Number(r.rate || 0) * 100);
-        const taxablePaise = BigInt(qty * ratePaise);
+        const taxablePaise = BigInt(Math.round(qty * ratePaise));
         const gstRate = Number(r.gstRate !== undefined ? r.gstRate : 18);
 
         const taxRes = calculateLineTax({
@@ -489,17 +502,48 @@ imports.post(
         const subtotal = Number(taxRes.taxableAmount);
         const taxTotal = Number(taxRes.totalTax);
         const { roundOff, finalTotal } = calculateRoundOff(BigInt(subtotal + taxTotal));
-
-        const docNo = r.invoiceNo?.trim() || memoryStore.getNextDocNo('sales_invoice', currentFy);
-        if (!r.invoiceNo?.trim() && client) {
-          const counterVal = memoryStore.docCounters[`sales_invoice_${currentFy}`] || 1;
-          await upsertDocCounterRel(client, businessId, 'sales_invoice', currentFy, counterVal);
-        }
         const docDate = r.date?.trim() || new Date().toISOString().split('T')[0];
+        const rowFy = memoryStore.getFinancialYearForBusiness(businessId, docDate);
+
+        let docNo = r.invoiceNo?.trim() || memoryStore.getNextDocNo('sales_invoice', rowFy, businessId);
+        if (!r.invoiceNo?.trim() && client) {
+          const seqNo = await allocateNextDocNoRel(client, businessId, 'sales_invoice', rowFy);
+          docNo = memoryStore.formatDocNo('sales_invoice', rowFy, seqNo);
+          memoryStore.docCounters[`${businessId}_sales_invoice_${rowFy}`] = seqNo;
+        }
 
         const matchedItem = r.itemDescription
           ? memoryStore.items.find((i) => i.businessId === businessId && i.name.toLowerCase() === r.itemDescription!.trim().toLowerCase())
           : undefined;
+
+        const docLines = [
+          {
+            id: crypto.randomUUID(),
+            itemId: matchedItem?.id,
+            description: r.itemDescription?.trim() || 'General Goods / Services',
+            hsnSac: r.hsnSac?.trim() || matchedItem?.hsnSac || '',
+            qty,
+            rate: ratePaise,
+            discount: 0,
+            gstRate,
+            cgst: Number(taxRes.cgst),
+            sgst: Number(taxRes.sgst),
+            igst: Number(taxRes.igst),
+            lineTotal: Number(taxRes.lineTotal),
+          },
+        ];
+        const totalsCheck = validateDocumentTotals({
+          lines: docLines,
+          subtotal,
+          taxTotal,
+          roundOff: Number(roundOff),
+          total: Number(finalTotal),
+        });
+        if (!totalsCheck.ok) {
+          const err: any = new Error(totalsCheck.error || 'Import invoice totals validation failed');
+          err.status = 400;
+          throw err;
+        }
 
         const newDoc = {
           id: crypto.randomUUID(),
@@ -508,6 +552,7 @@ imports.post(
           docNo,
           docDate,
           partyId: party.id,
+          warehouseId: defaultWh.id,
           placeOfSupply: pos,
           subtotal,
           taxTotal,
@@ -516,33 +561,25 @@ imports.post(
           paidAmount: 0,
           status: 'posted' as const,
           version: 1,
-          lines: [
-            {
-              id: crypto.randomUUID(),
-              itemId: matchedItem?.id,
-              description: r.itemDescription?.trim() || 'General Goods / Services',
-              hsnSac: r.hsnSac?.trim() || matchedItem?.hsnSac || '',
-              qty,
-              rate: ratePaise,
-              discount: 0,
-              gstRate,
-              cgst: Number(taxRes.cgst),
-              sgst: Number(taxRes.sgst),
-              igst: Number(taxRes.igst),
-              lineTotal: Number(taxRes.lineTotal),
-            },
-          ],
+          lines: docLines,
         };
-        if (client) await upsertDocumentRel(client, newDoc as any);
+        if (client) {
+          await lockDocPostDependenciesRel(client, newDoc);
+          await upsertDocumentRel(client, newDoc as any);
+        }
         memoryStore.documents.push(newDoc);
         insertedDocs.push(newDoc);
 
-        const stockResult = memoryStore.applyDocumentStockMovements(newDoc as any, user.id);
+        const stockResult = memoryStore.applyDocumentStockMovements(newDoc as any, user.id, { allowNegativeStock: true });
         for (const ui of stockResult.updatedItems) {
           if (client) await upsertItemRel(client, ui);
         }
         for (const mv of stockResult.movements) {
-          if (client) await insertStockMovementRel(client, mv);
+          if (client) {
+            await insertStockMovementRel(client, mv);
+            const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === (mv.warehouseId || defaultWh.id));
+            if (iws) await upsertItemWarehouseStockRel(client, iws);
+          }
         }
 
         if (arAccount && salesAccount) {
@@ -553,6 +590,10 @@ imports.post(
           if (Number(taxRes.cgst) > 0 && outputCgst) jLines.push({ accountId: outputCgst.id, debit: 0, credit: Number(taxRes.cgst) });
           if (Number(taxRes.sgst) > 0 && outputSgst) jLines.push({ accountId: outputSgst.id, debit: 0, credit: Number(taxRes.sgst) });
           if (Number(taxRes.igst) > 0 && outputIgst) jLines.push({ accountId: outputIgst.id, debit: 0, credit: Number(taxRes.igst) });
+          if (Number(roundOff) !== 0 && roundOffAcc) {
+            if (Number(roundOff) > 0) jLines.push({ accountId: roundOffAcc.id, debit: 0, credit: Number(roundOff) });
+            else jLines.push({ accountId: roundOffAcc.id, debit: -Number(roundOff), credit: 0 });
+          }
 
           const jEntry = memoryStore.createJournalEntry({
             businessId,
@@ -617,6 +658,12 @@ imports.post(
       if (memoryStore.isDateLocked(businessId, d)) {
         return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked on or before ${d}` } }, 403);
       }
+      if (r.qty !== undefined && (!Number.isFinite(Number(r.qty)) || Number(r.qty) <= 0)) {
+        return c.json({ error: { code: 'VALIDATION_ERROR', message: `Invalid qty (${r.qty}) in import row` } }, 400);
+      }
+      if (r.rate !== undefined && (!Number.isFinite(Number(r.rate)) || Number(r.rate) < 0)) {
+        return c.json({ error: { code: 'VALIDATION_ERROR', message: `Invalid rate (${r.rate}) in import row` } }, 400);
+      }
     }
 
     const business = memoryStore.businesses.find((b) => b.id === businessId);
@@ -626,11 +673,13 @@ imports.post(
     const inputCgst = findAccountByCode('1050');
     const inputSgst = findAccountByCode('1051');
     const inputIgst = findAccountByCode('1052');
+    const billRoundOffAcc = findAccountByCode('5050');
+    const billDefaultWh = memoryStore.getDefaultWarehouse(businessId);
 
     const insertedDocs: any[] = [];
-    const currentFy = `${new Date().getFullYear()}-${String(new Date().getFullYear() + 1).slice(-2)}`;
 
     await memoryStore.runAtomic(async (client) => {
+      if (client) await upsertWarehouseRel(client, billDefaultWh);
       for (const r of body.records) {
         if (!r.vendorName) continue;
 
@@ -657,7 +706,7 @@ imports.post(
         const isInterState = pos !== (business?.stateCode || '32');
         const qty = Number(r.qty) || 1;
         const ratePaise = Math.round(Number(r.rate || 0) * 100);
-        const taxablePaise = BigInt(qty * ratePaise);
+        const taxablePaise = BigInt(Math.round(qty * ratePaise));
         const gstRate = Number(r.gstRate !== undefined ? r.gstRate : 18);
 
         const taxRes = calculateLineTax({
@@ -669,17 +718,48 @@ imports.post(
         const subtotal = Number(taxRes.taxableAmount);
         const taxTotal = Number(taxRes.totalTax);
         const { roundOff, finalTotal } = calculateRoundOff(BigInt(subtotal + taxTotal));
-
-        const docNo = r.billNo?.trim() || memoryStore.getNextDocNo('purchase_bill', currentFy);
-        if (!r.billNo?.trim() && client) {
-          const counterVal = memoryStore.docCounters[`purchase_bill_${currentFy}`] || 1;
-          await upsertDocCounterRel(client, businessId, 'purchase_bill', currentFy, counterVal);
-        }
         const docDate = r.date?.trim() || new Date().toISOString().split('T')[0];
+        const billFy = memoryStore.getFinancialYearForBusiness(businessId, docDate);
+
+        let docNo = r.billNo?.trim() || memoryStore.getNextDocNo('purchase_bill', billFy, businessId);
+        if (!r.billNo?.trim() && client) {
+          const seqNo = await allocateNextDocNoRel(client, businessId, 'purchase_bill', billFy);
+          docNo = memoryStore.formatDocNo('purchase_bill', billFy, seqNo);
+          memoryStore.docCounters[`${businessId}_purchase_bill_${billFy}`] = seqNo;
+        }
 
         const matchedItem = r.itemDescription
           ? memoryStore.items.find((i) => i.businessId === businessId && i.name.toLowerCase() === r.itemDescription!.trim().toLowerCase())
           : undefined;
+
+        const billLines = [
+          {
+            id: crypto.randomUUID(),
+            itemId: matchedItem?.id,
+            description: r.itemDescription?.trim() || 'Purchased Materials',
+            hsnSac: r.hsnSac?.trim() || matchedItem?.hsnSac || '',
+            qty,
+            rate: ratePaise,
+            discount: 0,
+            gstRate,
+            cgst: Number(taxRes.cgst),
+            sgst: Number(taxRes.sgst),
+            igst: Number(taxRes.igst),
+            lineTotal: Number(taxRes.lineTotal),
+          },
+        ];
+        const billTotalsCheck = validateDocumentTotals({
+          lines: billLines,
+          subtotal,
+          taxTotal,
+          roundOff: Number(roundOff),
+          total: Number(finalTotal),
+        });
+        if (!billTotalsCheck.ok) {
+          const err: any = new Error(billTotalsCheck.error || 'Import bill totals validation failed');
+          err.status = 400;
+          throw err;
+        }
 
         const newDoc = {
           id: crypto.randomUUID(),
@@ -688,6 +768,7 @@ imports.post(
           docNo,
           docDate,
           partyId: party.id,
+          warehouseId: billDefaultWh.id,
           placeOfSupply: pos,
           subtotal,
           taxTotal,
@@ -696,24 +777,12 @@ imports.post(
           paidAmount: 0,
           status: 'posted' as const,
           version: 1,
-          lines: [
-            {
-              id: crypto.randomUUID(),
-              itemId: matchedItem?.id,
-              description: r.itemDescription?.trim() || 'Purchased Materials',
-              hsnSac: r.hsnSac?.trim() || matchedItem?.hsnSac || '',
-              qty,
-              rate: ratePaise,
-              discount: 0,
-              gstRate,
-              cgst: Number(taxRes.cgst),
-              sgst: Number(taxRes.sgst),
-              igst: Number(taxRes.igst),
-              lineTotal: Number(taxRes.lineTotal),
-            },
-          ],
+          lines: billLines,
         };
-        if (client) await upsertDocumentRel(client, newDoc as any);
+        if (client) {
+          await lockDocPostDependenciesRel(client, newDoc);
+          await upsertDocumentRel(client, newDoc as any);
+        }
         memoryStore.documents.push(newDoc);
         insertedDocs.push(newDoc);
 
@@ -722,7 +791,11 @@ imports.post(
           if (client) await upsertItemRel(client, ui);
         }
         for (const mv of stockResult.movements) {
-          if (client) await insertStockMovementRel(client, mv);
+          if (client) {
+            await insertStockMovementRel(client, mv);
+            const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === (mv.warehouseId || billDefaultWh.id));
+            if (iws) await upsertItemWarehouseStockRel(client, iws);
+          }
         }
 
         if (apAccount && purchasesAccount) {
@@ -730,6 +803,10 @@ imports.post(
           if (Number(taxRes.cgst) > 0 && inputCgst) jLines.push({ accountId: inputCgst.id, debit: Number(taxRes.cgst), credit: 0 });
           if (Number(taxRes.sgst) > 0 && inputSgst) jLines.push({ accountId: inputSgst.id, debit: Number(taxRes.sgst), credit: 0 });
           if (Number(taxRes.igst) > 0 && inputIgst) jLines.push({ accountId: inputIgst.id, debit: Number(taxRes.igst), credit: 0 });
+          if (Number(roundOff) !== 0 && billRoundOffAcc) {
+            if (Number(roundOff) > 0) jLines.push({ accountId: billRoundOffAcc.id, debit: Number(roundOff), credit: 0 });
+            else jLines.push({ accountId: billRoundOffAcc.id, debit: 0, credit: -Number(roundOff) });
+          }
           jLines.push({ accountId: apAccount.id, partyId: party.id, debit: 0, credit: Number(finalTotal) });
 
           const jEntry = memoryStore.createJournalEntry({

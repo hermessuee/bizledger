@@ -587,6 +587,11 @@ export class MemoryStore {
   }
 
   // Double-entry validation & journal creation
+  getFinancialYearForBusiness(businessId: string, dateStr: string): string {
+    const biz = this.businesses.find((b) => b.id === businessId);
+    return this.getFinancialYear(dateStr, biz?.fyStartMonth || 4);
+  }
+
   createJournalEntry(entry: {
     businessId: string;
     entryDate: string;
@@ -608,10 +613,22 @@ export class MemoryStore {
       throw new Error(`Unbalanced journal entry: Debits (${totalDebit}) must equal Credits (${totalCredit})`);
     }
 
-    const entryNo = `JV/${new Date().getFullYear()}/${String(this.journalEntries.length + 1).padStart(4, '0')}`;
+    const fy = this.getFinancialYearForBusiness(entry.businessId, entry.entryDate);
+    const key = `${entry.businessId}_journal_voucher_${fy}`;
+    let existingMax = Number(this.docCounters[key] || 0);
+    const prefix = `JV/${fy}/`;
+    for (const je of this.journalEntries) {
+      if (je.businessId === entry.businessId && typeof je.entryNo === 'string' && je.entryNo.startsWith(prefix)) {
+        const tail = Number(je.entryNo.slice(prefix.length));
+        if (Number.isFinite(tail) && tail > existingMax) existingMax = tail;
+      }
+    }
+    const nextSeq = existingMax + 1;
+    this.docCounters[key] = nextSeq;
+    const entryNo = `${prefix}${String(nextSeq).padStart(4, '0')}`;
     const id = crypto.randomUUID();
 
-    const created = {
+    const created: any = {
       id,
       businessId: entry.businessId,
       entryNo,
@@ -622,6 +639,8 @@ export class MemoryStore {
       isVoid: false,
       createdBy: entry.createdBy,
       createdAt: new Date().toISOString(),
+      _fy: fy,
+      _needsDbSeq: true,
       lines: entry.lines.map((l) => ({
         id: crypto.randomUUID(),
         ...l,
@@ -693,7 +712,8 @@ export class MemoryStore {
   // Apply stock movements when a document is posted (updates qty, warehouse qty, and weighted-average cost)
   applyDocumentStockMovements(
     doc: any,
-    userId?: string | null
+    userId?: string | null,
+    options?: { allowNegativeStock?: boolean }
   ): { movements: StockMovement[]; updatedItems: Item[]; totalCogs: number; trackedSubtotal: number } {
     const movements: StockMovement[] = [];
     const updatedItems: Item[] = [];
@@ -710,7 +730,55 @@ export class MemoryStore {
     const cfg = signMap[doc.docType];
     if (!cfg) return { movements, updatedItems, totalCogs, trackedSubtotal };
 
-    const targetWhId = doc.warehouseId || this.getDefaultWarehouse(doc.businessId).id;
+    let targetWhId: string;
+    const defWh = this.getDefaultWarehouse(doc.businessId);
+    if (doc.warehouseId) {
+      const validWh = this.warehouses.find((w) => w.id === doc.warehouseId && w.businessId === doc.businessId && w.isActive !== false);
+      if (!validWh) {
+        const err: any = new Error('Selected warehouse does not belong to this business or is inactive');
+        err.status = 400;
+        err.code = 'INVALID_WAREHOUSE';
+        throw err;
+      }
+      targetWhId = validWh.id;
+    } else {
+      targetWhId = defWh.id;
+    }
+
+    // Aggregate per-item outbound demand first so two lines for the same item cannot bypass negative stock check
+    if (cfg.sign < 0 && !options?.allowNegativeStock) {
+      const demandByItem = new Map<string, number>();
+      for (const line of doc.lines) {
+        const qty = Number(line.qty) || 0;
+        if (qty <= 0) continue;
+        let item = line.itemId
+          ? this.items.find((i) => i.id === line.itemId && i.businessId === doc.businessId)
+          : undefined;
+        if (!item && line.description) {
+          const descLower = String(line.description).trim().toLowerCase();
+          item = this.items.find(
+            (i) =>
+              i.businessId === doc.businessId &&
+              ((i.name && i.name.trim().toLowerCase() === descLower) ||
+                (i.skuName && i.skuName.trim().toLowerCase() === descLower))
+          );
+        }
+        if (item && item.trackStock) {
+          demandByItem.set(item.id, (demandByItem.get(item.id) || 0) + qty);
+        }
+      }
+      for (const [itemId, needed] of demandByItem.entries()) {
+        const item = this.items.find((i) => i.id === itemId && i.businessId === doc.businessId)!;
+        const iws = this.itemWarehouseStock.find((s) => s.itemId === itemId && s.warehouseId === targetWhId);
+        const whAvail = iws ? Number(iws.qty || 0) : (targetWhId === defWh.id ? Number(item.stockQty || 0) : 0);
+        if (Number(item.stockQty || 0) < needed || whAvail < needed) {
+          const err: any = new Error(`Insufficient stock for ${item.name}: available ${Math.min(Number(item.stockQty || 0), whAvail)}, requested ${needed}`);
+          err.status = 400;
+          err.code = 'INSUFFICIENT_STOCK';
+          throw err;
+        }
+      }
+    }
 
     for (const line of doc.lines) {
       const qty = Number(line.qty) || 0;
@@ -787,43 +855,62 @@ export class MemoryStore {
     return { movements, updatedItems, totalCogs, trackedSubtotal };
   }
 
-  // Reverse stock movements when a posted document is voided
+  // Reverse net unreversed stock movements when a posted document is voided
   reverseDocumentStockMovements(
     doc: any,
     userId?: string | null
   ): { movements: StockMovement[]; updatedItems: Item[] } {
     const movements: StockMovement[] = [];
     const updatedItems: Item[] = [];
-    const origMovements = this.stockMovements.filter(
-      (m) => m.documentId === doc.id && m.movementType !== 'void_reversal'
-    );
     const defaultWhId = doc.warehouseId || this.getDefaultWarehouse(doc.businessId).id;
 
-    for (const orig of origMovements) {
-      const item = this.items.find((i) => i.id === orig.itemId && i.businessId === doc.businessId);
+    // Aggregate net qtyDelta per (itemId, warehouseId) across all movements on this doc
+    // so editing a posted document (void + re-post) and voiding later never double-reverses prior movements.
+    const netByKey = new Map<string, { itemId: string; warehouseId: string; netDelta: number; unitCost: number; documentLineId?: string | null }>();
+    for (const m of this.stockMovements) {
+      if (m.documentId !== doc.id) continue;
+      const whId = m.warehouseId || defaultWhId;
+      const k = `${m.itemId}::${whId}`;
+      const existing = netByKey.get(k);
+      if (existing) {
+        existing.netDelta = Number((existing.netDelta + (Number(m.qtyDelta) || 0)).toFixed(3));
+        if (m.movementType !== 'void_reversal' && m.unitCost) existing.unitCost = m.unitCost;
+      } else {
+        netByKey.set(k, {
+          itemId: m.itemId,
+          warehouseId: whId,
+          netDelta: Number((Number(m.qtyDelta) || 0).toFixed(3)),
+          unitCost: m.unitCost || 0,
+          documentLineId: m.documentLineId,
+        });
+      }
+    }
+
+    for (const entry of netByKey.values()) {
+      if (Math.abs(entry.netDelta) < 0.0001) continue;
+      const item = this.items.find((i) => i.id === entry.itemId && i.businessId === doc.businessId);
       if (!item) continue;
 
-      const revDelta = Number((-orig.qtyDelta).toFixed(3));
+      const revDelta = Number((-entry.netDelta).toFixed(3));
       const newBal = Number(((Number(item.stockQty) || 0) + revDelta).toFixed(3));
       item.stockQty = newBal;
       item.version = (item.version || 1) + 1;
       if (!updatedItems.some((u) => u.id === item.id)) {
         updatedItems.push(item);
       }
-      const whId = orig.warehouseId || defaultWhId;
-      this.adjustWarehouseStock(doc.businessId, item.id, whId, revDelta);
+      this.adjustWarehouseStock(doc.businessId, item.id, entry.warehouseId, revDelta);
 
       const mv: StockMovement = {
         id: crypto.randomUUID(),
         businessId: doc.businessId,
         itemId: item.id,
         itemName: item.name,
-        warehouseId: whId,
+        warehouseId: entry.warehouseId,
         documentId: doc.id,
-        documentLineId: orig.documentLineId,
+        documentLineId: entry.documentLineId,
         movementType: 'void_reversal',
         qtyDelta: revDelta,
-        unitCost: orig.unitCost,
+        unitCost: entry.unitCost,
         balanceAfter: newBal,
         movementDate: new Date().toISOString().split('T')[0],
         reference: `VOID ${doc.docNo}`,
@@ -838,13 +925,16 @@ export class MemoryStore {
   }
 
   // Post document and generate double-entry ledger journal entries + inventory movements + COGS
-  postDocument(docId: string, userId?: string, options?: { overrideCreditLimit?: boolean }) {
+  postDocument(docId: string, userId?: string, options?: { overrideCreditLimit?: boolean; allowNegativeStock?: boolean }) {
     const doc = this.documents.find((d) => d.id === docId);
     if (!doc || doc.status === 'posted') return doc;
 
     const lockedUntil = this.isDateLocked(doc.businessId, doc.docDate);
     if (lockedUntil) {
-      throw new Error(`Financial period locked through ${lockedUntil}. Cannot post backdated document (${doc.docDate}).`);
+      const err: any = new Error(`Financial period locked through ${lockedUntil}. Cannot post backdated document (${doc.docDate}).`);
+      err.status = 403;
+      err.code = 'PERIOD_LOCKED';
+      throw err;
     }
 
     // Customer credit limit & overdue blocking enforcement on sales_invoice
@@ -922,7 +1012,7 @@ export class MemoryStore {
     const reRoundOffAccount = findAccountByCode('5050');
 
     // Apply stock movements & compute COGS/tracked amounts before building journal entry
-    const stockOutcome = this.applyDocumentStockMovements(doc, userId);
+    const stockOutcome = this.applyDocumentStockMovements(doc, userId, { allowNegativeStock: options?.allowNegativeStock });
 
     const lines: Array<{ accountId: string; partyId?: string | null; debit: number; credit: number }> = [];
     let totalCgst = 0;

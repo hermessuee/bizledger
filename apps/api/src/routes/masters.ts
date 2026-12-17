@@ -1083,14 +1083,20 @@ accountsRoute.post('/', requirePermission('chart_of_accounts', 'create'), async 
 export const warehousesRoute = new Hono<AppContext>();
 warehousesRoute.use('/*', authMiddleware);
 
-warehousesRoute.get('/', requirePermission('items', 'view'), (c) => {
+warehousesRoute.get('/', requirePermission('items', 'view'), async (c) => {
   const businessId = c.get('businessId');
   const user = c.get('user');
   const isSuperAdmin = user.role === 'super_admin';
   const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
 
   if (!isAll && businessId) {
-    memoryStore.getDefaultWarehouse(businessId);
+    const hadWh = memoryStore.warehouses.some((w) => w.businessId === businessId && w.isActive);
+    const defWh = memoryStore.getDefaultWarehouse(businessId);
+    if (!hadWh) {
+      await memoryStore.runAtomic(async (client) => {
+        if (client) await upsertWarehouseRel(client, defWh);
+      });
+    }
   }
   const warehouses = isAll
     ? memoryStore.warehouses

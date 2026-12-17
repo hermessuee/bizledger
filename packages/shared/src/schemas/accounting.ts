@@ -144,3 +144,97 @@ export const createPaymentReceiptSchema = z.object({
   ).optional(),
 });
 export type CreatePaymentReceiptInput = z.infer<typeof createPaymentReceiptSchema>;
+
+/**
+ * Server-side authoritative validation & computation check for invoices/bills/credit_notes/debit_notes (P0-15).
+ */
+export function validateDocumentTotals(doc: {
+  subtotal: number;
+  taxTotal: number;
+  roundOff?: number;
+  total: number;
+  lines: Array<{
+    qty: number;
+    rate: number;
+    discount?: number;
+    discountPercent?: number | null;
+    gstRate?: number;
+    cgst?: number;
+    sgst?: number;
+    igst?: number;
+    lineTotal: number;
+  }>;
+}): { ok: boolean; error?: string; computedSubtotal: number; computedTaxTotal: number } {
+  if (!Array.isArray(doc.lines) || doc.lines.length === 0) {
+    return { ok: false, error: 'At least one line item is required', computedSubtotal: 0, computedTaxTotal: 0 };
+  }
+  let sumTaxable = 0;
+  let sumTax = 0;
+  for (let idx = 0; idx < doc.lines.length; idx++) {
+    const l = doc.lines[idx];
+    const qty = Number(l.qty);
+    const rate = Number(l.rate);
+    const discount = Number(l.discount || 0);
+    const gstRate = Number(l.gstRate || 0);
+    const cgst = Number(l.cgst || 0);
+    const sgst = Number(l.sgst || 0);
+    const igst = Number(l.igst || 0);
+    const lineTotal = Number(l.lineTotal);
+    if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(rate) || rate < 0 || !Number.isFinite(discount) || discount < 0) {
+      return { ok: false, error: `Line ${idx + 1}: invalid qty, rate, or discount`, computedSubtotal: 0, computedTaxTotal: 0 };
+    }
+    const grossLine = Math.round(qty * rate);
+    if (discount > grossLine) {
+      return { ok: false, error: `Line ${idx + 1}: discount (${discount}) cannot exceed line gross (${grossLine})`, computedSubtotal: 0, computedTaxTotal: 0 };
+    }
+    if (cgst < 0 || sgst < 0 || igst < 0) {
+      return { ok: false, error: `Line ${idx + 1}: tax components cannot be negative`, computedSubtotal: 0, computedTaxTotal: 0 };
+    }
+    if (igst > 0 && (cgst > 0 || sgst > 0)) {
+      return { ok: false, error: `Line ${idx + 1}: cannot combine IGST with CGST/SGST`, computedSubtotal: 0, computedTaxTotal: 0 };
+    }
+    if (igst === 0 && Math.abs(cgst - sgst) > 2) {
+      return { ok: false, error: `Line ${idx + 1}: CGST and SGST must be split equally`, computedSubtotal: 0, computedTaxTotal: 0 };
+    }
+    const taxable = grossLine - discount;
+    const expectedTax = gstRate > 0 ? Math.round((taxable * gstRate) / 100) : 0;
+    const actualTax = cgst + sgst + igst;
+    if (Math.abs(actualTax - expectedTax) > 2) {
+      return {
+        ok: false,
+        error: `Line ${idx + 1}: GST (${actualTax}) does not match gstRate ${gstRate}% on taxable ${taxable} (expected ~${expectedTax})`,
+        computedSubtotal: 0,
+        computedTaxTotal: 0,
+      };
+    }
+    const expectedLineTotal = taxable + actualTax;
+    if (Math.abs(lineTotal - expectedLineTotal) > 2) {
+      return {
+        ok: false,
+        error: `Line ${idx + 1}: lineTotal (${lineTotal}) mismatches taxable + tax (${expectedLineTotal})`,
+        computedSubtotal: 0,
+        computedTaxTotal: 0,
+      };
+    }
+    sumTaxable += taxable;
+    sumTax += actualTax;
+  }
+
+  const subtotal = Number(doc.subtotal);
+  const taxTotal = Number(doc.taxTotal);
+  const roundOff = Number(doc.roundOff || 0);
+  const total = Number(doc.total);
+  if (Math.abs(subtotal - sumTaxable) > 2) {
+    return { ok: false, error: `Document subtotal (${subtotal}) mismatches sum of line taxable (${sumTaxable})`, computedSubtotal: sumTaxable, computedTaxTotal: sumTax };
+  }
+  if (Math.abs(taxTotal - sumTax) > 2) {
+    return { ok: false, error: `Document taxTotal (${taxTotal}) mismatches sum of line taxes (${sumTax})`, computedSubtotal: sumTaxable, computedTaxTotal: sumTax };
+  }
+  if (Math.abs(roundOff) > 100) {
+    return { ok: false, error: `Round-off (${roundOff} paise) cannot exceed ₹1.00`, computedSubtotal: sumTaxable, computedTaxTotal: sumTax };
+  }
+  if (Math.abs(total - (subtotal + taxTotal + roundOff)) > 1) {
+    return { ok: false, error: `Document total (${total}) mismatches subtotal + taxTotal + roundOff (${subtotal + taxTotal + roundOff})`, computedSubtotal: sumTaxable, computedTaxTotal: sumTax };
+  }
+  return { ok: true, computedSubtotal: sumTaxable, computedTaxTotal: sumTax };
+}

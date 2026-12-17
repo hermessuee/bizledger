@@ -47,12 +47,64 @@ inventoryOps.get('/batches', requireAnyPermission([['inventory_ops', 'view'], ['
 inventoryOps.post('/batches', requireAnyPermission([['inventory_ops', 'create'], ['items', 'edit']]), async (c) => {
   const body = await c.req.json();
   const businessId = resolveEffectiveBusinessId(c, body);
+  const user = c.get('user');
   const item = memoryStore.items.find((i) => i.id === body.itemId && i.businessId === businessId);
   if (!item) return c.json({ error: { code: 'ITEM_NOT_FOUND', message: 'Selected item not found for business' } }, 404);
-  const whId = body.warehouseId || getOrCreateDefaultWarehouse(businessId).id;
+
+  let whId: string;
+  if (body.warehouseId) {
+    const wh = memoryStore.warehouses.find((w) => w.id === body.warehouseId && w.businessId === businessId && w.isActive !== false);
+    if (!wh) return c.json({ error: { code: 'INVALID_WAREHOUSE', message: 'Selected warehouse does not belong to business or is inactive' } }, 400);
+    whId = wh.id;
+  } else {
+    whId = getOrCreateDefaultWarehouse(businessId).id;
+  }
+
   const cleanBatchNo = (body.batchNo || `B-${Date.now().toString().slice(-6)}`).trim();
   const cleanMrp = Number(body.mrp || item.mrp || 0);
   const initQty = Number(body.qty || 0);
+  if (!Number.isFinite(initQty) || initQty < 0) {
+    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Batch quantity must be >= 0' } }, 400);
+  }
+  const receivedDate = String(body.receivedDate || new Date().toISOString().split('T')[0]);
+  const lockedUntil = memoryStore.isDateLocked(businessId, receivedDate);
+  if (lockedUntil) {
+    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+  }
+
+  const txnType = ['opening_balance', 'purchase', 'stock_adjustment'].includes(body.transactionType)
+    ? body.transactionType
+    : 'opening_balance';
+  if (initQty > 0 && body.sourceRefId && txnType === 'purchase') {
+    const validBill = memoryStore.documents.some((d) => d.id === body.sourceRefId && d.businessId === businessId) ||
+      memoryStore.enterprise.purchaseDocuments.some((d) => d.id === body.sourceRefId && d.businessId === businessId);
+    if (!validBill) {
+      return c.json({ error: { code: 'INVALID_REFERENCE', message: 'Linked purchase reference not found' } }, 404);
+    }
+  }
+
+  const postBatchGl = async (client: any, batchId: string, batchNo: string, qtyAdded: number, unitCost: number) => {
+    const val = Math.round(qtyAdded * unitCost);
+    if (!item.trackStock || qtyAdded <= 0 || val <= 0 || body.skipAccounting) return;
+    const invAcc = await ensureSystemAccount(businessId, '1060', 'Inventory Asset', 'asset', client);
+    const offsetAcc =
+      txnType === 'opening_balance'
+        ? await ensureSystemAccount(businessId, '3010', 'Opening Balance / Owner Equity', 'equity', client)
+        : await ensureSystemAccount(businessId, '5070', 'Inventory Adjustment / Shrinkage', 'expense', client);
+    const je = memoryStore.createJournalEntry({
+      businessId,
+      entryDate: receivedDate,
+      narration: `Batch ${batchNo} (${txnType}): ${qtyAdded} ${item.unit || 'PCS'} @ ${(unitCost / 100).toFixed(2)}`,
+      sourceType: `batch_${txnType}`,
+      sourceId: batchId,
+      createdBy: user.id,
+      lines: [
+        { accountId: invAcc.id, debit: val, credit: 0 },
+        { accountId: offsetAcc.id, debit: 0, credit: val },
+      ],
+    });
+    if (client) await insertJournalEntryRel(client, je);
+  };
 
   const existingBatch = memoryStore.enterprise.itemBatches.find(
     (b) => b.businessId === businessId && b.itemId === item.id && b.warehouseId === whId && b.batchNo === cleanBatchNo && b.mrp === cleanMrp
@@ -60,18 +112,21 @@ inventoryOps.post('/batches', requireAnyPermission([['inventory_ops', 'create'],
   if (existingBatch) {
     await memoryStore.runAtomic(async (client) => {
       if (initQty > 0) {
+        const unitCost = Number(body.purchaseCost ?? existingBatch.purchaseCost ?? item.purchasePrice ?? 0);
         await adjustStockAndBatch({
           businessId,
           itemId: item.id,
           warehouseId: whId,
           batchId: existingBatch.id,
           deltaQty: initQty,
-          unitCost: existingBatch.purchaseCost,
-          refType: 'batch_topup',
-          refId: existingBatch.id,
-          notes: `Batch ${existingBatch.batchNo} top-up`,
+          unitCost,
+          movementDate: receivedDate,
+          refType: `batch_topup_${txnType}`,
+          refId: body.sourceRefId || existingBatch.id,
+          notes: `Batch ${existingBatch.batchNo} top-up (${txnType})`,
           client,
         });
+        await postBatchGl(client, existingBatch.id, existingBatch.batchNo, initQty, unitCost);
       }
       if (client) await upsertItemBatchRel(client, existingBatch);
     });
@@ -91,7 +146,7 @@ inventoryOps.post('/batches', requireAnyPermission([['inventory_ops', 'create'],
     qty: 0,
     reservedQty: 0,
     isQuarantined: Boolean(body.isQuarantined),
-    receivedDate: body.receivedDate || new Date().toISOString().split('T')[0],
+    receivedDate,
   };
 
   await memoryStore.runAtomic(async (client) => {
@@ -105,13 +160,15 @@ inventoryOps.post('/batches', requireAnyPermission([['inventory_ops', 'create'],
         batchId: batch.id,
         deltaQty: initQty,
         unitCost: batch.purchaseCost,
-        refType: 'batch_init',
-        refId: batch.id,
-        notes: `Batch ${batch.batchNo} opening stock`,
+        movementDate: receivedDate,
+        refType: `batch_init_${txnType}`,
+        refId: body.sourceRefId || batch.id,
+        notes: `Batch ${batch.batchNo} ${txnType} stock`,
         client,
       });
+      await postBatchGl(client, batch.id, batch.batchNo, initQty, batch.purchaseCost);
     }
-    recordAuditLog({ businessId, userId: c.get('user').id, action: 'BATCH_CREATED', entity: 'item_batches', entityId: batch.id, details: { batchNo: batch.batchNo, mrp: batch.mrp, qty: batch.qty }, client });
+    recordAuditLog({ businessId, userId: user.id, action: 'BATCH_CREATED', entity: 'item_batches', entityId: batch.id, details: { batchNo: batch.batchNo, mrp: batch.mrp, qty: batch.qty, txnType }, client });
   });
 
   return c.json({ batch }, 201);
@@ -287,6 +344,10 @@ inventoryOps.post('/stock-counts/:id/post', requirePermission('inventory_ops', '
   assertBranchAccess(c, sc.branchId);
   if (sc.status === 'posted') return c.json({ error: { code: 'ALREADY_POSTED', message: 'Stock count already posted' } }, 400);
   const businessId = sc.businessId;
+  const lockedUntil = memoryStore.isDateLocked(businessId, sc.countDate);
+  if (lockedUntil) {
+    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+  }
 
   await memoryStore.runAtomic(async (client) => {
     const invAcc = await ensureSystemAccount(businessId, '1060', 'Inventory Asset', 'asset', client);
@@ -302,6 +363,7 @@ inventoryOps.post('/stock-counts/:id/post', requirePermission('inventory_ops', '
           batchId: line.batchId || null,
           deltaQty: line.varianceQty,
           unitCost: line.unitCost || 0,
+          movementDate: sc.countDate,
           refType: 'stock_count',
           refId: sc.id,
           notes: `Physical Count Variance (${sc.countDate})`,
@@ -358,6 +420,14 @@ inventoryOps.post('/quarantine', requirePermission('inventory_ops', 'create'), a
   const whId = body.warehouseId || getOrCreateDefaultWarehouse(businessId).id;
   const item = memoryStore.items.find((i) => i.id === body.itemId && i.businessId === businessId);
   if (!item) return c.json({ error: { code: 'ITEM_NOT_FOUND', message: 'Item not found' } }, 404);
+  if (body.warehouseId && !memoryStore.warehouses.some((w) => w.id === body.warehouseId && w.businessId === businessId)) {
+    return c.json({ error: { code: 'INVALID_WAREHOUSE', message: 'Selected warehouse does not belong to this business.' } }, 400);
+  }
+  const writeOffDate = body.writeOffDate || new Date().toISOString().split('T')[0];
+  if (action === 'write_off') {
+    const lockedUntil = memoryStore.isDateLocked(businessId, writeOffDate);
+    if (lockedUntil) return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period locked through ${lockedUntil}.` } }, 403);
+  }
 
   const log = await memoryStore.runAtomic(async (client) => {
     let journalId: string | null = null;
@@ -474,6 +544,54 @@ inventoryOps.get('/stock-ageing', requireAnyPermission([['inventory_ops', 'view'
   }
 
   return c.json({ asOf, grandValuation, rows: buckets });
+});
+
+// Inventory Reconciliation: Item Stock vs Warehouse Sum vs Batch Sum vs 1060 Inventory GL Balance
+inventoryOps.get('/reconciliation', requireAnyPermission([['inventory_ops', 'view'], ['reports', 'view']]), (c) => {
+  const businessId = resolveEffectiveBusinessId(c);
+  const invAcc = memoryStore.accounts.find((a) => a.businessId === businessId && a.code === '1060');
+  let invGlBalance = 0;
+  if (invAcc) {
+    for (const je of memoryStore.journalEntries) {
+      if (je.businessId === businessId && !je.isVoid) {
+        for (const l of je.lines) {
+          if (l.accountId === invAcc.id) invGlBalance += l.debit - l.credit;
+        }
+      }
+    }
+  }
+
+  let totalBookStockValue = 0;
+  const rows = memoryStore.items
+    .filter((i) => i.businessId === businessId && i.trackStock)
+    .map((item) => {
+      const whSum = memoryStore.itemWarehouseStock
+        .filter((s) => s.businessId === businessId && s.itemId === item.id)
+        .reduce((sum, s) => sum + Number(s.qty || 0), 0);
+      const batchSum = memoryStore.enterprise.itemBatches
+        .filter((b) => b.businessId === businessId && b.itemId === item.id)
+        .reduce((sum, b) => sum + Number(b.qty || 0), 0);
+      const itemQty = Number(item.stockQty || 0);
+      const unitCost = Number(item.avgCost ?? item.purchasePrice ?? 0);
+      const valuation = Math.round(itemQty * unitCost);
+      totalBookStockValue += valuation;
+      return {
+        itemId: item.id,
+        itemName: item.name,
+        itemQty,
+        warehouseQty: Number(whSum.toFixed(4)),
+        batchQty: Number(batchSum.toFixed(4)),
+        warehouseVariance: Number((itemQty - whSum).toFixed(4)),
+        valuation,
+      };
+    });
+
+  return c.json({
+    inventoryGlBalance: invGlBalance,
+    totalBookStockValue,
+    glValuationVariance: invGlBalance - totalBookStockValue,
+    rows,
+  });
 });
 
 export { inventoryOps as inventoryOpsRoutes };

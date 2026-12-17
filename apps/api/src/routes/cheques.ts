@@ -11,8 +11,8 @@ import { authMiddleware } from '../middleware/auth';
 import { requirePermission } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
-import { insertJournalEntryRel, upsertChequeRel } from '../db-relational';
-import { assertBranchAccess, isBranchRestrictedUser } from '../enterprise-utils';
+import { insertJournalEntryRel, insertPaymentRel, upsertChequeRel, upsertDocumentRel } from '../db-relational';
+import { assertBranchAccess, isBranchRestrictedUser, withEntityLock } from '../enterprise-utils';
 
 const cheques = new Hono<AppContext>();
 cheques.use('/*', authMiddleware);
@@ -283,6 +283,21 @@ cheques.post('/:id/status', requirePermission('cheques', 'edit'), async (c) => {
   }
 
   const { status, bounceReason, bankCharges = 0, depositBankAccountId } = parsed.data;
+  if (chq.status === status) {
+    return c.json({ error: { code: `ALREADY_${status.toUpperCase()}`, message: `Cheque is already ${status}.` } }, 409);
+  }
+  const allowedTransitions: Record<string, string[]> = {
+    pending: ['deposited', 'cleared', 'bounced', 'cancelled'],
+    deposited: ['cleared', 'bounced', 'cancelled'],
+    cleared: ['bounced'],
+    bounced: [],
+    cancelled: [],
+    stale: ['cancelled'],
+  };
+  if (!(allowedTransitions[chq.status] || []).includes(status)) {
+    return c.json({ error: { code: 'INVALID_STATUS_TRANSITION', message: `Cannot transition cheque from ${chq.status} to ${status}.` } }, 400);
+  }
+
   const today = new Date().toISOString().split('T')[0];
   const lockedUntil = memoryStore.isDateLocked(chq.businessId, today);
   if (lockedUntil) {
@@ -301,86 +316,143 @@ cheques.post('/:id/status', requirePermission('cheques', 'edit'), async (c) => {
   const prevJeLen = memoryStore.journalEntries.length;
 
   try {
-    await memoryStore.runAtomic(async (client) => {
-      chq.status = status;
-      if (bounceReason) chq.bounceReason = bounceReason;
-      if (bankCharges) chq.bankCharges = bankCharges;
-
-      const chequesInHand = findAccountByCode('1040');
-      const arAccount = findAccountByCode('1030');
-      const chequesIssuedAccount = findAccountByCode('2020');
-      const bankChargesAccount = findAccountByCode('5040');
-
-      let createdJe: any = null;
-      if (status === 'cleared') {
-        if (chq.direction === 'received' && bankAccount && chequesInHand) {
-          createdJe = memoryStore.createJournalEntry({
-            businessId: chq.businessId,
-            entryDate: today,
-            narration: `Cheque #${chq.chequeNo} cleared in bank`,
-            sourceType: 'cheque',
-            sourceId: chq.id,
-            createdBy: user.id,
-            lines: [
-              { accountId: bankAccount.id, debit: chq.amount, credit: 0 },
-              { accountId: chequesInHand.id, debit: 0, credit: chq.amount },
-            ],
-          });
-        } else if (chq.direction === 'issued' && bankAccount && chequesIssuedAccount) {
-          createdJe = memoryStore.createJournalEntry({
-            businessId: chq.businessId,
-            entryDate: today,
-            narration: `Issued Cheque #${chq.chequeNo} presented and cleared`,
-            sourceType: 'cheque',
-            sourceId: chq.id,
-            createdBy: user.id,
-            lines: [
-              { accountId: chequesIssuedAccount.id, debit: chq.amount, credit: 0 },
-              { accountId: bankAccount.id, debit: 0, credit: chq.amount },
-            ],
-          });
-        }
-      } else if (status === 'bounced') {
-        if (chq.direction === 'received' && arAccount && chequesInHand) {
-          const creditAccount = oldStatus === 'cleared' && bankAccount ? bankAccount : chequesInHand;
-          const lines = [
-            { accountId: arAccount.id, partyId: chq.partyId, debit: chq.amount + bankCharges, credit: 0 },
-            { accountId: creditAccount.id, debit: 0, credit: chq.amount },
-          ];
-          if (bankCharges > 0 && bankChargesAccount) {
-            lines.push({ accountId: bankChargesAccount.id, debit: bankCharges, credit: 0 });
-            if (bankAccount) lines.push({ accountId: bankAccount.id, debit: 0, credit: bankCharges });
+    await withEntityLock(`cheque:${chq.id}`, () =>
+      memoryStore.runAtomic(async (client) => {
+        if (client) {
+          const lockRes = await client.query(`SELECT status, version FROM cheques WHERE id = $1 FOR UPDATE`, [chq.id]);
+          const row = lockRes.rows[0];
+          if (row && row.status === status) {
+            throw Object.assign(new Error(`Cheque already ${status}`), { statusCode: 409, code: `ALREADY_${status.toUpperCase()}` });
           }
-          createdJe = memoryStore.createJournalEntry({
-            businessId: chq.businessId,
-            entryDate: today,
-            narration: `Cheque #${chq.chequeNo} BOUNCED: ${bounceReason || 'Insufficient funds'}. Reopened receivable.`,
-            sourceType: 'cheque',
-            sourceId: chq.id,
-            createdBy: user.id,
-            lines,
-          });
+          if (row && !(allowedTransitions[row.status] || []).includes(status)) {
+            throw Object.assign(new Error(`Invalid transition ${row.status} -> ${status}`), { statusCode: 400, code: 'INVALID_STATUS_TRANSITION' });
+          }
         }
-      }
+        if (chq.status === status) {
+          throw Object.assign(new Error(`Cheque already ${status}`), { statusCode: 409, code: `ALREADY_${status.toUpperCase()}` });
+        }
 
-      if (client) {
-        await upsertChequeRel(client, chq, expectedVersion);
-        if (createdJe) await insertJournalEntryRel(client, createdJe);
-      } else {
-        chq.version = (chq.version || 1) + 1;
-      }
+        chq.status = status;
+        if (bounceReason) chq.bounceReason = bounceReason;
+        if (bankCharges) chq.bankCharges = bankCharges;
 
-      recordAuditLog({
-        businessId: chq.businessId,
-        userId: user.id,
-        action: 'UPDATE_CHEQUE_STATUS',
-        entity: 'cheques',
-        entityId: chq.id,
-        details: { oldStatus, newStatus: status, bounceReason, bankCharges },
-        client,
-      });
-    });
-  } catch (err) {
+        const chequesInHand = findAccountByCode('1040');
+        const arAccount = findAccountByCode('1030');
+        const apAccount = findAccountByCode('2010');
+        const chequesIssuedAccount = findAccountByCode('2020');
+        const bankChargesAccount = findAccountByCode('5040');
+
+        let createdJe: any = null;
+        if (status === 'cleared') {
+          if (chq.direction === 'received' && bankAccount && chequesInHand) {
+            createdJe = memoryStore.createJournalEntry({
+              businessId: chq.businessId,
+              entryDate: today,
+              narration: `Cheque #${chq.chequeNo} cleared in bank`,
+              sourceType: 'cheque',
+              sourceId: chq.id,
+              createdBy: user.id,
+              lines: [
+                { accountId: bankAccount.id, debit: chq.amount, credit: 0 },
+                { accountId: chequesInHand.id, debit: 0, credit: chq.amount },
+              ],
+            });
+          } else if (chq.direction === 'issued' && bankAccount && chequesIssuedAccount) {
+            createdJe = memoryStore.createJournalEntry({
+              businessId: chq.businessId,
+              entryDate: today,
+              narration: `Issued Cheque #${chq.chequeNo} presented and cleared`,
+              sourceType: 'cheque',
+              sourceId: chq.id,
+              createdBy: user.id,
+              lines: [
+                { accountId: chequesIssuedAccount.id, debit: chq.amount, credit: 0 },
+                { accountId: bankAccount.id, debit: 0, credit: chq.amount },
+              ],
+            });
+          }
+        } else if (status === 'bounced') {
+          if (chq.direction === 'received' && arAccount && chequesInHand) {
+            const creditAccount = oldStatus === 'cleared' && bankAccount ? bankAccount : chequesInHand;
+            const lines: Array<{ accountId: string; partyId?: string | null; debit: number; credit: number }> = [
+              { accountId: arAccount.id, partyId: chq.partyId, debit: chq.amount, credit: 0 },
+              { accountId: creditAccount.id, debit: 0, credit: chq.amount },
+            ];
+            if (bankCharges > 0 && bankChargesAccount && bankAccount) {
+              lines.push({ accountId: bankChargesAccount.id, debit: bankCharges, credit: 0 });
+              lines.push({ accountId: bankAccount.id, debit: 0, credit: bankCharges });
+            }
+            createdJe = memoryStore.createJournalEntry({
+              businessId: chq.businessId,
+              entryDate: today,
+              narration: `Cheque #${chq.chequeNo} BOUNCED: ${bounceReason || 'Insufficient funds'}. Reopened receivable.`,
+              sourceType: 'cheque',
+              sourceId: chq.id,
+              createdBy: user.id,
+              lines,
+            });
+          } else if (chq.direction === 'issued' && apAccount && chequesIssuedAccount) {
+            const debitAccount = oldStatus === 'cleared' && bankAccount ? bankAccount : chequesIssuedAccount;
+            const lines: Array<{ accountId: string; partyId?: string | null; debit: number; credit: number }> = [
+              { accountId: debitAccount.id, debit: chq.amount, credit: 0 },
+              { accountId: apAccount.id, partyId: chq.partyId, debit: 0, credit: chq.amount },
+            ];
+            if (bankCharges > 0 && bankChargesAccount && bankAccount) {
+              lines.push({ accountId: bankChargesAccount.id, debit: bankCharges, credit: 0 });
+              lines.push({ accountId: bankAccount.id, debit: 0, credit: bankCharges });
+            }
+            createdJe = memoryStore.createJournalEntry({
+              businessId: chq.businessId,
+              entryDate: today,
+              narration: `Issued Cheque #${chq.chequeNo} BOUNCED: ${bounceReason || 'Returned'}. Reopened payable.`,
+              sourceType: 'cheque',
+              sourceId: chq.id,
+              createdBy: user.id,
+              lines,
+            });
+          }
+
+          // Reconcile linked payments/allocations and restore document outstanding balances
+          const linkedPays = memoryStore.payments.filter(
+            (p) => p.businessId === chq.businessId && p.chequeId === chq.id && p.status !== 'void'
+          );
+          for (const lp of linkedPays) {
+            lp.status = 'void';
+            lp.voidedAt = new Date().toISOString();
+            lp.version = (lp.version || 1) + 1;
+            for (const alloc of lp.allocations || []) {
+              const doc = memoryStore.documents.find((d) => d.id === alloc.documentId && d.businessId === chq.businessId);
+              if (doc) {
+                doc.paidAmount = Math.max(0, Number(doc.paidAmount || 0) - Number(alloc.amount || 0));
+                if (client) await upsertDocumentRel(client, doc);
+              }
+            }
+            if (client) await insertPaymentRel(client, lp);
+          }
+        }
+
+        if (client) {
+          await upsertChequeRel(client, chq, expectedVersion);
+          if (createdJe) await insertJournalEntryRel(client, createdJe);
+        } else {
+          chq.version = (chq.version || 1) + 1;
+        }
+
+        recordAuditLog({
+          businessId: chq.businessId,
+          userId: user.id,
+          action: 'UPDATE_CHEQUE_STATUS',
+          entity: 'cheques',
+          entityId: chq.id,
+          details: { oldStatus, newStatus: status, bounceReason, bankCharges },
+          client,
+        });
+      })
+    );
+  } catch (err: any) {
+    if (err?.statusCode) {
+      return c.json({ error: { code: err.code || 'CHEQUE_ERROR', message: err.message } }, err.statusCode);
+    }
     chq.status = oldStatus;
     memoryStore.journalEntries.length = prevJeLen;
     throw err;
