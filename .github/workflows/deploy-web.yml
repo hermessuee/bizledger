@@ -33,10 +33,15 @@ jobs:
       - name: Build Next.js Static Export
         env:
           NEXT_PUBLIC_API_URL: ${{ secrets.NEXT_PUBLIC_API_URL || 'https://br-purple-night-bep8owab-api.compute.c-9.us-east-2.aws.neon.tech' }}
-          NEXT_PUBLIC_BASE_PATH: ${{ github.event.repository.name && format('/{0}', github.event.repository.name) || '' }}
         run: |
+          if [ -f ./CNAME ]; then
+            export NEXT_PUBLIC_BASE_PATH=""
+          else
+            export NEXT_PUBLIC_BASE_PATH="/${GITHUB_REPOSITORY#*/}"
+          fi
           npm run build --workspace=@bizledger/web
           touch ./apps/web/out/.nojekyll
+          if [ -f ./CNAME ]; then cp ./CNAME ./apps/web/out/CNAME; fi
 
       - name: Deploy to gh-pages branch (branch fallback)
         uses: peaceiris/actions-gh-pages@v3
