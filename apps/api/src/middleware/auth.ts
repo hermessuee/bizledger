@@ -55,6 +55,17 @@ export const authMiddleware: MiddlewareHandler<AppContext> = async (c, next) => 
     );
   }
 
+  // ERP-029: Enforce distributor suspension on protected requests for firm users
+  if (user.role !== 'super_admin') {
+    const firmBiz = memoryStore.businesses.find((b) => b.id === user.businessId);
+    if (firmBiz && firmBiz.status === 'suspended') {
+      return c.json(
+        { error: { code: 'BUSINESS_SUSPENDED', message: 'Distributor account is suspended. Contact platform administrator.' } },
+        403
+      );
+    }
+  }
+
   // Dynamic context switching for Super Admin power user
   const requestedBusinessId = c.req.header('x-business-id') || c.req.query('businessId');
   const isSuperAdmin = user.role === 'super_admin';

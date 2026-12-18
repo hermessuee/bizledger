@@ -715,6 +715,7 @@ distribution.post('/deliveries', requirePermission('distribution', 'create'), as
 
       let chqRecord: any = null;
       if (collectedCheque > 0) {
+        const pdcAcc = await ensureSystemAccount(businessId, '1040', 'Cheques in Hand (PDC Received)', 'asset', client);
         chqRecord = {
           id: crypto.randomUUID(),
           businessId,
@@ -735,8 +736,24 @@ distribution.post('/deliveries', requirePermission('distribution', 'create'), as
           version: 1,
           createdAt: new Date().toISOString(),
         };
+        // ERP-005: Create standard initial cheque journal (Dr 1040 Cheques in Hand / Cr 1030 AR)
+        const chqJe = memoryStore.createJournalEntry({
+          businessId,
+          entryDate: collectionDate,
+          narration: `Delivery PDC #${chqRecord.chequeNo} for ${doc.docNo}`,
+          sourceType: 'cheque',
+          sourceId: chqRecord.id,
+          createdBy: user.id,
+          lines: [
+            { accountId: pdcAcc.id, debit: collectedCheque, credit: 0 },
+            { accountId: arAcc.id, partyId: doc.partyId, debit: 0, credit: collectedCheque },
+          ],
+        });
         memoryStore.cheques.push(chqRecord);
-        if (client) await upsertChequeRel(client, chqRecord);
+        if (client) {
+          await insertJournalEntryRel(client, chqJe);
+          await upsertChequeRel(client, chqRecord);
+        }
       }
 
       const del: DeliveryRecord = {

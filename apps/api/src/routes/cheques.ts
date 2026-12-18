@@ -11,7 +11,8 @@ import { authMiddleware } from '../middleware/auth';
 import { requirePermission } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
-import { insertJournalEntryRel, insertPaymentRel, upsertChequeRel, upsertDocumentRel } from '../db-relational';
+import { insertJournalEntryRel, insertPaymentRel, upsertChequeRel, upsertDocumentRel, updateDocumentPaidAmountRel } from '../db-relational';
+import { upsertDeliveryRel } from '../db-enterprise';
 import { assertBranchAccess, isBranchRestrictedUser, withEntityLock } from '../enterprise-utils';
 
 const cheques = new Hono<AppContext>();
@@ -371,6 +372,75 @@ cheques.post('/:id/status', requirePermission('cheques', 'edit'), async (c) => {
               ],
             });
           }
+
+          // ERP-005: When a delivery PDC clears, mark delivery settled & apply payment to invoice outstanding
+          const linkedDel = memoryStore.enterprise.deliveries.find(
+            (d) => d.businessId === chq.businessId && d.chequeId === chq.id
+          );
+          if (linkedDel) {
+            const doc = memoryStore.documents.find((d) => d.id === linkedDel.documentId && d.businessId === chq.businessId);
+            if (doc && linkedDel.settlementStatus !== 'settled') {
+              const docExpectedVer = Number(doc.version || 1);
+              doc.paidAmount = Math.min(Number(doc.total || 0), Number(doc.paidAmount || 0) + chq.amount);
+              doc.version = docExpectedVer + 1;
+              if (client) await updateDocumentPaidAmountRel(client, doc.id, doc.paidAmount, docExpectedVer);
+            }
+            linkedDel.settlementStatus = 'settled';
+            if (client) await upsertDeliveryRel(client, linkedDel);
+          }
+        } else if (status === 'cancelled') {
+          // ERP-025: Reverse active cheque accounting journals & void linked unallocated/pending payments
+          const activeJes = memoryStore.journalEntries.filter(
+            (j) => j.businessId === chq.businessId && j.sourceType === 'cheque' && j.sourceId === chq.id && !j.isVoid && !j.isReversed && !j.reversalOf
+          );
+          for (const origJe of activeJes) {
+            const revJe = memoryStore.createJournalEntry({
+              businessId: chq.businessId,
+              entryDate: today,
+              narration: `REVERSAL (Cancelled Cheque #${chq.chequeNo}): ${origJe.narration}`,
+              sourceType: 'cheque',
+              sourceId: chq.id,
+              reversalOf: origJe.id,
+              createdBy: user.id,
+              lines: origJe.lines.map((l) => ({
+                accountId: l.accountId,
+                partyId: l.partyId,
+                debit: l.credit,
+                credit: l.debit,
+              })),
+            });
+            origJe.isReversed = true;
+            origJe.reversedByEntryId = revJe.id;
+            if (client) {
+              await client.query(`UPDATE journal_entries SET is_reversed = true, reversed_by_entry_id = $1 WHERE id = $2`, [revJe.id, origJe.id]);
+              await insertJournalEntryRel(client, revJe);
+            }
+          }
+          const linkedPays = memoryStore.payments.filter(
+            (p) => p.businessId === chq.businessId && p.chequeId === chq.id && p.status !== 'void'
+          );
+          for (const lp of linkedPays) {
+            lp.status = 'void';
+            lp.voidedAt = new Date().toISOString();
+            lp.version = (lp.version || 1) + 1;
+            for (const alloc of lp.allocations || []) {
+              const doc = memoryStore.documents.find((d) => d.id === alloc.documentId && d.businessId === chq.businessId);
+              if (doc) {
+                const docVer = Number(doc.version || 1);
+                doc.paidAmount = Math.max(0, Number(doc.paidAmount || 0) - Number(alloc.amount || 0));
+                doc.version = docVer + 1;
+                if (client) await updateDocumentPaidAmountRel(client, doc.id, doc.paidAmount, docVer);
+              }
+            }
+            if (client) await insertPaymentRel(client, lp);
+          }
+          const linkedDel = memoryStore.enterprise.deliveries.find(
+            (d) => d.businessId === chq.businessId && d.chequeId === chq.id
+          );
+          if (linkedDel) {
+            linkedDel.settlementStatus = 'cancelled';
+            if (client) await upsertDeliveryRel(client, linkedDel);
+          }
         } else if (status === 'bounced') {
           if (chq.direction === 'received' && arAccount && chequesInHand) {
             const creditAccount = oldStatus === 'cleared' && bankAccount ? bankAccount : chequesInHand;
@@ -428,6 +498,22 @@ cheques.post('/:id/status', requirePermission('cheques', 'edit'), async (c) => {
               }
             }
             if (client) await insertPaymentRel(client, lp);
+          }
+          const linkedDel = memoryStore.enterprise.deliveries.find(
+            (d) => d.businessId === chq.businessId && d.chequeId === chq.id
+          );
+          if (linkedDel) {
+            if (oldStatus === 'cleared' && linkedDel.settlementStatus === 'settled') {
+              const doc = memoryStore.documents.find((d) => d.id === linkedDel.documentId && d.businessId === chq.businessId);
+              if (doc) {
+                const docVer = Number(doc.version || 1);
+                doc.paidAmount = Math.max(0, Number(doc.paidAmount || 0) - chq.amount);
+                doc.version = docVer + 1;
+                if (client) await updateDocumentPaidAmountRel(client, doc.id, doc.paidAmount, docVer);
+              }
+            }
+            linkedDel.settlementStatus = 'bounced';
+            if (client) await upsertDeliveryRel(client, linkedDel);
           }
         }
 
@@ -510,27 +596,105 @@ cheques.delete('/:id', requirePermission('cheques', 'delete'), async (c) => {
   }
 
   const deleted = memoryStore.cheques[idx];
-
-  await memoryStore.runAtomic(async (client) => {
-    if (client) {
-      await client.query(`DELETE FROM journal_entries WHERE source_id = $1`, [deleted.id]);
-      await client.query(`DELETE FROM cheques WHERE id = $1`, [deleted.id]);
+  if (isBranchRestrictedUser(user)) {
+    const linkedDel = memoryStore.enterprise.deliveries.find((d) => d.chequeId === deleted.id);
+    if (linkedDel) {
+      const linkedDoc = memoryStore.documents.find((d) => d.id === linkedDel.documentId);
+      if (linkedDoc) assertBranchAccess(c, linkedDoc.branchId);
     }
-    memoryStore.cheques.splice(idx, 1);
-    memoryStore.journalEntries = memoryStore.journalEntries.filter(
-      (j) => j.sourceId !== deleted.id
-    );
+  }
 
-    recordAuditLog({
-      businessId: deleted.businessId,
-      userId: user.id,
-      action: isSuperAdmin ? 'SUPER_ADMIN_DELETE_CHEQUE' : 'DELETE_CHEQUE',
-      entity: 'cheques',
-      entityId: id,
-      details: { chequeNo: deleted.chequeNo },
-      client,
-    });
-  });
+  // ERP-026: Enforce financial period lock before reversing/deleting a cheque
+  const today = new Date().toISOString().split('T')[0];
+  const lockCheckDate = deleted.txnDate || deleted.chequeDate || today;
+  const lockedUntil = memoryStore.isDateLocked(deleted.businessId, lockCheckDate) || memoryStore.isDateLocked(deleted.businessId, today);
+  if (lockedUntil) {
+    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+  }
+
+  await withEntityLock(`cheque:${deleted.id}`, () =>
+    memoryStore.runAtomic(async (client) => {
+      // ERP-026: Preserve posted GL journals by creating contra-reversals instead of destructive DELETE
+      const activeJes = memoryStore.journalEntries.filter(
+        (j) => j.businessId === deleted.businessId && j.sourceId === deleted.id && !j.isVoid && !j.isReversed && !j.reversalOf
+      );
+      for (const origJe of activeJes) {
+        const revJe = memoryStore.createJournalEntry({
+          businessId: deleted.businessId,
+          entryDate: today,
+          narration: `REVERSAL (Deleted Cheque #${deleted.chequeNo}): ${origJe.narration}`,
+          sourceType: 'cheque',
+          sourceId: deleted.id,
+          reversalOf: origJe.id,
+          createdBy: user.id,
+          lines: origJe.lines.map((l) => ({
+            accountId: l.accountId,
+            partyId: l.partyId,
+            debit: l.credit,
+            credit: l.debit,
+          })),
+        });
+        origJe.isReversed = true;
+        origJe.reversedByEntryId = revJe.id;
+        if (client) {
+          await client.query(`UPDATE journal_entries SET is_reversed = true, reversed_by_entry_id = $1 WHERE id = $2`, [revJe.id, origJe.id]);
+          await insertJournalEntryRel(client, revJe);
+        }
+      }
+
+      const linkedPays = memoryStore.payments.filter(
+        (p) => p.businessId === deleted.businessId && p.chequeId === deleted.id && p.status !== 'void'
+      );
+      for (const lp of linkedPays) {
+        lp.status = 'void';
+        lp.voidedAt = new Date().toISOString();
+        lp.version = (lp.version || 1) + 1;
+        for (const alloc of lp.allocations || []) {
+          const doc = memoryStore.documents.find((d) => d.id === alloc.documentId && d.businessId === deleted.businessId);
+          if (doc) {
+            const docVer = Number(doc.version || 1);
+            doc.paidAmount = Math.max(0, Number(doc.paidAmount || 0) - Number(alloc.amount || 0));
+            doc.version = docVer + 1;
+            if (client) await updateDocumentPaidAmountRel(client, doc.id, doc.paidAmount, docVer);
+          }
+        }
+        if (client) await insertPaymentRel(client, lp);
+      }
+
+      const linkedDel = memoryStore.enterprise.deliveries.find(
+        (d) => d.businessId === deleted.businessId && d.chequeId === deleted.id
+      );
+      if (linkedDel) {
+        if (deleted.status === 'cleared' && linkedDel.settlementStatus === 'settled') {
+          const doc = memoryStore.documents.find((d) => d.id === linkedDel.documentId && d.businessId === deleted.businessId);
+          if (doc) {
+            const docVer = Number(doc.version || 1);
+            doc.paidAmount = Math.max(0, Number(doc.paidAmount || 0) - deleted.amount);
+            doc.version = docVer + 1;
+            if (client) await updateDocumentPaidAmountRel(client, doc.id, doc.paidAmount, docVer);
+          }
+        }
+        linkedDel.settlementStatus = 'cancelled';
+        linkedDel.chequeId = null;
+        if (client) await upsertDeliveryRel(client, linkedDel);
+      }
+
+      if (client) {
+        await client.query(`DELETE FROM cheques WHERE id = $1`, [deleted.id]);
+      }
+      memoryStore.cheques.splice(idx, 1);
+
+      recordAuditLog({
+        businessId: deleted.businessId,
+        userId: user.id,
+        action: isSuperAdmin ? 'SUPER_ADMIN_DELETE_CHEQUE' : 'DELETE_CHEQUE',
+        entity: 'cheques',
+        entityId: id,
+        details: { chequeNo: deleted.chequeNo },
+        client,
+      });
+    })
+  );
 
   return c.json({ success: true, message: 'Cheque removed successfully' });
 });

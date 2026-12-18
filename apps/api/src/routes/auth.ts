@@ -50,13 +50,29 @@ auth.post('/login', async (c) => {
     }, 403);
   }
 
+  // ERP-029: Reject login if user's business is suspended
+  if (user.role !== 'super_admin') {
+    const userBiz = memoryStore.businesses.find((b) => b.id === user.businessId);
+    if (userBiz && userBiz.status === 'suspended') {
+      return c.json(
+        { error: { code: 'BUSINESS_SUSPENDED', message: 'Distributor account is suspended. Contact platform administrator.' } },
+        403
+      );
+    }
+  }
+
   const isValid = await verifyPassword(password, user.passwordHash);
   if (!isValid) {
     user.failedAttempts += 1;
     if (user.failedAttempts >= 5) {
       user.lockedUntil = new Date(Date.now() + 15 * 60 * 1000); // 15 mins lock
       await memoryStore.runAtomic(async (client) => {
-        if (client) await upsertUserRel(client, user);
+        if (client) {
+          await client.query(`UPDATE users SET failed_attempts = failed_attempts + 1, locked_until = $2 WHERE id = $1`, [
+            user.id,
+            user.lockedUntil,
+          ]);
+        }
         recordAuditLog({
           businessId: user.businessId,
           userId: user.id,
@@ -73,7 +89,9 @@ auth.post('/login', async (c) => {
       }, 403);
     }
     await memoryStore.runAtomic(async (client) => {
-      if (client) await upsertUserRel(client, user);
+      if (client) {
+        await client.query(`UPDATE users SET failed_attempts = failed_attempts + 1 WHERE id = $1`, [user.id]);
+      }
     });
     return c.json({ error: { code: 'INVALID_CREDENTIALS', message: 'Invalid username/email or password' } }, 401);
   }
@@ -102,11 +120,27 @@ auth.post('/login', async (c) => {
     const plainSecret = await decryptTotpSecret(user.totpSecret, c.env);
     const otpCheck = await verifyTotpWithStep(plainSecret, providedCode, user.lastTotpStep);
     if (otpCheck.valid) {
-      user.lastTotpStep = otpCheck.matchedStep ?? null;
+      const matchedStep = otpCheck.matchedStep ?? 0;
+      const prevStep = user.lastTotpStep;
+      user.lastTotpStep = matchedStep;
       user.totpFailedAttempts = 0;
       user.totpLockedUntil = null;
       await memoryStore.runAtomic(async (client) => {
-        if (client) await updateUserEnterpriseRel(client, user);
+        if (client) {
+          // ERP-034: Atomic conditional update prevents concurrent OTP replay
+          const upd = await client.query(
+            `UPDATE users SET last_totp_step = $2, totp_failed_attempts = 0, totp_locked_until = NULL
+             WHERE id = $1 AND ($3::bigint IS NULL OR COALESCE(last_totp_step, -1) < $2)
+             RETURNING id`,
+            [user.id, matchedStep, prevStep ?? null]
+          );
+          if (upd.rowCount === 0) {
+            throw Object.assign(new Error('2FA OTP already used. Wait for the next 30-second code.'), {
+              status: 401,
+              code: 'TOTP_REPLAYED',
+            });
+          }
+        }
       });
     } else {
       const recCheck = await matchAndConsumeRecoveryCode(user.recoveryCodes, providedCode);
@@ -116,7 +150,12 @@ auth.post('/login', async (c) => {
           user.totpLockedUntil = new Date(Date.now() + 15 * 60 * 1000);
         }
         await memoryStore.runAtomic(async (client) => {
-          if (client) await updateUserEnterpriseRel(client, user);
+          if (client) {
+            await client.query(
+              `UPDATE users SET totp_failed_attempts = totp_failed_attempts + 1, totp_locked_until = $2 WHERE id = $1`,
+              [user.id, user.totpLockedUntil || null]
+            );
+          }
         });
         return c.json({
           error: {
@@ -129,7 +168,12 @@ auth.post('/login', async (c) => {
       user.totpFailedAttempts = 0;
       user.totpLockedUntil = null;
       await memoryStore.runAtomic(async (client) => {
-        if (client) await updateUserEnterpriseRel(client, user);
+        if (client) {
+          await client.query(
+            `UPDATE users SET recovery_codes = $2::jsonb, totp_failed_attempts = 0, totp_locked_until = NULL WHERE id = $1`,
+            [user.id, JSON.stringify(user.recoveryCodes || [])]
+          );
+        }
       });
     }
   }
@@ -162,7 +206,11 @@ auth.post('/login', async (c) => {
 
   await memoryStore.runAtomic(async (client) => {
     if (client) {
-      await upsertUserRel(client, user);
+      // ERP-034: Narrow security update avoids overwriting concurrent role/permission changes
+      await client.query(
+        `UPDATE users SET failed_attempts = 0, locked_until = NULL, last_login_at = $2 WHERE id = $1`,
+        [user.id, user.lastLoginAt]
+      );
       await client.query(
         `INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, revoked) VALUES ($1,$2,$3,$4,$5)`,
         [rtRecord.id, rtRecord.userId, rtRecord.tokenHash, rtRecord.expiresAt.toISOString(), false]
@@ -321,24 +369,52 @@ auth.post('/refresh', async (c) => {
 
   const { refreshToken } = parsed.data;
 
-  // Find valid refresh token
+  // Find valid refresh token (ERP-033: query PostgreSQL directly if available so multi-instance / restarts work)
   const now = new Date();
-  let matchedTokenRecord: typeof memoryStore.refreshTokens[0] | null = null;
+  let matchedTokenId: string | null = null;
   let user: typeof memoryStore.users[0] | null = null;
 
-  for (const record of memoryStore.refreshTokens) {
-    if (!record.revoked && new Date(record.expiresAt) > now) {
-      const match = await verifyPassword(refreshToken, record.tokenHash);
-      if (match) {
-        matchedTokenRecord = record;
-        user = memoryStore.users.find((u) => u.id === record.userId) || null;
-        break;
+  const pool = memoryStore.getPool();
+  if (pool) {
+    try {
+      const dbRes = await pool.query(
+        `SELECT id, user_id, token_hash, expires_at FROM refresh_tokens
+         WHERE revoked = false AND expires_at > now()
+         ORDER BY expires_at DESC LIMIT 200`
+      );
+      for (const row of dbRes.rows) {
+        if (await verifyPassword(refreshToken, row.token_hash)) {
+          matchedTokenId = row.id;
+          user = memoryStore.users.find((u) => u.id === row.user_id) || null;
+          break;
+        }
+      }
+    } catch {}
+  }
+
+  if (!matchedTokenId) {
+    for (const record of memoryStore.refreshTokens) {
+      if (!record.revoked && new Date(record.expiresAt) > now) {
+        if (await verifyPassword(refreshToken, record.tokenHash)) {
+          matchedTokenId = record.id;
+          user = memoryStore.users.find((u) => u.id === record.userId) || null;
+          break;
+        }
       }
     }
   }
 
-  if (!matchedTokenRecord || !user || !user.isActive) {
+  if (!matchedTokenId || !user || !user.isActive) {
     return c.json({ error: { code: 'UNAUTHORIZED', message: 'Invalid or expired refresh token' } }, 401);
+  }
+  if (user.role !== 'super_admin') {
+    const userBiz = memoryStore.businesses.find((b) => b.id === user!.businessId);
+    if (userBiz && userBiz.status === 'suspended') {
+      return c.json(
+        { error: { code: 'BUSINESS_SUSPENDED', message: 'Distributor account is suspended.' } },
+        403
+      );
+    }
   }
 
   const secret = getJwtSecret(c.env);
@@ -360,6 +436,20 @@ auth.post('/logout', async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const refreshToken = body.refreshToken;
   if (refreshToken) {
+    const pool = memoryStore.getPool();
+    if (pool) {
+      try {
+        const dbRes = await pool.query(
+          `SELECT id, token_hash FROM refresh_tokens WHERE revoked = false AND expires_at > now() LIMIT 200`
+        );
+        for (const row of dbRes.rows) {
+          if (await verifyPassword(refreshToken, row.token_hash)) {
+            await pool.query(`UPDATE refresh_tokens SET revoked = true WHERE id = $1`, [row.id]);
+            break;
+          }
+        }
+      } catch {}
+    }
     for (const record of memoryStore.refreshTokens) {
       if (!record.revoked) {
         const match = await verifyPassword(refreshToken, record.tokenHash);

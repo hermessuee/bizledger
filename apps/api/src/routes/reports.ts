@@ -826,7 +826,24 @@ reports.get('/ageing', requirePermission('reports', 'view'), (c) => {
     if ((!isAll && doc.businessId !== targetBizId) || doc.status !== 'posted' || doc.docType !== docType) continue;
     if (branchScope && doc.branchId !== branchScope) continue;
     if (doc.docDate > asOfDate) continue;
-    const outstanding = Math.max(0, (doc.total || 0) - (doc.paidAmount || 0));
+    // ERP-038: Reconstruct historical paidAmount as of asOfDate
+    let paidAfterAsOf = 0;
+    let voidedAfterAsOf = 0;
+    for (const p of memoryStore.payments) {
+      if (p.businessId !== doc.businessId || !Array.isArray(p.allocations)) continue;
+      let allocAmt = 0;
+      for (const a of p.allocations) {
+        if (a.documentId === doc.id) allocAmt += Number(a.amount || 0);
+      }
+      if (allocAmt <= 0) continue;
+      if (p.status !== 'void' && p.payDate > asOfDate) {
+        paidAfterAsOf += allocAmt;
+      } else if (p.status === 'void' && p.payDate <= asOfDate && p.voidedAt && p.voidedAt.slice(0, 10) > asOfDate) {
+        voidedAfterAsOf += allocAmt;
+      }
+    }
+    const paidAsOf = Math.max(0, Number(doc.paidAmount || 0) - paidAfterAsOf + voidedAfterAsOf);
+    const outstanding = Math.max(0, (doc.total || 0) - paidAsOf);
     if (outstanding <= 0) continue;
 
     const party = memoryStore.parties.find((p) => p.id === doc.partyId);

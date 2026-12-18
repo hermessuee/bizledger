@@ -244,7 +244,7 @@ export async function lockDocPostDependenciesRel(client: PoolClient | null, doc:
   const businessId = doc.businessId;
   if (doc.partyId) {
     const pRes = await client.query(
-      `SELECT id, credit_limit, block_on_credit_limit, opening_balance FROM parties WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+      `SELECT id, kind, credit_limit, block_on_credit_limit, opening_balance FROM parties WHERE id = $1 AND business_id = $2 FOR UPDATE`,
       [doc.partyId, businessId]
     );
     const partyRow = pRes.rows[0];
@@ -253,6 +253,31 @@ export async function lockDocPostDependenciesRel(client: PoolClient | null, doc:
       memParty.creditLimit = Number(partyRow.credit_limit || 0);
       memParty.blockOnCreditLimit = Boolean(partyRow.block_on_credit_limit);
       memParty.openingBalance = Number(partyRow.opening_balance || 0);
+
+      // ERP-022: Reload authoritative party balance & overdue invoices from PostgreSQL under party lock
+      if (doc.docType === 'sales_invoice') {
+        const balRes = await client.query(
+          `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS net_bal
+           FROM journal_lines jl
+           JOIN journal_entries je ON je.id = jl.entry_id
+           WHERE je.business_id = $1 AND je.is_void = false AND jl.party_id = $2`,
+          [businessId, doc.partyId]
+        );
+        const netBal = Number(balRes.rows[0]?.net_bal || 0);
+        (memParty as any)._dbOutstanding = partyRow.kind === 'vendor'
+          ? memParty.openingBalance - netBal
+          : memParty.openingBalance + netBal;
+
+        const overdueRes = await client.query(
+          `SELECT 1 FROM documents
+           WHERE business_id = $1 AND party_id = $2 AND doc_type = 'sales_invoice'
+             AND status = 'posted' AND due_date IS NOT NULL AND due_date < $3
+             AND (total - COALESCE(paid_amount, 0)) > 0
+           LIMIT 1`,
+          [businessId, doc.partyId, doc.docDate || new Date().toISOString().split('T')[0]]
+        );
+        (memParty as any)._dbHasOverdue = overdueRes.rows.length > 0;
+      }
     }
   }
   const itemIds = Array.from(
@@ -293,6 +318,7 @@ export async function adjustStockAndBatch(params: {
   batchId?: string | null;
   deltaQty: number;
   unitCost?: number;
+  updateAvgCost?: boolean;
   movementDate?: string;
   allowNegativeStock?: boolean;
   refType: string;
@@ -357,6 +383,16 @@ export async function adjustStockAndBatch(params: {
 
   if (client) await upsertWarehouseRel(client, wh);
 
+  const prevStockQty = Number(item.stockQty || 0);
+  if (params.updateAvgCost && deltaQty > 0 && params.unitCost !== undefined && params.unitCost > 0) {
+    const posPrev = Math.max(0, prevStockQty);
+    const denom = posPrev + deltaQty;
+    const prevAvg = Number(item.avgCost ?? item.purchasePrice ?? 0);
+    item.avgCost = denom > 0
+      ? Math.round((posPrev * prevAvg + deltaQty * Number(params.unitCost)) / denom)
+      : Math.round(Number(params.unitCost));
+    if (!item.purchasePrice) item.purchasePrice = Math.round(Number(params.unitCost));
+  }
   item.stockQty = nextItemQty;
   if (client) await upsertItemRel(client, item);
 

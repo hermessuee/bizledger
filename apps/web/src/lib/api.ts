@@ -67,6 +67,18 @@ class ApiClient {
       headers['Authorization'] = `Bearer ${token}`;
     }
 
+    const methodUpper = String(options.method || 'GET').toUpperCase();
+    if (
+      (methodUpper === 'POST' || methodUpper === 'PUT') &&
+      !endpoint.includes('/auth/') &&
+      !headers['Idempotency-Key'] &&
+      !headers['x-idempotency-key'] &&
+      typeof crypto !== 'undefined' &&
+      typeof crypto.randomUUID === 'function'
+    ) {
+      headers['Idempotency-Key'] = crypto.randomUUID();
+    }
+
     const isAuthEndpoint =
       endpoint.includes('/auth/login') ||
       endpoint.includes('/auth/register') ||

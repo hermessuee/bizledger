@@ -210,6 +210,7 @@ export interface Branch {
 
 export interface OrderLineItem {
   id: string;
+  sourceLineId?: string | null;
   itemId?: string | null;
   description: string;
   hsnSac?: string | null;

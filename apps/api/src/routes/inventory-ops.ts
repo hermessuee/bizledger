@@ -23,6 +23,7 @@ import {
   adjustStockAndBatch,
   allocateFefoBatches,
   ensureSystemAccount,
+  withEntityLock,
 } from '../enterprise-utils';
 
 const inventoryOps = new Hono<AppContext>();
@@ -298,10 +299,10 @@ inventoryOps.post('/stock-counts', requirePermission('inventory_ops', 'create'),
   const countLines = (Array.isArray(body.lines) ? body.lines : []).map((l: any) => {
     const item = memoryStore.items.find((i) => i.id === l.itemId && i.businessId === businessId);
     const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === l.itemId && s.warehouseId === whId);
-    const systemQty = l.systemQty !== undefined ? Number(l.systemQty) : (iws?.qty ?? item?.stockQty ?? 0);
+    const systemQty = Number(iws?.qty ?? item?.stockQty ?? 0);
     const countedQty = Number(l.countedQty ?? l.physicalQty ?? 0);
     const varianceQty = Number((countedQty - systemQty).toFixed(4));
-    const unitCost = Number(l.unitCost ?? item?.purchasePrice ?? 0);
+    const unitCost = Number(item?.avgCost ?? item?.purchasePrice ?? 0);
     return {
       itemId: l.itemId,
       itemName: item?.name || 'Item',
@@ -342,63 +343,114 @@ inventoryOps.post('/stock-counts/:id/post', requirePermission('inventory_ops', '
   const sc = memoryStore.enterprise.stockCounts.find((s) => s.id === id && (isAll || s.businessId === reqBizId));
   if (!sc) return c.json({ error: { code: 'NOT_FOUND', message: 'Stock count not found' } }, 404);
   assertBranchAccess(c, sc.branchId);
-  if (sc.status === 'posted') return c.json({ error: { code: 'ALREADY_POSTED', message: 'Stock count already posted' } }, 400);
+  if (sc.status === 'posted') return c.json({ error: { code: 'ALREADY_POSTED', message: 'Stock count already posted' } }, 409);
   const businessId = sc.businessId;
   const lockedUntil = memoryStore.isDateLocked(businessId, sc.countDate);
   if (lockedUntil) {
     return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
   }
 
-  await memoryStore.runAtomic(async (client) => {
-    const invAcc = await ensureSystemAccount(businessId, '1060', 'Inventory Asset', 'asset', client);
-    const adjAcc = await ensureSystemAccount(businessId, '5070', 'Inventory Adjustment / Shrinkage', 'expense', client);
-    let netVarianceValue = 0;
+  try {
+    await withEntityLock(`stock_count:${sc.id}`, () =>
+      memoryStore.runAtomic(async (client) => {
+        if (client) {
+          const lockRes = await client.query(`SELECT status, lines FROM stock_counts WHERE id = $1 FOR UPDATE`, [sc.id]);
+          if (lockRes.rows[0]?.status === 'posted') {
+            throw Object.assign(new Error('Stock count already posted'), { statusCode: 409, code: 'ALREADY_POSTED' });
+          }
+          if (Array.isArray(lockRes.rows[0]?.lines)) {
+            sc.lines = lockRes.rows[0].lines;
+          }
+        }
+        if (sc.status === 'posted') {
+          throw Object.assign(new Error('Stock count already posted'), { statusCode: 409, code: 'ALREADY_POSTED' });
+        }
 
-    for (const line of sc.lines) {
-      if (line.varianceQty !== 0) {
-        await adjustStockAndBatch({
-          businessId,
-          itemId: line.itemId,
-          warehouseId: sc.warehouseId,
-          batchId: line.batchId || null,
-          deltaQty: line.varianceQty,
-          unitCost: line.unitCost || 0,
-          movementDate: sc.countDate,
-          refType: 'stock_count',
-          refId: sc.id,
-          notes: `Physical Count Variance (${sc.countDate})`,
-          client,
-        });
-        netVarianceValue += Number(line.varianceValue || 0);
-      }
+        const invAcc = await ensureSystemAccount(businessId, '1060', 'Inventory Asset', 'asset', client);
+        const adjAcc = await ensureSystemAccount(businessId, '5070', 'Inventory Adjustment / Shrinkage', 'expense', client);
+        let netVarianceValue = 0;
+
+        for (const line of sc.lines) {
+          const item = memoryStore.items.find((i) => i.id === line.itemId && i.businessId === businessId);
+          if (!item || !item.trackStock) continue;
+          if (client) {
+            const itLock = await client.query(`SELECT stock_qty, avg_cost FROM items WHERE id = $1 AND business_id = $2 FOR UPDATE`, [item.id, businessId]);
+            if (itLock.rows[0]) {
+              item.stockQty = Number(itLock.rows[0].stock_qty || 0);
+              if (itLock.rows[0].avg_cost != null) item.avgCost = Number(itLock.rows[0].avg_cost);
+            }
+            const iwsLock = await client.query(
+              `SELECT qty FROM item_warehouse_stock WHERE business_id = $1 AND item_id = $2 AND warehouse_id = $3 FOR UPDATE`,
+              [businessId, item.id, sc.warehouseId]
+            );
+            if (iwsLock.rows[0]) {
+              let row = memoryStore.itemWarehouseStock.find((s) => s.itemId === item.id && s.warehouseId === sc.warehouseId);
+              if (!row) {
+                row = { businessId, itemId: item.id, warehouseId: sc.warehouseId, qty: 0 };
+                memoryStore.itemWarehouseStock.push(row);
+              }
+              row.qty = Number(iwsLock.rows[0].qty || 0);
+            }
+          }
+          const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === item.id && s.warehouseId === sc.warehouseId);
+          const curSysQty = Number(iws?.qty ?? item.stockQty ?? 0);
+          line.systemQty = curSysQty;
+          line.varianceQty = Number((Number(line.countedQty || 0) - curSysQty).toFixed(4));
+          line.unitCost = Number(item.avgCost ?? item.purchasePrice ?? 0);
+          line.varianceValue = Math.round(line.varianceQty * line.unitCost);
+
+          if (line.varianceQty !== 0) {
+            await adjustStockAndBatch({
+              businessId,
+              itemId: line.itemId,
+              warehouseId: sc.warehouseId,
+              batchId: line.batchId || null,
+              deltaQty: line.varianceQty,
+              unitCost: line.unitCost || 0,
+              movementDate: sc.countDate,
+              allowNegativeStock: Boolean((c.req.header('x-allow-negative') === '1')),
+              refType: 'stock_count',
+              refId: sc.id,
+              notes: `Physical Count Variance (${sc.countDate})`,
+              client,
+            });
+            netVarianceValue += Number(line.varianceValue || 0);
+          }
+        }
+
+        if (netVarianceValue !== 0) {
+          const je = memoryStore.createJournalEntry({
+            businessId,
+            entryDate: sc.countDate,
+            narration: `Physical Stock Variance (${sc.countDate})`,
+            sourceType: 'stock_count',
+            sourceId: sc.id,
+            createdBy: user.id,
+            lines: netVarianceValue > 0
+              ? [
+                  { accountId: invAcc.id, debit: netVarianceValue, credit: 0 },
+                  { accountId: adjAcc.id, debit: 0, credit: netVarianceValue },
+                ]
+              : [
+                  { accountId: adjAcc.id, debit: Math.abs(netVarianceValue), credit: 0 },
+                  { accountId: invAcc.id, debit: 0, credit: Math.abs(netVarianceValue) },
+                ],
+          });
+          sc.varianceJournalId = je.id;
+          if (client) await insertJournalEntryRel(client, je);
+        }
+
+        sc.status = 'posted';
+        if (client) await upsertStockCountRel(client, sc);
+        recordAuditLog({ businessId, userId: user.id, action: 'STOCK_COUNT_POSTED', entity: 'stock_counts', entityId: sc.id, details: { netVarianceValue }, client });
+      })
+    );
+  } catch (err: any) {
+    if (err?.statusCode) {
+      return c.json({ error: { code: err.code || 'STOCK_COUNT_ERROR', message: err.message } }, err.statusCode);
     }
-
-    if (netVarianceValue !== 0) {
-      const je = memoryStore.createJournalEntry({
-        businessId,
-        entryDate: sc.countDate,
-        narration: `Physical Stock Variance (${sc.countDate})`,
-        sourceType: 'stock_count',
-        sourceId: sc.id,
-        createdBy: user.id,
-        lines: netVarianceValue > 0
-          ? [
-              { accountId: invAcc.id, debit: netVarianceValue, credit: 0 },
-              { accountId: adjAcc.id, debit: 0, credit: netVarianceValue },
-            ]
-          : [
-              { accountId: adjAcc.id, debit: Math.abs(netVarianceValue), credit: 0 },
-              { accountId: invAcc.id, debit: 0, credit: Math.abs(netVarianceValue) },
-            ],
-      });
-      sc.varianceJournalId = je.id;
-      if (client) await insertJournalEntryRel(client, je);
-    }
-
-    sc.status = 'posted';
-    if (client) await upsertStockCountRel(client, sc);
-    recordAuditLog({ businessId, userId: user.id, action: 'STOCK_COUNT_POSTED', entity: 'stock_counts', entityId: sc.id, details: { netVarianceValue }, client });
-  });
+    throw err;
+  }
 
   return c.json({ stockCount: sc });
 });

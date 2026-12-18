@@ -24,7 +24,7 @@ import {
   upsertWarehouseRel,
   upsertItemWarehouseStockRel,
 } from '../db-relational';
-import { upsertSalesDocRel } from '../db-enterprise';
+import { upsertSalesDocRel, upsertPurchaseDocRel } from '../db-enterprise';
 import {
   filterByTenantAndBranch,
   resolveEffectiveBranchId,
@@ -78,9 +78,18 @@ documents.get(
     const isSuperAdmin = user.role === 'super_admin';
     const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
 
+    if (type) {
+      const allowedForType = resolveDocMenuPerms(type).some(([m, a]) => hasMenuPermission(user, m, a));
+      if (!allowedForType) {
+        return c.json({ error: { code: 'FORBIDDEN', message: `Permission denied to view ${type} documents.` } }, 403);
+      }
+    }
+
     let list = filterByTenantAndBranch(memoryStore.documents, c, { allowUnassignedBranch: !isBranchRestrictedUser(user) });
     if (type) {
       list = list.filter((d) => d.docType === type);
+    } else {
+      list = list.filter((d) => resolveDocMenuPerms(d.docType).some(([m, a]) => hasMenuPermission(user, m, a)));
     }
 
     const total = list.length;
@@ -608,8 +617,34 @@ documents.put(
       if (wasPosted && !linesUnchanged) {
         // P0-14: Lock dependencies & reverse previous journal entry (preserving original is_void=false, is_reversed=true) & stock movements
         if (client) await lockDocPostDependenciesRel(client, doc);
+        let dbDocMovements: any[] | undefined = undefined;
+        if (client) {
+          const mvRes = await client.query(
+            `SELECT id, business_id, item_id, warehouse_id, document_id, document_line_id, movement_type, qty_delta, unit_cost, balance_after, movement_date, reference, created_by, created_at
+             FROM stock_movements WHERE document_id = $1`,
+            [doc.id]
+          );
+          if (mvRes.rows.length > 0) {
+            dbDocMovements = mvRes.rows.map((r: any) => ({
+              id: r.id,
+              businessId: r.business_id,
+              itemId: r.item_id,
+              warehouseId: r.warehouse_id,
+              documentId: r.document_id,
+              documentLineId: r.document_line_id,
+              movementType: r.movement_type,
+              qtyDelta: Number(r.qty_delta || 0),
+              unitCost: Number(r.unit_cost || 0),
+              balanceAfter: Number(r.balance_after || 0),
+              movementDate: typeof r.movement_date === 'string' ? r.movement_date : r.movement_date?.toISOString?.().split('T')[0],
+              reference: r.reference,
+              createdBy: r.created_by,
+              createdAt: r.created_at,
+            }));
+          }
+        }
         const origEntryId = doc.entryId;
-        const voidRes = memoryStore.voidDocument(doc.id, user.id);
+        const voidRes = memoryStore.voidDocument(doc.id, user.id, { allowNegativeStock: true, docMovements: dbDocMovements });
         doc.status = 'draft';
         doc.entryId = undefined;
         if (client) {
@@ -1066,15 +1101,71 @@ documents.post(
       let reversalEntry: any = null;
       try {
         await memoryStore.runAtomic(async (client) => {
+          let dbDocMovements: any[] | undefined = undefined;
           if (client) {
-            const { rows: docRows } = await client.query(`SELECT status FROM documents WHERE id = $1 FOR UPDATE`, [doc.id]);
+            const { rows: docRows } = await client.query(
+              `SELECT status, paid_amount, version FROM documents WHERE id = $1 FOR UPDATE`,
+              [doc.id]
+            );
             if (docRows[0]?.status === 'void') {
               const err: any = new Error('Document is already void');
               err.status = 409;
               err.code = 'ALREADY_VOID';
               throw err;
             }
+            // ERP-023: Re-read authoritative paid_amount and active payment_allocations under FOR UPDATE lock
+            if (docRows[0]) {
+              doc.paidAmount = Number(docRows[0].paid_amount || 0);
+              doc.version = Number(docRows[0].version || doc.version);
+            }
+            const allocCheck = await client.query(
+              `SELECT COUNT(*)::int AS cnt FROM payment_allocations pa
+               JOIN payments_received_paid p ON p.id = pa.payment_id
+               WHERE pa.document_id = $1 AND p.status <> 'void'`,
+              [doc.id]
+            );
+            const activeAllocCount = Number(allocCheck.rows[0]?.cnt || 0);
+            if (doc.paidAmount > 0 || activeAllocCount > 0) {
+              const canUnallocateInside =
+                body?.unallocateAction === 'unallocate' &&
+                (hasMenuPermission(user, 'receipts', 'edit') ||
+                  hasMenuPermission(user, 'payments', 'edit') ||
+                  hasMenuPermission(user, 'master_governance', 'edit'));
+              if (!canUnallocateInside) {
+                const err: any = new Error(
+                  'Document has active payment allocations. Void linked payments or pass authorized unallocateAction="unallocate" before voiding.'
+                );
+                err.status = 409;
+                err.code = 'ACTIVE_ALLOCATIONS';
+                throw err;
+              }
+            }
             await lockDocPostDependenciesRel(client, doc);
+
+            // ERP-017: Fetch document-specific stock movements directly from PostgreSQL (bypassing 5,000 cap)
+            const mvRes = await client.query(
+              `SELECT id, business_id, item_id, warehouse_id, document_id, document_line_id, movement_type, qty_delta, unit_cost, balance_after, movement_date, reference, created_by, created_at
+               FROM stock_movements WHERE document_id = $1`,
+              [doc.id]
+            );
+            if (mvRes.rows.length > 0) {
+              dbDocMovements = mvRes.rows.map((r: any) => ({
+                id: r.id,
+                businessId: r.business_id,
+                itemId: r.item_id,
+                warehouseId: r.warehouse_id,
+                documentId: r.document_id,
+                documentLineId: r.document_line_id,
+                movementType: r.movement_type,
+                qtyDelta: Number(r.qty_delta || 0),
+                unitCost: Number(r.unit_cost || 0),
+                balanceAfter: Number(r.balance_after || 0),
+                movementDate: typeof r.movement_date === 'string' ? r.movement_date : r.movement_date?.toISOString?.().split('T')[0],
+                reference: r.reference,
+                createdBy: r.created_by,
+                createdAt: r.created_at,
+              }));
+            }
           }
 
           if (linkedPayments.length > 0 && body?.unallocateAction === 'unallocate') {
@@ -1086,7 +1177,10 @@ documents.post(
             doc.paidAmount = 0;
           }
 
-          const res = memoryStore.voidDocument(doc.id, user.id);
+          const res = memoryStore.voidDocument(doc.id, user.id, {
+            allowNegativeStock: Boolean(body?.allowNegativeStock),
+            docMovements: dbDocMovements,
+          });
           reversalEntry = res.reversalEntry;
 
           if (client) {
@@ -1129,6 +1223,27 @@ documents.post(
           }
         }
 
+        // ERP-020: Restore source GRN fulfilledQty when a converted purchase_bill is voided
+        if (doc.docType === 'purchase_bill' && doc.sourceDocId && doc.sourceDocKind === 'purchase_document') {
+          const srcGrn = memoryStore.enterprise.purchaseDocuments.find(
+            (g) => g.id === doc.sourceDocId && g.businessId === doc.businessId
+          );
+          if (srcGrn) {
+            for (const billLine of doc.lines || []) {
+              const grnLine = srcGrn.lines.find(
+                (gl) => gl.id === billLine.sourceLineId || (billLine.itemId && gl.itemId === billLine.itemId)
+              );
+              if (grnLine) {
+                grnLine.fulfilledQty = Math.max(0, Number(((grnLine.fulfilledQty || 0) - Number(billLine.qty || 0)).toFixed(4)));
+              }
+            }
+            const anyBilled = srcGrn.lines.some((gl) => (gl.fulfilledQty || 0) > 0);
+            srcGrn.status = anyBilled ? 'partially_converted' : 'open';
+            srcGrn.version += 1;
+            if (client) await upsertPurchaseDocRel(client, srcGrn);
+          }
+        }
+
         recordAuditLog({
           businessId: doc.businessId,
           userId: user.id,
@@ -1145,8 +1260,8 @@ documents.post(
       for (const s of savedAllocs) s.pay.allocations = s.prevAllocs;
       memoryStore.journalEntries.length = prevJeLen;
       memoryStore.stockMovements.length = prevStockLen;
-      if (err?.status === 409) {
-        return c.json({ error: { code: err.code || 'ALREADY_VOID', message: err.message } }, 409);
+      if (err?.status === 409 || err?.status === 400) {
+        return c.json({ error: { code: err.code || 'VOID_FAILED', message: err.message } }, err.status);
       }
       throw err;
     }

@@ -17,6 +17,7 @@ import {
   upsertPartyRel,
   upsertItemRel,
   upsertItemWarehouseStockRel,
+  updateDocumentPaidAmountRel,
 } from '../db-relational';
 import { upsertSalesDocRel } from '../db-enterprise';
 import { withEntityLock, lockDocPostDependenciesRel } from '../enterprise-utils';
@@ -683,6 +684,12 @@ admin.post('/transactions', async (c) => {
   if (!Number.isFinite(amountPaise) || amountPaise <= 0) {
     return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Amount must be greater than 0' } }, 400);
   }
+  const lockedUntil = memoryStore.isDateLocked(businessId, txDate);
+  if (lockedUntil) {
+    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
+  }
+
+  const findAccountByCode = (code: string) => memoryStore.accounts.find((a) => a.businessId === businessId && a.code === code);
 
   const resolvePartyForBusiness = async (client: any): Promise<string> => {
     if (partyId && memoryStore.parties.some((p) => p.id === partyId && p.businessId === businessId)) {
@@ -717,7 +724,8 @@ admin.post('/transactions', async (c) => {
   };
 
   if (type === 'sales_invoice' || type === 'purchase_bill' || type === 'credit_note' || type === 'debit_note') {
-    const docNo = refNo?.trim() || memoryStore.getNextDocNo(type, '2026-27');
+    const fy = memoryStore.getCompanyFinancialYear(businessId, txDate);
+    const docNo = refNo?.trim() || memoryStore.getNextDocNo(type, fy, businessId);
     let createdDoc!: any;
 
     await memoryStore.runAtomic(async (client) => {
@@ -781,19 +789,59 @@ admin.post('/transactions', async (c) => {
     let createdPay!: any;
     await memoryStore.runAtomic(async (client) => {
       const resolvedPartyId = await resolvePartyForBusiness(client);
+      const payId = crypto.randomUUID();
+      const payMode = (mode as any) || 'bank';
+      const cashOrBankAcc = payMode === 'cash' ? findAccountByCode('1010') : findAccountByCode('1020') || findAccountByCode('1010');
+      const arAcc = findAccountByCode('1030');
+      const apAcc = findAccountByCode('2010');
+      let je: any = null;
+
+      if (type === 'receipt' && cashOrBankAcc && arAcc) {
+        je = memoryStore.createJournalEntry({
+          businessId,
+          entryDate: txDate,
+          narration: narration || `Super Admin Receipt ${refNo?.trim() || ''}`.trim(),
+          sourceType: 'payment',
+          sourceId: payId,
+          createdBy: currentUser.id,
+          lines: [
+            { accountId: cashOrBankAcc.id, debit: amountPaise, credit: 0 },
+            { accountId: arAcc.id, partyId: resolvedPartyId, debit: 0, credit: amountPaise },
+          ],
+        });
+      } else if (type === 'payment' && cashOrBankAcc && apAcc) {
+        je = memoryStore.createJournalEntry({
+          businessId,
+          entryDate: txDate,
+          narration: narration || `Super Admin Payment ${refNo?.trim() || ''}`.trim(),
+          sourceType: 'payment',
+          sourceId: payId,
+          createdBy: currentUser.id,
+          lines: [
+            { accountId: apAcc.id, partyId: resolvedPartyId, debit: amountPaise, credit: 0 },
+            { accountId: cashOrBankAcc.id, debit: 0, credit: amountPaise },
+          ],
+        });
+      }
+
       createdPay = {
-        id: crypto.randomUUID(),
+        id: payId,
         businessId,
         kind: type as 'receipt' | 'payment',
         partyId: resolvedPartyId,
         payDate: txDate,
-        mode: (mode as any) || 'bank',
+        mode: payMode,
+        bankAccountId: cashOrBankAcc?.id || null,
         amount: amountPaise,
         reference: refNo?.trim() || `SA-${Date.now().toString().slice(-4)}`,
+        entryId: je?.id || null,
         allocations: [],
         status: 'posted' as const,
       };
-      if (client) await insertPaymentRel(client, createdPay);
+      if (client) {
+        if (je) await insertJournalEntryRel(client, je);
+        await insertPaymentRel(client, createdPay);
+      }
       memoryStore.payments.push(createdPay);
       recordAuditLog({
         businessId,
@@ -801,7 +849,7 @@ admin.post('/transactions', async (c) => {
         action: `SUPER_ADMIN_CREATE_${type.toUpperCase()}`,
         entity: 'payments',
         entityId: createdPay.id,
-        details: { amount: amountPaise, mode: createdPay.mode },
+        details: { amount: amountPaise, mode: createdPay.mode, entryId: createdPay.entryId },
         client,
       });
     });
@@ -812,10 +860,30 @@ admin.post('/transactions', async (c) => {
     let createdCheque!: ChequeItem;
     await memoryStore.runAtomic(async (client) => {
       const resolvedPartyId = await resolvePartyForBusiness(client);
+      const chqId = crypto.randomUUID();
+      const chqNo = refNo?.trim() || String(Math.floor(100000 + Math.random() * 900000));
+      const chequesInHand = findAccountByCode('1040');
+      const arAcc = findAccountByCode('1030');
+      let je: any = null;
+      if (chequesInHand && arAcc) {
+        je = memoryStore.createJournalEntry({
+          businessId,
+          entryDate: txDate,
+          narration: narration || `Super Admin PDC Cheque #${chqNo}`,
+          sourceType: 'cheque',
+          sourceId: chqId,
+          createdBy: currentUser.id,
+          lines: [
+            { accountId: chequesInHand.id, debit: amountPaise, credit: 0 },
+            { accountId: arAcc.id, partyId: resolvedPartyId, debit: 0, credit: amountPaise },
+          ],
+        });
+      }
+
       createdCheque = {
-        id: crypto.randomUUID(),
+        id: chqId,
         businessId,
-        chequeNo: refNo?.trim() || String(Math.floor(100000 + Math.random() * 900000)),
+        chequeNo: chqNo,
         chequeDate: txDate,
         txnDate: txDate,
         amount: amountPaise,
@@ -827,7 +895,10 @@ admin.post('/transactions', async (c) => {
         createdAt: new Date().toISOString(),
         version: 1,
       };
-      if (client) await upsertChequeRel(client, createdCheque);
+      if (client) {
+        if (je) await insertJournalEntryRel(client, je);
+        await upsertChequeRel(client, createdCheque);
+      }
       memoryStore.cheques.push(createdCheque);
       recordAuditLog({
         businessId,
@@ -835,7 +906,7 @@ admin.post('/transactions', async (c) => {
         action: 'SUPER_ADMIN_CREATE_CHEQUE',
         entity: 'cheques',
         entityId: createdCheque.id,
-        details: { chequeNo: createdCheque.chequeNo, amount: amountPaise },
+        details: { chequeNo: createdCheque.chequeNo, amount: amountPaise, entryId: je?.id || null },
         client,
       });
     });
@@ -861,6 +932,14 @@ admin.put('/transactions/:type/:id', async (c) => {
 
     if (doc.status === 'void' && body.status !== 'void') {
       return c.json({ error: { code: 'DOCUMENT_VOID', message: 'Voided documents cannot be edited.' } }, 400);
+    }
+
+    const oldLock = memoryStore.isDateLocked(doc.businessId, doc.docDate);
+    const newLock = nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))
+      ? memoryStore.isDateLocked(doc.businessId, String(nextDate))
+      : null;
+    if (oldLock || newLock) {
+      return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${oldLock || newLock}.` } }, 403);
     }
 
     // Void request on a posted document executes full ledger + stock reversal
@@ -927,8 +1006,9 @@ admin.put('/transactions/:type/:id', async (c) => {
         );
         if (matched) doc.partyId = matched.id;
       }
-      if (doc.status === 'draft') {
-        if (body.status) doc.status = body.status;
+      const wasDraft = doc.status === 'draft';
+      let postedJe: any = null;
+      if (wasDraft) {
         if (body.amount !== undefined) {
           const newTotal = Math.max(0, Math.round(Number(body.amount)));
           doc.total = newTotal;
@@ -940,10 +1020,18 @@ admin.put('/transactions/:type/:id', async (c) => {
             doc.subtotal = Math.max(0, newTotal - (doc.taxTotal || 0));
           }
         }
+        if (body.status === 'posted') {
+          const postedDoc = memoryStore.postDocument(doc.id, currentUser.id, { overrideCreditLimit: true });
+          postedJe = postedDoc?.entryId
+            ? memoryStore.journalEntries.find((j) => j.id === postedDoc.entryId)
+            : null;
+        } else if (body.status) {
+          doc.status = body.status;
+        }
       }
       doc.version = Number(doc.version ?? 1) + 1;
 
-      if (doc.status === 'posted' && nextDate) {
+      if (doc.status === 'posted' && nextDate && !wasDraft) {
         if (doc.entryId) {
           const je = memoryStore.journalEntries.find((j) => j.id === doc.entryId);
           if (je) je.entryDate = doc.docDate;
@@ -955,7 +1043,13 @@ admin.put('/transactions/:type/:id', async (c) => {
 
       if (client) {
         await upsertDocumentRel(client, doc as any);
-        if (doc.status === 'posted' && nextDate) {
+        if (postedJe) {
+          await insertJournalEntryRel(client, postedJe);
+          for (const mv of memoryStore.stockMovements.filter((m) => m.documentId === doc.id)) {
+            await insertStockMovementRel(client, mv);
+          }
+        }
+        if (doc.status === 'posted' && nextDate && !wasDraft) {
           if (doc.entryId) {
             await client.query(`UPDATE journal_entries SET entry_date = $1 WHERE id = $2`, [doc.docDate, doc.entryId]);
           }
@@ -980,12 +1074,89 @@ admin.put('/transactions/:type/:id', async (c) => {
     const pay = memoryStore.payments.find((p) => p.id === id);
     if (!pay) return c.json({ error: { code: 'NOT_FOUND', message: 'Payment not found' } }, 404);
 
+    if (pay.status === 'void') {
+      return c.json({ error: { code: 'ALREADY_VOID', message: 'Voided payments cannot be modified.' } }, 400);
+    }
+
+    const oldLock = memoryStore.isDateLocked(pay.businessId, pay.payDate);
+    const newLock = nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))
+      ? memoryStore.isDateLocked(pay.businessId, String(nextDate))
+      : null;
+    if (oldLock || newLock) {
+      return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${oldLock || newLock}.` } }, 403);
+    }
+
+    // Handle Super-Admin payment void via full contra-reversal & allocation restoration
+    if (body.status === 'void') {
+      await memoryStore.runAtomic(async (client) => {
+        const origJe = pay.entryId ? memoryStore.journalEntries.find((j) => j.id === pay.entryId) : null;
+        if (origJe && !origJe.isVoid && !origJe.isReversed) {
+          const revJe = memoryStore.createJournalEntry({
+            businessId: pay.businessId,
+            entryDate: new Date().toISOString().split('T')[0],
+            narration: `REVERSAL (Voided ${pay.kind} ${pay.reference || pay.id}): ${origJe.narration}`,
+            sourceType: 'payment',
+            sourceId: pay.id,
+            createdBy: currentUser.id,
+            lines: origJe.lines.map((l) => ({
+              accountId: l.accountId,
+              partyId: l.partyId,
+              debit: l.credit,
+              credit: l.debit,
+            })),
+          });
+          revJe.reversalOf = origJe.id;
+          origJe.isReversed = true;
+          origJe.reversedByEntryId = revJe.id;
+          if (client) {
+            await client.query(`UPDATE journal_entries SET is_reversed = true, reversed_by_entry_id = $1 WHERE id = $2`, [revJe.id, origJe.id]);
+            await insertJournalEntryRel(client, revJe);
+          }
+        }
+        for (const alloc of pay.allocations || []) {
+          const doc = memoryStore.documents.find((d) => d.id === alloc.documentId && d.businessId === pay.businessId);
+          if (doc) {
+            const docVer = Number(doc.version || 1);
+            doc.paidAmount = Math.max(0, Number(doc.paidAmount || 0) - Number(alloc.amount || 0));
+            doc.version = docVer + 1;
+            if (client) await updateDocumentPaidAmountRel(client, doc.id, doc.paidAmount, docVer);
+          }
+        }
+        pay.status = 'void';
+        pay.voidedAt = new Date().toISOString();
+        pay.version = Number(pay.version || 1) + 1;
+        if (client) await insertPaymentRel(client, pay);
+        recordAuditLog({
+          businessId: pay.businessId,
+          userId: currentUser.id,
+          action: 'SUPER_ADMIN_VOID_PAYMENT',
+          entity: 'payments',
+          entityId: pay.id,
+          details: { id: pay.id, kind: pay.kind },
+          client,
+        });
+      });
+      return c.json({ success: true, transaction: pay });
+    }
+
+    if (body.amount !== undefined && Math.abs(Math.round(Number(body.amount)) - pay.amount) > 1) {
+      return c.json(
+        { error: { code: 'AMOUNT_LOCKED_POSTED', message: 'Posted payment amounts cannot be edited without voiding and re-recording.' } },
+        400
+      );
+    }
+    if (body.partyId && body.partyId !== pay.partyId) {
+      return c.json(
+        { error: { code: 'PARTY_LOCKED_POSTED', message: 'Posted payment party cannot be changed without voiding and re-recording.' } },
+        400
+      );
+    }
+
     await memoryStore.runAtomic(async (client) => {
       if (nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))) pay.payDate = String(nextDate);
-      if (body.amount !== undefined) pay.amount = Math.max(0, Math.round(Number(body.amount)));
-      if (body.partyId) pay.partyId = body.partyId;
       if (nextRefNo !== undefined) pay.reference = String(nextRefNo).trim();
       if (body.mode) pay.mode = body.mode;
+      pay.version = Number(pay.version || 1) + 1;
       if (client) {
         await insertPaymentRel(client, pay);
         if (nextDate && pay.entryId) {
@@ -1014,11 +1185,30 @@ admin.put('/transactions/:type/:id', async (c) => {
     const ch = memoryStore.cheques.find((item) => item.id === id);
     if (!ch) return c.json({ error: { code: 'NOT_FOUND', message: 'Cheque not found' } }, 404);
 
+    const chOldLock = memoryStore.isDateLocked(ch.businessId, ch.txnDate || ch.chequeDate);
+    const chNewLock = nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))
+      ? memoryStore.isDateLocked(ch.businessId, String(nextDate))
+      : null;
+    if (chOldLock || chNewLock) {
+      return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${chOldLock || chNewLock}.` } }, 403);
+    }
+
+    if (body.status && body.status !== ch.status) {
+      return c.json(
+        { error: { code: 'CHEQUE_LIFECYCLE_PROTECTED', message: 'Update cheque status via the Cheques module so bank/AR journals post accurately.' } },
+        400
+      );
+    }
+    if (body.amount !== undefined && Math.abs(Math.round(Number(body.amount)) - ch.amount) > 1) {
+      return c.json(
+        { error: { code: 'AMOUNT_LOCKED_POSTED', message: 'Cheque amount cannot be directly mutated after GL posting; cancel and recreate instead.' } },
+        400
+      );
+    }
+
     await memoryStore.runAtomic(async (client) => {
       if (nextRefNo && String(nextRefNo).trim()) ch.chequeNo = String(nextRefNo).trim();
       if (nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))) ch.chequeDate = String(nextDate);
-      if (body.amount !== undefined) ch.amount = Math.max(0, Math.round(Number(body.amount)));
-      if (body.status) ch.status = body.status;
       if (body.bankName) ch.bankName = body.bankName;
       if (body.notes !== undefined) ch.remarks = body.notes;
       if (body.remarks !== undefined) ch.remarks = body.remarks;
@@ -1042,6 +1232,13 @@ admin.put('/transactions/:type/:id', async (c) => {
   if (type === 'journal') {
     const j = memoryStore.journalEntries.find((item) => item.id === id);
     if (!j) return c.json({ error: { code: 'NOT_FOUND', message: 'Journal entry not found' } }, 404);
+    const jOldLock = memoryStore.isDateLocked(j.businessId, j.entryDate);
+    const jNewLock = nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))
+      ? memoryStore.isDateLocked(j.businessId, String(nextDate))
+      : null;
+    if (jOldLock || jNewLock) {
+      return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${jOldLock || jNewLock}.` } }, 403);
+    }
     if (body.status === 'void' && !j.isVoid) {
       return c.json(
         { error: { code: 'IMMUTABLE_JOURNAL', message: 'To reverse a journal entry, use Void / Reversal in Journal Entries.' } },

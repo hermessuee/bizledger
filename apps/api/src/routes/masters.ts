@@ -849,7 +849,18 @@ itemsRoute.put('/:id', requirePermission('items', 'edit'), async (c) => {
     updated.gstRate = Number(body.GSTRatePercent ?? body.gstRate ?? 0);
   }
   if (body.stockQty !== undefined || body.OpeningStockQty !== undefined) {
-    updated.stockQty = Number(body.OpeningStockQty ?? body.stockQty ?? 0);
+    const requestedQty = Number(body.OpeningStockQty ?? body.stockQty ?? item.stockQty ?? 0);
+    if (!Number.isFinite(requestedQty) || Math.abs(requestedQty - Number(item.stockQty || 0)) > 0.0001) {
+      return c.json(
+        {
+          error: {
+            code: 'DIRECT_STOCK_EDIT_FORBIDDEN',
+            message: 'Stock quantities cannot be directly overwritten via item edit. Use Inventory Adjustments or Purchase/Sales entries.',
+          },
+        },
+        400
+      );
+    }
   }
   if (body.discount_percentage !== undefined || body.discountPercentage !== undefined) {
     updated.discountPercentage = Number(body.discount_percentage ?? body.discountPercentage ?? 0);
@@ -1196,6 +1207,9 @@ warehousesRoute.post('/transfer', requirePermission('items', 'edit'), async (c) 
   if (!item) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'Item not found' } }, 404);
   }
+  if (!item.trackStock) {
+    return c.json({ error: { code: 'NON_STOCK_ITEM', message: 'Warehouse transfer is only allowed for stock-tracked items' } }, 400);
+  }
 
   const fromWh = memoryStore.warehouses.find((w) => w.id === body.fromWarehouseId && w.businessId === item.businessId);
   const toWh = memoryStore.warehouses.find((w) => w.id === body.toWarehouseId && w.businessId === item.businessId);
@@ -1211,61 +1225,103 @@ warehousesRoute.post('/transfer', requirePermission('items', 'edit'), async (c) 
 
   const unitCost = Number(item.avgCost ?? item.purchasePrice ?? 0);
   const ref = body.notes?.trim() || `Transfer ${fromWh.code} -> ${toWh.code}`;
-  const outMv: StockMovement = {
-    id: crypto.randomUUID(),
-    businessId: item.businessId,
-    itemId: item.id,
-    itemName: item.name,
-    warehouseId: fromWh.id,
-    movementDate: transferDate,
-    movementType: 'transfer_out',
-    qtyDelta: -qty,
-    unitCost,
-    balanceAfter: Number(item.stockQty || 0),
-    reference: ref,
-    createdBy: user.id,
-    createdAt: new Date().toISOString(),
-  };
-  const inMv: StockMovement = {
-    id: crypto.randomUUID(),
-    businessId: item.businessId,
-    itemId: item.id,
-    itemName: item.name,
-    warehouseId: toWh.id,
-    movementDate: transferDate,
-    movementType: 'transfer_in',
-    qtyDelta: qty,
-    unitCost,
-    balanceAfter: Number(item.stockQty || 0),
-    reference: ref,
-    createdBy: user.id,
-    createdAt: new Date().toISOString(),
-  };
+  let outMv!: StockMovement;
+  let inMv!: StockMovement;
 
-  await memoryStore.runAtomic(async (client) => {
-    const outStock = memoryStore.adjustWarehouseStock(item.businessId, item.id, fromWh.id, -qty);
-    const inStock = memoryStore.adjustWarehouseStock(item.businessId, item.id, toWh.id, qty);
-    memoryStore.stockMovements.unshift(inMv, outMv);
+  try {
+    await memoryStore.runAtomic(async (client) => {
+      if (client) {
+        const itRes = await client.query(
+          `SELECT stock_qty FROM items WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+          [item.id, item.businessId]
+        );
+        if (itRes.rows[0]) item.stockQty = Number(itRes.rows[0].stock_qty || 0);
 
-    if (client) {
-      await upsertWarehouseRel(client, fromWh);
-      await upsertWarehouseRel(client, toWh);
-      await upsertItemWarehouseStockRel(client, outStock);
-      await upsertItemWarehouseStockRel(client, inStock);
-      await insertStockMovementRel(client, outMv);
-      await insertStockMovementRel(client, inMv);
-    }
+        const whIds = [fromWh.id, toWh.id].sort();
+        const iwsRes = await client.query(
+          `SELECT warehouse_id, qty FROM item_warehouse_stock WHERE business_id = $1 AND item_id = $2 AND warehouse_id = ANY($3::uuid[]) ORDER BY warehouse_id FOR UPDATE`,
+          [item.businessId, item.id, whIds]
+        );
+        for (const r of iwsRes.rows) {
+          let row = memoryStore.itemWarehouseStock.find((s) => s.itemId === item.id && s.warehouseId === r.warehouse_id);
+          if (!row) {
+            row = { businessId: item.businessId, itemId: item.id, warehouseId: r.warehouse_id, qty: 0 };
+            memoryStore.itemWarehouseStock.push(row);
+          }
+          row.qty = Number(r.qty || 0);
+        }
+      }
 
-    recordAuditLog({
-      businessId: item.businessId,
-      userId: user.id,
-      action: 'STOCK_TRANSFER',
-      entity: 'warehouses',
-      entityId: item.id,
-      details: { from: fromWh.code, to: toWh.code, qty, reference: ref },
-      client,
+      const defWh = memoryStore.getDefaultWarehouse(item.businessId);
+      const existingOut = memoryStore.itemWarehouseStock.find((s) => s.itemId === item.id && s.warehouseId === fromWh.id);
+      const avail = existingOut ? Number(existingOut.qty || 0) : (fromWh.id === defWh.id ? Number(item.stockQty || 0) : 0);
+      if (avail < qty) {
+        throw Object.assign(
+          new Error(`Insufficient stock in ${fromWh.name}: available ${avail}, requested ${qty}`),
+          { statusCode: 400, code: 'INSUFFICIENT_STOCK' }
+        );
+      }
+
+      const outStock = memoryStore.adjustWarehouseStock(item.businessId, item.id, fromWh.id, -qty, Number(item.stockQty || 0));
+      const inStock = memoryStore.adjustWarehouseStock(item.businessId, item.id, toWh.id, qty, Number(item.stockQty || 0));
+
+      outMv = {
+        id: crypto.randomUUID(),
+        businessId: item.businessId,
+        itemId: item.id,
+        itemName: item.name,
+        warehouseId: fromWh.id,
+        movementDate: transferDate,
+        movementType: 'transfer_out',
+        qtyDelta: -qty,
+        unitCost,
+        balanceAfter: Number(item.stockQty || 0),
+        reference: ref,
+        createdBy: user.id,
+        createdAt: new Date().toISOString(),
+      };
+      inMv = {
+        id: crypto.randomUUID(),
+        businessId: item.businessId,
+        itemId: item.id,
+        itemName: item.name,
+        warehouseId: toWh.id,
+        movementDate: transferDate,
+        movementType: 'transfer_in',
+        qtyDelta: qty,
+        unitCost,
+        balanceAfter: Number(item.stockQty || 0),
+        reference: ref,
+        createdBy: user.id,
+        createdAt: new Date().toISOString(),
+      };
+      memoryStore.stockMovements.unshift(inMv, outMv);
+
+      if (client) {
+        await upsertWarehouseRel(client, fromWh);
+        await upsertWarehouseRel(client, toWh);
+        await upsertItemWarehouseStockRel(client, outStock);
+        await upsertItemWarehouseStockRel(client, inStock);
+        await insertStockMovementRel(client, outMv);
+        await insertStockMovementRel(client, inMv);
+      }
+
+      recordAuditLog({
+        businessId: item.businessId,
+        userId: user.id,
+        action: 'STOCK_TRANSFER',
+        entity: 'warehouses',
+        entityId: item.id,
+        details: { from: fromWh.code, to: toWh.code, qty, reference: ref },
+        client,
+      });
     });
-  });
+  } catch (err: any) {
+    if (err?.statusCode) {
+      return c.json({ error: { code: err.code || 'TRANSFER_FAILED', message: err.message } }, err.statusCode);
+    }
+    throw err;
+  }
 
   return c.json({ success: true, movements: [outMv, inMv] }, 201);
 });

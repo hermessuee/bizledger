@@ -69,6 +69,8 @@ imports.post(
 
     const inserted: Party[] = [];
     await memoryStore.runAtomic(async (client) => {
+      const defWh = memoryStore.getDefaultWarehouse(businessId);
+      if (client) await upsertWarehouseRel(client, defWh);
       for (const r of body.records) {
         const rawName = r.retailer_name || r.retailerName || r.name || r.Name || r.PartyName || '';
         if (!rawName || !rawName.trim()) continue;
@@ -164,6 +166,8 @@ imports.post(
     const today = new Date().toISOString().split('T')[0];
 
     await memoryStore.runAtomic(async (client) => {
+      const defWh = memoryStore.getDefaultWarehouse(businessId);
+      if (client) await upsertWarehouseRel(client, defWh);
       for (const r of body.records) {
         const rawName = r.sku_name || r.skuName || r.name || r.ItemName || '';
         if (!rawName || !rawName.trim()) continue;
@@ -207,7 +211,7 @@ imports.post(
           purchasePrice: purchasePaise,
           gstRate,
           discountPercentage: Number(r.discount_percentage ?? r.discountPercentage ?? 0),
-          trackStock: true,
+          trackStock: r.trackStock !== undefined ? Boolean(r.trackStock) : (r.track_stock !== undefined ? Boolean(r.track_stock) : true),
           stockQty,
           isActive: true,
           version: 1,
@@ -216,12 +220,17 @@ imports.post(
         memoryStore.items.push(newItem);
         inserted.push(newItem);
 
+        const iws = memoryStore.adjustWarehouseStock(businessId, newItem.id, defWh.id, 0);
+        iws.qty = stockQty;
+        if (client) await upsertItemWarehouseStockRel(client, iws);
+
         if (stockQty !== 0) {
           const mv: StockMovement = {
             id: crypto.randomUUID(),
             businessId,
             itemId: newItem.id,
             itemName: newItem.name,
+            warehouseId: defWh.id,
             movementDate: today,
             movementType: 'opening',
             qtyDelta: stockQty,
@@ -287,6 +296,8 @@ imports.post(
 
     const inserted: ChequeItem[] = [];
     await memoryStore.runAtomic(async (client) => {
+      const defWh = memoryStore.getDefaultWarehouse(businessId);
+      if (client) await upsertWarehouseRel(client, defWh);
       for (const r of body.records) {
         if (!r.chequeNo || !r.amount || !r.chequeDate) continue;
 
@@ -373,6 +384,8 @@ imports.post(
 
     const inserted: Account[] = [];
     await memoryStore.runAtomic(async (client) => {
+      const defWh = memoryStore.getDefaultWarehouse(businessId);
+      if (client) await upsertWarehouseRel(client, defWh);
       for (const r of body.records) {
         if (!r.code || !r.name) continue;
         const existing = memoryStore.accounts.find((a) => a.businessId === businessId && a.code === String(r.code).trim());
@@ -545,7 +558,7 @@ imports.post(
           throw err;
         }
 
-        const newDoc = {
+        const newDoc: any = {
           id: crypto.randomUUID(),
           businessId,
           docType: 'sales_invoice' as const,
@@ -559,52 +572,41 @@ imports.post(
           roundOff: Number(roundOff),
           total: Number(finalTotal),
           paidAmount: 0,
-          status: 'posted' as const,
+          status: 'draft' as const,
           version: 1,
           lines: docLines,
         };
         if (client) {
           await lockDocPostDependenciesRel(client, newDoc);
-          await upsertDocumentRel(client, newDoc as any);
         }
         memoryStore.documents.push(newDoc);
-        insertedDocs.push(newDoc);
+        // ERP-003 & ERP-004: Route through standard posting engine (perpetual inventory/COGS + sets newDoc.entryId)
+        const preMvIds = new Set(memoryStore.stockMovements.filter((m) => m.documentId === newDoc.id).map((m) => m.id));
+        const postedDoc = memoryStore.postDocument(newDoc.id, user.id, {
+          allowNegativeStock: true,
+          overrideCreditLimit: true,
+        });
+        insertedDocs.push(postedDoc || newDoc);
 
-        const stockResult = memoryStore.applyDocumentStockMovements(newDoc as any, user.id, { allowNegativeStock: true });
-        for (const ui of stockResult.updatedItems) {
-          if (client) await upsertItemRel(client, ui);
-        }
-        for (const mv of stockResult.movements) {
-          if (client) {
+        const jEntry = postedDoc?.entryId
+          ? memoryStore.journalEntries.find((j) => j.id === postedDoc.entryId)
+          : null;
+        const newMvs = memoryStore.stockMovements.filter((m) => m.documentId === newDoc.id && !preMvIds.has(m.id));
+        const touchedItemIds = new Set(newMvs.map((m) => m.itemId));
+
+        if (client) {
+          if (jEntry) await insertJournalEntryRel(client, jEntry);
+          await upsertDocumentRel(client, (postedDoc || newDoc) as any);
+          for (const ui of memoryStore.items.filter((i) => touchedItemIds.has(i.id))) {
+            await upsertItemRel(client, ui);
+          }
+          for (const mv of newMvs) {
             await insertStockMovementRel(client, mv);
-            const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === (mv.warehouseId || defaultWh.id));
+            const iws = memoryStore.itemWarehouseStock.find(
+              (s) => s.itemId === mv.itemId && s.warehouseId === (mv.warehouseId || defaultWh.id)
+            );
             if (iws) await upsertItemWarehouseStockRel(client, iws);
           }
-        }
-
-        if (arAccount && salesAccount) {
-          const jLines: any[] = [
-            { accountId: arAccount.id, partyId: party.id, debit: Number(finalTotal), credit: 0 },
-            { accountId: salesAccount.id, debit: 0, credit: subtotal },
-          ];
-          if (Number(taxRes.cgst) > 0 && outputCgst) jLines.push({ accountId: outputCgst.id, debit: 0, credit: Number(taxRes.cgst) });
-          if (Number(taxRes.sgst) > 0 && outputSgst) jLines.push({ accountId: outputSgst.id, debit: 0, credit: Number(taxRes.sgst) });
-          if (Number(taxRes.igst) > 0 && outputIgst) jLines.push({ accountId: outputIgst.id, debit: 0, credit: Number(taxRes.igst) });
-          if (Number(roundOff) !== 0 && roundOffAcc) {
-            if (Number(roundOff) > 0) jLines.push({ accountId: roundOffAcc.id, debit: 0, credit: Number(roundOff) });
-            else jLines.push({ accountId: roundOffAcc.id, debit: -Number(roundOff), credit: 0 });
-          }
-
-          const jEntry = memoryStore.createJournalEntry({
-            businessId,
-            entryDate: docDate,
-            narration: `Bulk Import Sales Invoice #${docNo} (${party.name})`,
-            sourceType: 'sales_invoice',
-            sourceId: newDoc.id,
-            createdBy: user.id,
-            lines: jLines,
-          });
-          if (client) await insertJournalEntryRel(client, jEntry);
         }
       }
 
@@ -761,7 +763,7 @@ imports.post(
           throw err;
         }
 
-        const newDoc = {
+        const newDoc: any = {
           id: crypto.randomUUID(),
           businessId,
           docType: 'purchase_bill' as const,
@@ -775,50 +777,41 @@ imports.post(
           roundOff: Number(roundOff),
           total: Number(finalTotal),
           paidAmount: 0,
-          status: 'posted' as const,
+          status: 'draft' as const,
           version: 1,
           lines: billLines,
         };
         if (client) {
           await lockDocPostDependenciesRel(client, newDoc);
-          await upsertDocumentRel(client, newDoc as any);
         }
         memoryStore.documents.push(newDoc);
-        insertedDocs.push(newDoc);
+        // ERP-003 & ERP-004: Route through standard posting engine (books Inventory 1060 vs Expense 5010 & sets entryId)
+        const preBillMvIds = new Set(memoryStore.stockMovements.filter((m) => m.documentId === newDoc.id).map((m) => m.id));
+        const postedDoc = memoryStore.postDocument(newDoc.id, user.id, {
+          allowNegativeStock: true,
+          overrideCreditLimit: true,
+        });
+        insertedDocs.push(postedDoc || newDoc);
 
-        const stockResult = memoryStore.applyDocumentStockMovements(newDoc as any, user.id);
-        for (const ui of stockResult.updatedItems) {
-          if (client) await upsertItemRel(client, ui);
-        }
-        for (const mv of stockResult.movements) {
-          if (client) {
+        const jEntry = postedDoc?.entryId
+          ? memoryStore.journalEntries.find((j) => j.id === postedDoc.entryId)
+          : null;
+        const newMvs = memoryStore.stockMovements.filter((m) => m.documentId === newDoc.id && !preBillMvIds.has(m.id));
+        const touchedItemIds = new Set(newMvs.map((m) => m.itemId));
+
+        if (client) {
+          if (jEntry) await insertJournalEntryRel(client, jEntry);
+          await upsertDocumentRel(client, (postedDoc || newDoc) as any);
+          for (const ui of memoryStore.items.filter((i) => touchedItemIds.has(i.id))) {
+            await upsertItemRel(client, ui);
+          }
+          for (const mv of newMvs) {
             await insertStockMovementRel(client, mv);
-            const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === (mv.warehouseId || billDefaultWh.id));
+            const iws = memoryStore.itemWarehouseStock.find(
+              (s) => s.itemId === mv.itemId && s.warehouseId === (mv.warehouseId || billDefaultWh.id)
+            );
             if (iws) await upsertItemWarehouseStockRel(client, iws);
           }
-        }
-
-        if (apAccount && purchasesAccount) {
-          const jLines: any[] = [{ accountId: purchasesAccount.id, debit: subtotal, credit: 0 }];
-          if (Number(taxRes.cgst) > 0 && inputCgst) jLines.push({ accountId: inputCgst.id, debit: Number(taxRes.cgst), credit: 0 });
-          if (Number(taxRes.sgst) > 0 && inputSgst) jLines.push({ accountId: inputSgst.id, debit: Number(taxRes.sgst), credit: 0 });
-          if (Number(taxRes.igst) > 0 && inputIgst) jLines.push({ accountId: inputIgst.id, debit: Number(taxRes.igst), credit: 0 });
-          if (Number(roundOff) !== 0 && billRoundOffAcc) {
-            if (Number(roundOff) > 0) jLines.push({ accountId: billRoundOffAcc.id, debit: Number(roundOff), credit: 0 });
-            else jLines.push({ accountId: billRoundOffAcc.id, debit: 0, credit: -Number(roundOff) });
-          }
-          jLines.push({ accountId: apAccount.id, partyId: party.id, debit: 0, credit: Number(finalTotal) });
-
-          const jEntry = memoryStore.createJournalEntry({
-            businessId,
-            entryDate: docDate,
-            narration: `Bulk Import Purchase Bill #${docNo} (${party.name})`,
-            sourceType: 'purchase_bill',
-            sourceId: newDoc.id,
-            createdBy: user.id,
-            lines: jLines,
-          });
-          if (client) await insertJournalEntryRel(client, jEntry);
         }
       }
 
@@ -882,6 +875,8 @@ imports.post(
 
     const inserted: any[] = [];
     await memoryStore.runAtomic(async (client) => {
+      const defWh = memoryStore.getDefaultWarehouse(businessId);
+      if (client) await upsertWarehouseRel(client, defWh);
       for (const r of body.records) {
         if (!r.partyName || !r.amount) continue;
 
@@ -1000,6 +995,8 @@ imports.post(
 
     const inserted: any[] = [];
     await memoryStore.runAtomic(async (client) => {
+      const defWh = memoryStore.getDefaultWarehouse(businessId);
+      if (client) await upsertWarehouseRel(client, defWh);
       for (const r of body.records) {
         if (!r.debitAccountCode || !r.creditAccountCode || !r.amount) continue;
 

@@ -259,13 +259,14 @@ financeGst.post('/fixed-assets/run-depreciation', requirePermission('fixed_asset
       }
 
       let journalId: string | null = null;
+      const runId = crypto.randomUUID();
       if (totalDep > 0) {
         const je = memoryStore.createJournalEntry({
           businessId,
           entryDate,
           narration: `Monthly Straight-Line Depreciation (${periodYm})`,
           sourceType: 'depreciation',
-          sourceId: periodYm,
+          sourceId: runId,
           createdBy: user.id,
           lines: [
             { accountId: depExpAcc.id, debit: totalDep, credit: 0 },
@@ -275,6 +276,15 @@ financeGst.post('/fixed-assets/run-depreciation', requirePermission('fixed_asset
         journalId = je.id;
         if (client) {
           await insertJournalEntryRel(client, je);
+          await client.query(
+            `INSERT INTO fixed_asset_depreciation_runs (id, business_id, period_ym, journal_id, total_amount, processed_count, created_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (business_id, period_ym) DO UPDATE
+               SET total_amount = fixed_asset_depreciation_runs.total_amount + EXCLUDED.total_amount,
+                   processed_count = fixed_asset_depreciation_runs.processed_count + EXCLUDED.processed_count,
+                   journal_id = EXCLUDED.journal_id`,
+            [runId, businessId, periodYm, je.id, totalDep, processedCount, user.id]
+          );
           for (const rec of pendingDepRecs) {
             await recordFixedAssetDepreciationRel(client, {
               id: crypto.randomUUID(),
@@ -393,41 +403,92 @@ financeGst.post('/recurring/:id/run', requirePermission('fixed_assets', 'edit'),
   const tpl = memoryStore.enterprise.recurringTemplates.find((t) => t.id === id && (isAll || t.businessId === reqBizId));
   if (!tpl) return c.json({ error: { code: 'NOT_FOUND', message: 'Recurring template not found' } }, 404);
   const businessId = tpl.businessId;
-  const periodKey = tpl.nextRunDate.slice(0, 7);
-  if (tpl.lastRunPeriod === periodKey) {
-    return c.json({ error: { code: 'ALREADY_EXECUTED', message: `Template already executed for period ${periodKey}` } }, 409);
+  if (!tpl.isActive) {
+    return c.json({ error: { code: 'TEMPLATE_INACTIVE', message: 'Recurring template is inactive' } }, 400);
+  }
+  const amount = Math.round(Number(tpl.payload?.amount || 0));
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return c.json({ error: { code: 'INVALID_AMOUNT', message: 'Recurring amount must be positive' } }, 400);
   }
 
-  const amount = Number(tpl.payload?.amount || 0);
-  const res = await memoryStore.runAtomic(async (client) => {
-    const expAcc = memoryStore.accounts.find((a) => a.id === tpl.payload?.debitAccountId && a.businessId === businessId)
-      || await ensureSystemAccount(businessId, '5020', 'Rent Expense', 'expense', client);
-    const payAcc = memoryStore.accounts.find((a) => a.id === tpl.payload?.creditAccountId && a.businessId === businessId)
-      || await ensureSystemAccount(businessId, '1020', 'Primary Bank Current A/c', 'asset', client);
+  let res!: { template: any; journalEntry: any };
+  try {
+    res = await withEntityLock(`recurring:${tpl.id}`, () =>
+      memoryStore.runAtomic(async (client) => {
+        if (client) {
+          const tplLock = await client.query(
+            `SELECT next_run_date, last_run_period, is_active FROM recurring_templates WHERE id = $1 FOR UPDATE`,
+            [tpl.id]
+          );
+          if (tplLock.rows[0]) {
+            tpl.nextRunDate = typeof tplLock.rows[0].next_run_date === 'string'
+              ? tplLock.rows[0].next_run_date.slice(0, 10)
+              : tplLock.rows[0].next_run_date?.toISOString?.().slice(0, 10) || tpl.nextRunDate;
+            tpl.lastRunPeriod = tplLock.rows[0].last_run_period || null;
+            tpl.isActive = Boolean(tplLock.rows[0].is_active);
+          }
+        }
+        if (!tpl.isActive) {
+          throw Object.assign(new Error('Recurring template is inactive'), { statusCode: 400, code: 'TEMPLATE_INACTIVE' });
+        }
+        const periodKey = tpl.nextRunDate.slice(0, 7);
+        if (tpl.lastRunPeriod === periodKey) {
+          throw Object.assign(new Error(`Template already executed for period ${periodKey}`), { statusCode: 409, code: 'ALREADY_EXECUTED' });
+        }
+        const lockedUntil = memoryStore.isDateLocked(businessId, tpl.nextRunDate);
+        if (lockedUntil) {
+          throw Object.assign(new Error(`Financial period locked through ${lockedUntil}.`), { statusCode: 403, code: 'PERIOD_LOCKED' });
+        }
 
-    const je = memoryStore.createJournalEntry({
-      businessId,
-      entryDate: tpl.nextRunDate,
-      narration: `Recurring (${tpl.name}) - ${periodKey}`,
-      sourceType: 'recurring',
-      sourceId: tpl.id,
-      createdBy: user.id,
-      lines: [
-        { accountId: expAcc.id, debit: amount, credit: 0 },
-        { accountId: payAcc.id, debit: 0, credit: amount },
-      ],
-    });
-    if (client) await insertJournalEntryRel(client, je);
+        const expAcc = memoryStore.accounts.find((a) => a.id === tpl.payload?.debitAccountId && a.businessId === businessId)
+          || await ensureSystemAccount(businessId, '5020', 'Rent Expense', 'expense', client);
+        const payAcc = memoryStore.accounts.find((a) => a.id === tpl.payload?.creditAccountId && a.businessId === businessId)
+          || await ensureSystemAccount(businessId, '1020', 'Primary Bank Current A/c', 'asset', client);
 
-    tpl.lastRunPeriod = periodKey;
-    const d = new Date(tpl.nextRunDate);
-    if (tpl.frequency === 'quarterly') d.setMonth(d.getMonth() + 3);
-    else if (tpl.frequency === 'yearly') d.setFullYear(d.getFullYear() + 1);
-    else d.setMonth(d.getMonth() + 1);
-    tpl.nextRunDate = d.toISOString().split('T')[0];
-    if (client) await upsertRecurringTemplateRel(client, tpl);
-    return { template: tpl, journalEntry: je };
-  });
+        const je = memoryStore.createJournalEntry({
+          businessId,
+          entryDate: tpl.nextRunDate,
+          narration: `Recurring (${tpl.name}) - ${periodKey}`,
+          sourceType: 'recurring',
+          sourceId: tpl.id,
+          createdBy: user.id,
+          lines: [
+            { accountId: expAcc.id, debit: amount, credit: 0 },
+            { accountId: payAcc.id, debit: 0, credit: amount },
+          ],
+        });
+
+        if (client) {
+          await insertJournalEntryRel(client, je);
+          const execIns = await client.query(
+            `INSERT INTO recurring_executions (id, business_id, template_id, period_key, journal_id, executed_by)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (business_id, template_id, period_key) DO NOTHING
+             RETURNING id`,
+            [crypto.randomUUID(), businessId, tpl.id, periodKey, je.id, user.id]
+          );
+          if (execIns.rowCount === 0) {
+            throw Object.assign(new Error(`Template already executed for period ${periodKey}`), { statusCode: 409, code: 'ALREADY_EXECUTED' });
+          }
+        }
+
+        tpl.lastRunPeriod = periodKey;
+        const [yr, mo, dy] = tpl.nextRunDate.split('-').map((n) => parseInt(n, 10));
+        const d = new Date(Date.UTC(yr, (mo || 1) - 1, dy || 1));
+        if (tpl.frequency === 'quarterly') d.setUTCMonth(d.getUTCMonth() + 3);
+        else if (tpl.frequency === 'yearly') d.setUTCFullYear(d.getUTCFullYear() + 1);
+        else d.setUTCMonth(d.getUTCMonth() + 1);
+        tpl.nextRunDate = d.toISOString().split('T')[0];
+        if (client) await upsertRecurringTemplateRel(client, tpl);
+        return { template: tpl, journalEntry: je };
+      })
+    );
+  } catch (err: any) {
+    if (err?.statusCode) {
+      return c.json({ error: { code: err.code || 'RECURRING_ERROR', message: err.message } }, err.statusCode);
+    }
+    throw err;
+  }
 
   return c.json(res);
 });

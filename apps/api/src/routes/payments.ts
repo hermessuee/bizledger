@@ -5,7 +5,7 @@ import { authMiddleware } from '../middleware/auth';
 import { requireAnyPermission, requireRoles, hasMenuPermission } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
-import { insertJournalEntryRel, insertPaymentRel, upsertDocumentRel } from '../db-relational';
+import { insertJournalEntryRel, insertPaymentRel, updateDocumentPaidAmountRel } from '../db-relational';
 import { assertBranchAccess, isBranchRestrictedUser, resolveEffectiveBranchId, withEntityLock } from '../enterprise-utils';
 
 const payments = new Hono<AppContext>();
@@ -29,6 +29,22 @@ payments.get(
       isSuperAdmin &&
       (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
 
+    const canViewReceipts =
+      hasMenuPermission(user, 'receipts', 'view') ||
+      hasMenuPermission(user, 'master_governance', 'view') ||
+      hasMenuPermission(user, 'reports', 'view');
+    const canViewPayments =
+      hasMenuPermission(user, 'payments', 'view') ||
+      hasMenuPermission(user, 'master_governance', 'view') ||
+      hasMenuPermission(user, 'reports', 'view');
+
+    if (kind === 'receipt' && !canViewReceipts) {
+      return c.json({ error: { code: 'FORBIDDEN', message: 'Permission denied to view receipts.' } }, 403);
+    }
+    if (kind === 'payment' && !canViewPayments) {
+      return c.json({ error: { code: 'FORBIDDEN', message: 'Permission denied to view payments.' } }, 403);
+    }
+
     let list = isAll ? memoryStore.payments : memoryStore.payments.filter((p) => p.businessId === businessId);
     const branchRestricted = isBranchRestrictedUser(user);
     const branchId = user.branchId || resolveEffectiveBranchId(c);
@@ -44,6 +60,8 @@ payments.get(
     }
     if (kind) {
       list = list.filter((p) => p.kind === kind);
+    } else {
+      list = list.filter((p) => (p.kind === 'receipt' ? canViewReceipts : canViewPayments));
     }
 
     const enriched = list.map((item) => {
@@ -399,7 +417,12 @@ payments.post(
           await insertJournalEntryRel(client, journalEntry);
           await insertPaymentRel(client, newPayment);
           for (const item of allocatedDocs) {
-            await upsertDocumentRel(client, item.doc, lockedVersions.get(item.doc.id));
+            await updateDocumentPaidAmountRel(
+              client,
+              item.doc.id,
+              item.doc.paidAmount || 0,
+              lockedVersions.get(item.doc.id)
+            );
           }
         }
 
@@ -564,7 +587,7 @@ payments.post(
             }
             await insertPaymentRel(client, pay);
             for (const item of touchedDocs) {
-              await upsertDocumentRel(client, item.doc);
+              await updateDocumentPaidAmountRel(client, item.doc.id, item.doc.paidAmount || 0, item.prevVersion);
             }
           }
 

@@ -491,14 +491,29 @@ async function runMigrations() {
       }
     }
 
-    // Safely migrate any system_store_snapshot data into relational tables
-    await client.query('BEGIN');
-    try {
-      await migrateSnapshotToRelational(client);
-      await client.query('COMMIT');
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
+    // Safely migrate any legacy system_store_snapshot data ONCE into relational tables (only if DB isn't already populated)
+    const snapDoneCheck = await client.query(
+      `SELECT 1 FROM schema_migrations WHERE filename = '__legacy_snapshot_migrated_v1'`
+    );
+    if (snapDoneCheck.rows.length === 0) {
+      const bizExists = await client.query(`SELECT 1 FROM businesses LIMIT 1`);
+      await client.query('BEGIN');
+      try {
+        if (bizExists.rows.length === 0) {
+          await migrateSnapshotToRelational(client);
+        } else {
+          console.log('- Existing live businesses detected; marking legacy snapshot migration complete without overwriting.');
+        }
+        await client.query(
+          `INSERT INTO schema_migrations (filename) VALUES ('__legacy_snapshot_migrated_v1') ON CONFLICT (filename) DO NOTHING`
+        );
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      }
+    } else {
+      console.log('- Skipping legacy snapshot migration (already completed)');
     }
 
     // Verify row counts

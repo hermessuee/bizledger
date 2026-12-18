@@ -91,35 +91,44 @@ export async function loadRelationalSnapshot(pool: Pool) {
     const whCheck = await client.query(`SELECT to_regclass('public.warehouses') IS NOT NULL AS exists`);
     const hasPhase2 = Boolean(whCheck.rows[0]?.exists);
 
-    const revRes = await client.query(`SELECT revision FROM store_sync_state WHERE key = 'main'`);
-    const bizRes = await client.query(`SELECT * FROM businesses ORDER BY created_at ASC`);
-    if (bizRes.rows.length === 0) {
-      return null;
+    // ERP-008: Read all tables under one consistent REPEATABLE READ snapshot
+    await client.query(`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`);
+    try {
+      const revRes = await client.query(`SELECT revision FROM store_sync_state WHERE key = 'main'`);
+      const bizRes = await client.query(`SELECT * FROM businesses ORDER BY created_at ASC`);
+      if (bizRes.rows.length === 0) {
+        await client.query(`COMMIT`);
+        return null;
+      }
+
+      const userRes = await client.query(`SELECT * FROM users ORDER BY created_at ASC`);
+      const acctRes = await client.query(`SELECT * FROM accounts ORDER BY code ASC`);
+      const partyRes = await client.query(`SELECT * FROM parties ORDER BY name ASC`);
+      const itemRes = await client.query(`SELECT * FROM items ORDER BY name ASC`);
+      const jeRes = await client.query(`SELECT * FROM journal_entries ORDER BY created_at ASC`);
+      const jlRes = await client.query(`SELECT * FROM journal_lines`);
+      const docRes = await client.query(`SELECT * FROM documents ORDER BY doc_date ASC, doc_no ASC`);
+      const dlRes = await client.query(`SELECT * FROM document_lines`);
+      const chqRes = await client.query(`SELECT * FROM cheques ORDER BY created_at ASC`);
+      const payRes = await client.query(`SELECT * FROM payments_received_paid ORDER BY pay_date ASC`);
+      const allocRes = await client.query(`SELECT * FROM payment_allocations`);
+      const stockRes = await client.query(`SELECT * FROM stock_movements ORDER BY created_at DESC LIMIT 5000`);
+      const bankStmtRes = await client.query(`SELECT * FROM bank_statement_lines ORDER BY txn_date DESC, created_at DESC LIMIT 5000`);
+      const counterRes = await client.query(`SELECT * FROM doc_counters`);
+      const auditRes = await client.query(`SELECT * FROM audit_log ORDER BY id DESC LIMIT 5000`);
+      const whRes = hasPhase2 ? await client.query(`SELECT * FROM warehouses ORDER BY is_default DESC, name ASC`) : { rows: [] as any[] };
+      const iwsRes = hasPhase2 ? await client.query(`SELECT * FROM item_warehouse_stock`) : { rows: [] as any[] };
+      await client.query(`COMMIT`);
+
+      return buildRelationalSnapshot({
+        revRes, bizRes, userRes, acctRes, partyRes, itemRes, jeRes, jlRes,
+        docRes, dlRes, chqRes, payRes, allocRes, stockRes, bankStmtRes,
+        counterRes, auditRes, whRes, iwsRes,
+      });
+    } catch (snapErr) {
+      await client.query(`ROLLBACK`).catch(() => {});
+      throw snapErr;
     }
-
-    const userRes = await client.query(`SELECT * FROM users ORDER BY created_at ASC`);
-    const acctRes = await client.query(`SELECT * FROM accounts ORDER BY code ASC`);
-    const partyRes = await client.query(`SELECT * FROM parties ORDER BY name ASC`);
-    const itemRes = await client.query(`SELECT * FROM items ORDER BY name ASC`);
-    const jeRes = await client.query(`SELECT * FROM journal_entries ORDER BY created_at ASC`);
-    const jlRes = await client.query(`SELECT * FROM journal_lines`);
-    const docRes = await client.query(`SELECT * FROM documents ORDER BY doc_date ASC, doc_no ASC`);
-    const dlRes = await client.query(`SELECT * FROM document_lines`);
-    const chqRes = await client.query(`SELECT * FROM cheques ORDER BY created_at ASC`);
-    const payRes = await client.query(`SELECT * FROM payments_received_paid ORDER BY pay_date ASC`);
-    const allocRes = await client.query(`SELECT * FROM payment_allocations`);
-    const stockRes = await client.query(`SELECT * FROM stock_movements ORDER BY created_at DESC LIMIT 5000`);
-    const bankStmtRes = await client.query(`SELECT * FROM bank_statement_lines ORDER BY txn_date DESC, created_at DESC LIMIT 5000`);
-    const counterRes = await client.query(`SELECT * FROM doc_counters`);
-    const auditRes = await client.query(`SELECT * FROM audit_log ORDER BY id DESC LIMIT 5000`);
-    const whRes = hasPhase2 ? await client.query(`SELECT * FROM warehouses ORDER BY is_default DESC, name ASC`) : { rows: [] as any[] };
-    const iwsRes = hasPhase2 ? await client.query(`SELECT * FROM item_warehouse_stock`) : { rows: [] as any[] };
-
-    return buildRelationalSnapshot({
-      revRes, bizRes, userRes, acctRes, partyRes, itemRes, jeRes, jlRes,
-      docRes, dlRes, chqRes, payRes, allocRes, stockRes, bankStmtRes,
-      counterRes, auditRes, whRes, iwsRes,
-    });
   } finally {
     client.release();
   }
@@ -866,6 +875,30 @@ export async function insertJournalEntryRel(client: PoolClient, je: any) {
       [l.id, je.id, l.accountId, l.partyId || null, Math.round(Number(l.debit || 0)), Math.round(Number(l.credit || 0))]
     );
   }
+}
+
+export async function updateDocumentPaidAmountRel(
+  client: PoolClient,
+  docId: string,
+  paidAmount: number,
+  expectedVersion?: number
+): Promise<number> {
+  if (expectedVersion !== undefined) {
+    const res = await client.query(
+      `UPDATE documents SET paid_amount = $2, version = version + 1, updated_at = now()
+       WHERE id = $1 AND version = $3
+       RETURNING version`,
+      [docId, Math.round(Number(paidAmount || 0)), expectedVersion]
+    );
+    if (res.rowCount === 0) throw new ConcurrencyError('Document was modified concurrently.');
+    return Number(res.rows[0].version);
+  }
+  const res = await client.query(
+    `UPDATE documents SET paid_amount = $2, version = version + 1, updated_at = now()
+     WHERE id = $1 RETURNING version`,
+    [docId, Math.round(Number(paidAmount || 0))]
+  );
+  return Number(res.rows[0]?.version || 1);
 }
 
 export async function upsertDocumentRel(client: PoolClient, doc: any, expectedVersion?: number) {

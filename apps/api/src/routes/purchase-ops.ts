@@ -237,6 +237,8 @@ purchaseOps.post(
               batchId: l.batchId || null,
               deltaQty: l.qty,
               unitCost: l.rate,
+              updateAvgCost: true,
+              movementDate: docDate,
               refType: 'grn',
               refId: doc.id,
               notes: `GRN ${doc.docNo}`,
@@ -427,21 +429,52 @@ purchaseOps.post('/documents/:id/approve', requireAnyPermission([['purchase_orde
   const user = c.get('user');
   const doc = memoryStore.enterprise.purchaseDocuments.find((d) => d.id === id && (isAll || d.businessId === reqBizId));
   if (!doc) return c.json({ error: { code: 'NOT_FOUND', message: 'Purchase document not found' } }, 404);
+  assertBranchAccess(c, doc.branchId);
+  if (doc.approvalStatus !== 'pending') {
+    return c.json({ error: { code: 'ALREADY_DECIDED', message: `Purchase document is already ${doc.approvalStatus}` } }, 409);
+  }
   if (doc.createdBy && doc.createdBy === user.id && user.role !== 'super_admin' && user.role !== 'owner') {
     return c.json({ error: { code: 'SELF_APPROVAL_BLOCKED', message: 'Maker-checker prevents self-approval' } }, 403);
   }
+  const req = memoryStore.enterprise.approvalRequests.find((r) => r.entityId === doc.id && r.status === 'pending');
+  if (req && user.role !== 'super_admin' && req.decisions.some((d) => d.userId === user.id && d.decision === 'approved')) {
+    return c.json({ error: { code: 'DUPLICATE_APPROVER', message: 'Same user cannot approve multiple levels of this workflow' } }, 403);
+  }
+
   await memoryStore.runAtomic(async (client) => {
-    doc.approvalStatus = 'approved';
-    doc.approvedBy = user.id;
-    doc.status = 'open';
-    doc.version += 1;
-    if (client) await upsertPurchaseDocRel(client, doc);
-    const req = memoryStore.enterprise.approvalRequests.find((r) => r.entityId === doc.id && r.status === 'pending');
+    let fullyApproved = true;
     if (req) {
-      req.status = 'approved';
+      const rules = memoryStore.enterprise.approvalRules
+        .filter((r) => r.businessId === doc.businessId && r.module === req.entityType && r.isActive && req.amount >= r.minAmount)
+        .sort((a, b) => a.level - b.level);
+      const maxLevel = rules.length > 0 ? Math.max(...rules.map((r) => r.level)) : 1;
       req.decisions.push({ level: req.currentLevel, userId: user.id, decision: 'approved', note: 'Approved', decidedAt: new Date().toISOString() });
+      if (req.currentLevel >= maxLevel) {
+        req.status = 'approved';
+        fullyApproved = true;
+      } else {
+        req.currentLevel += 1;
+        fullyApproved = false;
+      }
       if (client) await upsertApprovalRequestRel(client, req);
     }
+
+    if (fullyApproved) {
+      doc.approvalStatus = 'approved';
+      doc.approvedBy = user.id;
+      doc.status = 'open';
+    }
+    doc.version += 1;
+    if (client) await upsertPurchaseDocRel(client, doc);
+    recordAuditLog({
+      businessId: doc.businessId,
+      userId: user.id,
+      action: fullyApproved ? 'PURCHASE_DOC_APPROVED' : 'PURCHASE_DOC_LEVEL_APPROVED',
+      entity: 'purchase_documents',
+      entityId: doc.id,
+      details: { docNo: doc.docNo, fullyApproved, level: req?.currentLevel || 1 },
+      client,
+    });
   });
   return c.json({ document: doc });
 });
@@ -509,156 +542,229 @@ purchaseOps.post('/documents/:id/convert-to-bill', requirePermission('purchase_b
   const bizState = biz.stateCode || '32';
   const partyState = party.gstin ? party.gstin.slice(0, 2) : bizState;
   const isInterstate = partyState !== bizState;
-  const overrideLines: Array<{ itemId: string; qty: number; rate: number }> | undefined = Array.isArray(body.lines) ? body.lines : undefined;
-
-  // Enforce 3-way match unless overrideConfirmed is true
-  const po = grn.sourceDocId ? memoryStore.enterprise.purchaseDocuments.find((p) => p.id === grn.sourceDocId) : null;
-  if (overrideLines && !body.overrideConfirmed) {
-    for (const ol of overrideLines) {
-      const gl = grn.lines.find((l) => l.itemId === ol.itemId);
-      const pl = po?.lines.find((l) => l.itemId === ol.itemId);
-      if (!gl || ol.qty > gl.qty - (gl.fulfilledQty || 0)) {
-        return c.json({ error: { code: 'THREE_WAY_MATCH_FAILED', message: `Bill qty exceeds received GRN qty for item ${ol.itemId}` } }, 400);
-      }
-      const refRate = pl ? pl.rate : gl.rate;
-      if (refRate > 0 && Math.abs(ol.rate - refRate) / refRate > 0.05) {
-        return c.json({ error: { code: 'THREE_WAY_MATCH_FAILED', message: `Bill rate deviates >5% from PO/GRN rate for item ${ol.itemId}` } }, 400);
-      }
-    }
-  }
-
-  const billLines = grn.lines.map((l) => {
-    const ov = overrideLines?.find((o) => o.itemId === l.itemId);
-    const qty = ov ? ov.qty : Math.max(0, l.qty - (l.fulfilledQty || 0));
-    const rate = ov ? ov.rate : l.rate;
-    const taxCalc = calculateLineTax({
-      taxableAmount: BigInt(Math.round(qty * rate)),
-      gstRate: l.gstRate || 0,
-      isInterState: isInterstate,
-    });
-    return {
-      id: crypto.randomUUID(),
-      itemId: l.itemId,
-      description: l.description,
-      hsnSac: l.hsnSac || null,
-      unit: l.unit || 'PCS',
-      qty,
-      rate,
-      discount: 0,
-      discountPercent: 0,
-      gstRate: l.gstRate || 0,
-      cgst: Number(taxCalc.cgst),
-      sgst: Number(taxCalc.sgst),
-      igst: Number(taxCalc.igst),
-      lineTotal: Number(taxCalc.lineTotal),
-    };
-  }).filter((l) => l.qty > 0);
-
-  if (billLines.length === 0) {
-    return c.json({ error: { code: 'NOTHING_TO_BILL', message: 'No unbilled GRN lines remain' } }, 400);
-  }
-
+  const overrideLines: Array<{ sourceLineId?: string; grnLineId?: string; itemId: string; qty: number; rate: number }> | undefined =
+    Array.isArray(body.lines) ? body.lines : undefined;
   const docDate = body.docDate || new Date().toISOString().split('T')[0];
   if (memoryStore.isDateLocked(businessId, docDate)) {
     return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${memoryStore.businesses.find((b) => b.id === businessId)?.lockedUntilDate}.` } }, 403);
   }
-  const subtotal = billLines.reduce((s, l) => s + l.qty * l.rate, 0);
-  const cgstTotal = billLines.reduce((s, l) => s + l.cgst, 0);
-  const sgstTotal = billLines.reduce((s, l) => s + l.sgst, 0);
-  const igstTotal = billLines.reduce((s, l) => s + l.igst, 0);
-  const taxTotal = cgstTotal + sgstTotal + igstTotal;
-  const roRes = calculateRoundOff(BigInt(subtotal + taxTotal));
-  const roundOff = Number(roRes.roundOff);
-  const grandTotal = Number(roRes.finalTotal);
+  const po = grn.sourceDocId ? memoryStore.enterprise.purchaseDocuments.find((p) => p.id === grn.sourceDocId) : null;
 
-  const createdBill = await withEntityLock(`purchase_doc:${grn.id}`, () =>
-    memoryStore.runAtomic(async (client) => {
-      if (client) {
-        const lockRes = await client.query(`SELECT status, lines, version FROM purchase_documents WHERE id = $1 FOR UPDATE`, [grn.id]);
-        if (lockRes.rowCount && lockRes.rows[0]) {
-          grn.status = lockRes.rows[0].status;
-          grn.lines = Array.isArray(lockRes.rows[0].lines) ? lockRes.rows[0].lines : grn.lines;
-          grn.version = Number(lockRes.rows[0].version || grn.version);
+  let createdBill!: any;
+  try {
+    createdBill = await withEntityLock(`purchase_doc:${grn.id}`, () =>
+      memoryStore.runAtomic(async (client) => {
+        if (client) {
+          const lockRes = await client.query(`SELECT status, lines, version FROM purchase_documents WHERE id = $1 FOR UPDATE`, [grn.id]);
+          if (lockRes.rowCount && lockRes.rows[0]) {
+            grn.status = lockRes.rows[0].status;
+            grn.lines = Array.isArray(lockRes.rows[0].lines) ? lockRes.rows[0].lines : grn.lines;
+            grn.version = Number(lockRes.rows[0].version || grn.version);
+          }
         }
-      }
-      if (grn.status === 'converted' || grn.status === 'cancelled') {
-        throw Object.assign(new Error('GRN already billed or cancelled'), { status: 400, code: 'ALREADY_BILLED' });
-      }
-      const fy = memoryStore.getCompanyFinancialYear(businessId, docDate);
-      const seqNo = client ? await allocateNextDocNoRel(client, businessId, 'purchase_bill', fy) : 0;
-      const docNo = client
-        ? memoryStore.formatDocNo('purchase_bill', fy, seqNo)
-        : memoryStore.getNextDocNo('purchase_bill', fy, businessId);
-      if (client) memoryStore.docCounters[`${businessId}_purchase_bill_${fy}`] = seqNo;
+        if (grn.status === 'converted' || grn.status === 'cancelled') {
+          throw Object.assign(new Error('GRN already billed or cancelled'), { status: 400, code: 'ALREADY_BILLED' });
+        }
 
-      const newBill: any = {
-        id: crypto.randomUUID(),
-        businessId,
-        branchId: grn.branchId || null,
-        sourceDocId: grn.id,
-        sourceDocKind: 'purchase_document',
-        docType: 'purchase_bill' as const,
-        docNo,
-        docDate,
-        partyId: party.id,
-        placeOfSupply: partyState,
-        status: 'posted' as const,
-        subtotal,
-        taxTotal,
-        roundOff,
-        total: grandTotal,
-        paidAmount: 0,
-        warehouseId: grn.warehouseId || getOrCreateDefaultWarehouse(businessId).id,
-        version: 1,
-        lines: billLines,
-      };
+        // ERP-019/020: Re-validate 3-way match & remaining open GRN quantities strictly INSIDE row lock
+        if (overrideLines && !body.overrideConfirmed) {
+          for (const ol of overrideLines) {
+            const gl = grn.lines.find((l) => l.id === (ol.sourceLineId || ol.grnLineId)) || grn.lines.find((l) => l.itemId === ol.itemId);
+            const pl = gl?.sourceLineId
+              ? po?.lines.find((l) => l.id === gl.sourceLineId)
+              : po?.lines.find((l) => l.itemId === ol.itemId);
+            if (!gl || ol.qty <= 0 || ol.qty > gl.qty - (gl.fulfilledQty || 0)) {
+              throw Object.assign(new Error(`Bill qty exceeds received GRN qty for item ${ol.itemId}`), {
+                status: 400,
+                code: 'THREE_WAY_MATCH_FAILED',
+              });
+            }
+            const refRate = pl ? pl.rate : gl.rate;
+            if (refRate > 0 && Math.abs(ol.rate - refRate) / refRate > 0.05) {
+              throw Object.assign(new Error(`Bill rate deviates >5% from PO/GRN rate for item ${ol.itemId}`), {
+                status: 400,
+                code: 'THREE_WAY_MATCH_FAILED',
+              });
+            }
+          }
+        }
 
-    const accrualAcc = await ensureSystemAccount(businessId, '1090', 'Unbilled GRN Accrual', 'liability', client);
-    const apAcc = await ensureSystemAccount(businessId, '2010', 'Accounts Payable (Sundry Creditors)', 'liability', client);
-    const inCgst = await ensureSystemAccount(businessId, '1050', 'Input CGST', 'asset', client);
-    const inSgst = await ensureSystemAccount(businessId, '1051', 'Input SGST', 'asset', client);
-    const inIgst = await ensureSystemAccount(businessId, '1052', 'Input IGST', 'asset', client);
+        const consumedOverrideIdx = new Set<number>();
+        const billLines: any[] = [];
+        let accrualClearTotal = 0;
+        let invVariance = 0;
+        let expenseVariance = 0;
 
-    const jeLines: Array<{ accountId: string; partyId?: string | null; debit: number; credit: number }> = [
-      { accountId: accrualAcc.id, partyId: party.id, debit: subtotal, credit: 0 },
-      { accountId: apAcc.id, partyId: party.id, debit: 0, credit: grandTotal },
-    ];
-    if (cgstTotal > 0) jeLines.push({ accountId: inCgst.id, debit: cgstTotal, credit: 0 });
-    if (sgstTotal > 0) jeLines.push({ accountId: inSgst.id, debit: sgstTotal, credit: 0 });
-    if (igstTotal > 0) jeLines.push({ accountId: inIgst.id, debit: igstTotal, credit: 0 });
-    if (roundOff !== 0) {
-      const roAcc = await ensureSystemAccount(businessId, '5050', 'Round Off Expense / Adjustment', 'expense', client);
-      jeLines.push({ accountId: roAcc.id, debit: roundOff > 0 ? roundOff : 0, credit: roundOff < 0 ? Math.abs(roundOff) : 0 });
+        for (const l of grn.lines) {
+          const openQty = Math.max(0, Number(l.qty || 0) - Number(l.fulfilledQty || 0));
+          if (openQty <= 0) continue;
+
+          let ovIdx = -1;
+          if (overrideLines) {
+            ovIdx = overrideLines.findIndex(
+              (o, i) => !consumedOverrideIdx.has(i) && (o.sourceLineId === l.id || o.grnLineId === l.id)
+            );
+            if (ovIdx === -1) {
+              ovIdx = overrideLines.findIndex((o, i) => !consumedOverrideIdx.has(i) && o.itemId === l.itemId);
+            }
+            if (ovIdx === -1) continue;
+            consumedOverrideIdx.add(ovIdx);
+          }
+
+          const ov = ovIdx !== -1 ? overrideLines![ovIdx] : undefined;
+          const qty = ov ? Number(ov.qty) : openQty;
+          if (qty <= 0) continue;
+          if (qty > openQty) {
+            throw Object.assign(new Error(`Bill qty (${qty}) exceeds open GRN qty (${openQty}) for ${l.description}`), {
+              status: 400,
+              code: 'EXCESS_BILL_QTY',
+            });
+          }
+
+          const rate = ov ? Number(ov.rate) : l.rate;
+          const taxCalc = calculateLineTax({
+            taxableAmount: BigInt(Math.round(qty * rate)),
+            gstRate: l.gstRate || 0,
+            isInterState: isInterstate,
+          });
+          billLines.push({
+            id: crypto.randomUUID(),
+            sourceLineId: l.id,
+            itemId: l.itemId,
+            description: l.description,
+            hsnSac: l.hsnSac || null,
+            unit: l.unit || 'PCS',
+            qty,
+            rate,
+            discount: 0,
+            discountPercent: 0,
+            gstRate: l.gstRate || 0,
+            cgst: Number(taxCalc.cgst),
+            sgst: Number(taxCalc.sgst),
+            igst: Number(taxCalc.igst),
+            lineTotal: Number(taxCalc.lineTotal),
+          });
+
+          const lineAccrual = Math.round(qty * l.rate);
+          const lineBilled = Math.round(qty * rate);
+          accrualClearTotal += lineAccrual;
+          const lineVar = lineBilled - lineAccrual;
+          if (lineVar !== 0) {
+            const it = l.itemId ? memoryStore.items.find((i) => i.id === l.itemId && i.businessId === businessId) : null;
+            if (it && it.trackStock && Number(it.stockQty || 0) > 0) {
+              const ratio = Math.min(1, Number(it.stockQty || 0) / qty);
+              const invPart = Math.round(lineVar * ratio);
+              invVariance += invPart;
+              expenseVariance += lineVar - invPart;
+              const curStock = Math.max(1, Number(it.stockQty || 0));
+              it.avgCost = Math.max(0, Math.round(Number(it.avgCost ?? it.purchasePrice ?? l.rate) + invPart / curStock));
+              if (client) await upsertItemRel(client, it);
+            } else {
+              expenseVariance += lineVar;
+            }
+          }
+        }
+
+        if (billLines.length === 0) {
+          throw Object.assign(new Error('No unbilled GRN lines remain'), { status: 400, code: 'NOTHING_TO_BILL' });
+        }
+
+        const subtotal = billLines.reduce((s, l) => s + Math.round(l.qty * l.rate), 0);
+        const cgstTotal = billLines.reduce((s, l) => s + l.cgst, 0);
+        const sgstTotal = billLines.reduce((s, l) => s + l.sgst, 0);
+        const igstTotal = billLines.reduce((s, l) => s + l.igst, 0);
+        const taxTotal = cgstTotal + sgstTotal + igstTotal;
+        const roRes = calculateRoundOff(BigInt(subtotal + taxTotal));
+        const roundOff = Number(roRes.roundOff);
+        const grandTotal = Number(roRes.finalTotal);
+
+        const fy = memoryStore.getCompanyFinancialYear(businessId, docDate);
+        const seqNo = client ? await allocateNextDocNoRel(client, businessId, 'purchase_bill', fy) : 0;
+        const docNo = client
+          ? memoryStore.formatDocNo('purchase_bill', fy, seqNo)
+          : memoryStore.getNextDocNo('purchase_bill', fy, businessId);
+        if (client) memoryStore.docCounters[`${businessId}_purchase_bill_${fy}`] = seqNo;
+
+        const newBill: any = {
+          id: crypto.randomUUID(),
+          businessId,
+          branchId: grn.branchId || null,
+          sourceDocId: grn.id,
+          sourceDocKind: 'purchase_document',
+          docType: 'purchase_bill' as const,
+          docNo,
+          docDate,
+          partyId: party.id,
+          placeOfSupply: partyState,
+          status: 'posted' as const,
+          subtotal,
+          taxTotal,
+          roundOff,
+          total: grandTotal,
+          paidAmount: 0,
+          warehouseId: grn.warehouseId || getOrCreateDefaultWarehouse(businessId).id,
+          version: 1,
+          lines: billLines,
+        };
+
+        const accrualAcc = await ensureSystemAccount(businessId, '1090', 'Unbilled GRN Accrual', 'liability', client);
+        const apAcc = await ensureSystemAccount(businessId, '2010', 'Accounts Payable (Sundry Creditors)', 'liability', client);
+        const invAcc = await ensureSystemAccount(businessId, '1060', 'Inventory Asset', 'asset', client);
+        const cogsAcc = await ensureSystemAccount(businessId, '5060', 'Cost of Goods Sold (COGS)', 'expense', client);
+        const inCgst = await ensureSystemAccount(businessId, '1050', 'Input CGST', 'asset', client);
+        const inSgst = await ensureSystemAccount(businessId, '1051', 'Input SGST', 'asset', client);
+        const inIgst = await ensureSystemAccount(businessId, '1052', 'Input IGST', 'asset', client);
+
+        const jeLines: Array<{ accountId: string; partyId?: string | null; debit: number; credit: number }> = [
+          { accountId: accrualAcc.id, partyId: party.id, debit: accrualClearTotal, credit: 0 },
+          { accountId: apAcc.id, partyId: party.id, debit: 0, credit: grandTotal },
+        ];
+        if (invVariance > 0) jeLines.push({ accountId: invAcc.id, debit: invVariance, credit: 0 });
+        else if (invVariance < 0) jeLines.push({ accountId: invAcc.id, debit: 0, credit: Math.abs(invVariance) });
+        if (expenseVariance > 0) jeLines.push({ accountId: cogsAcc.id, debit: expenseVariance, credit: 0 });
+        else if (expenseVariance < 0) jeLines.push({ accountId: cogsAcc.id, debit: 0, credit: Math.abs(expenseVariance) });
+        if (cgstTotal > 0) jeLines.push({ accountId: inCgst.id, debit: cgstTotal, credit: 0 });
+        if (sgstTotal > 0) jeLines.push({ accountId: inSgst.id, debit: sgstTotal, credit: 0 });
+        if (igstTotal > 0) jeLines.push({ accountId: inIgst.id, debit: igstTotal, credit: 0 });
+        if (roundOff !== 0) {
+          const roAcc = await ensureSystemAccount(businessId, '5050', 'Round Off Expense / Adjustment', 'expense', client);
+          jeLines.push({ accountId: roAcc.id, debit: roundOff > 0 ? roundOff : 0, credit: roundOff < 0 ? Math.abs(roundOff) : 0 });
+        }
+
+        const je = memoryStore.createJournalEntry({
+          businessId,
+          entryDate: docDate,
+          narration: `Purchase Bill ${docNo} clearing GRN ${grn.docNo}`,
+          sourceType: 'purchase_bill',
+          sourceId: newBill.id,
+          createdBy: user.id,
+          lines: jeLines,
+        });
+        newBill.entryId = je.id;
+        memoryStore.documents.push(newBill);
+        if (client) {
+          await insertJournalEntryRel(client, je);
+          await upsertDocumentRel(client, newBill);
+        }
+
+        grn.lines.forEach((l) => {
+          const matched = billLines.find((b) => b.sourceLineId === l.id || (!b.sourceLineId && b.itemId === l.itemId));
+          if (matched) l.fulfilledQty = (l.fulfilledQty || 0) + matched.qty;
+        });
+        grn.status = grn.lines.every((l) => (l.fulfilledQty || 0) >= l.qty) ? 'converted' : 'partially_converted';
+        grn.version += 1;
+        if (client) await upsertPurchaseDocRel(client, grn);
+
+        recordAuditLog({ businessId, userId: user.id, action: 'GRN_CONVERTED_TO_BILL', entity: 'documents', entityId: newBill.id, details: { grnNo: grn.docNo, billNo: docNo }, client });
+        return newBill;
+      })
+    );
+  } catch (err: any) {
+    if (err?.status) {
+      return c.json({ error: { code: err.code || 'GRN_BILL_ERROR', message: err.message } }, err.status);
     }
-
-    const je = memoryStore.createJournalEntry({
-      businessId,
-      entryDate: docDate,
-      narration: `Purchase Bill ${docNo} clearing GRN ${grn.docNo}`,
-      sourceType: 'purchase_bill',
-      sourceId: newBill.id,
-      createdBy: user.id,
-      lines: jeLines,
-    });
-    newBill.entryId = je.id;
-    memoryStore.documents.push(newBill);
-    if (client) {
-      await insertJournalEntryRel(client, je);
-      await upsertDocumentRel(client, newBill);
-    }
-
-    grn.lines.forEach((l) => {
-      const matched = billLines.find((b) => b.itemId === l.itemId);
-      if (matched) l.fulfilledQty = (l.fulfilledQty || 0) + matched.qty;
-    });
-    grn.status = grn.lines.every((l) => (l.fulfilledQty || 0) >= l.qty) ? 'converted' : 'partially_converted';
-    grn.version += 1;
-    if (client) await upsertPurchaseDocRel(client, grn);
-
-    recordAuditLog({ businessId, userId: user.id, action: 'GRN_CONVERTED_TO_BILL', entity: 'documents', entityId: newBill.id, details: { grnNo: grn.docNo, billNo: docNo }, client });
-    return newBill;
-    })
-  );
+    throw err;
+  }
 
   return c.json({ bill: createdBill, grn }, 201);
 });

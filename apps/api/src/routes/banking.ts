@@ -6,6 +6,7 @@ import { requirePermission } from '../middleware/permissions';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
 import { insertBankStatementLinesRel } from '../db-relational';
+import { withEntityLock } from '../enterprise-utils';
 
 const banking = new Hono<AppContext>();
 banking.use('/*', authMiddleware);
@@ -258,6 +259,12 @@ banking.post('/reconcile', requirePermission('banking', 'edit'), async (c) => {
     if (!ch) {
       return c.json({ error: { code: 'FORBIDDEN', message: 'Matched cheque does not belong to this business' } }, 403);
     }
+    if (ch.status !== 'cleared') {
+      return c.json({ error: { code: 'CHEQUE_NOT_CLEARED', message: 'Only cleared cheques can be reconciled against bank statements.' } }, 400);
+    }
+    if (ch.bankAccountId && ch.bankAccountId !== line.bankAccountId) {
+      return c.json({ error: { code: 'RECONCILIATION_MISMATCH', message: 'Cheque belongs to a different bank account' } }, 400);
+    }
     const dirOk =
       (ch.direction === 'received' && line.credit === ch.amount && line.debit === 0) ||
       (ch.direction === 'issued' && line.debit === ch.amount && line.credit === 0);
@@ -266,26 +273,64 @@ banking.post('/reconcile', requirePermission('banking', 'edit'), async (c) => {
     }
   }
 
-  await memoryStore.runAtomic(async (client) => {
-    line.status = body.status;
-    line.matchedEntryId = body.status === 'reconciled' ? (body.matchedEntryId || null) : null;
-    line.matchedPaymentId = body.status === 'reconciled' ? (body.matchedPaymentId || null) : null;
-    line.matchedChequeId = body.status === 'reconciled' ? (body.matchedChequeId || null) : null;
-    line.reconciledAt = body.status === 'reconciled' ? new Date().toISOString() : null;
+  try {
+    await withEntityLock(`bank_stmt:${line.id}`, () =>
+      memoryStore.runAtomic(async (client) => {
+        if (client) {
+          const lockRes = await client.query(`SELECT status FROM bank_statement_lines WHERE id = $1 FOR UPDATE`, [line.id]);
+          if (lockRes.rows[0]?.status === 'reconciled' && body.status === 'reconciled') {
+            throw Object.assign(new Error('Statement line is already reconciled; unmatch before re-linking.'), {
+              statusCode: 409,
+              code: 'ALREADY_RECONCILED',
+            });
+          }
+          if (body.status === 'reconciled') {
+            const dupRes = await client.query(
+              `SELECT id FROM bank_statement_lines
+               WHERE business_id = $1 AND status = 'reconciled' AND id <> $2 AND (
+                 ($3::uuid IS NOT NULL AND matched_entry_id = $3::uuid) OR
+                 ($4::uuid IS NOT NULL AND matched_payment_id = $4::uuid) OR
+                 ($5::uuid IS NOT NULL AND matched_cheque_id = $5::uuid)
+               ) LIMIT 1 FOR UPDATE`,
+              [line.businessId, line.id, body.matchedEntryId || null, body.matchedPaymentId || null, body.matchedChequeId || null]
+            );
+            if (dupRes.rows.length > 0) {
+              throw Object.assign(new Error('Referenced transaction is already reconciled to another statement line.'), {
+                statusCode: 409,
+                code: 'ALREADY_MATCHED',
+              });
+            }
+          }
+        }
+        line.status = body.status;
+        line.matchedEntryId = body.status === 'reconciled' ? (body.matchedEntryId || null) : null;
+        line.matchedPaymentId = body.status === 'reconciled' ? (body.matchedPaymentId || null) : null;
+        line.matchedChequeId = body.status === 'reconciled' ? (body.matchedChequeId || null) : null;
+        line.reconciledAt = body.status === 'reconciled' ? new Date().toISOString() : null;
 
-    if (client) {
-      await insertBankStatementLinesRel(client, [line]);
+        if (client) {
+          await insertBankStatementLinesRel(client, [line]);
+        }
+        recordAuditLog({
+          businessId: line.businessId,
+          userId: user.id,
+          action: 'RECONCILE_BANK_LINE',
+          entity: 'bank_statement_lines',
+          entityId: line.id,
+          details: { status: line.status, matchedEntryId: line.matchedEntryId },
+          client,
+        });
+      })
+    );
+  } catch (err: any) {
+    if (err?.statusCode) {
+      return c.json({ error: { code: err.code || 'RECONCILE_ERROR', message: err.message } }, err.statusCode);
     }
-    recordAuditLog({
-      businessId: line.businessId,
-      userId: user.id,
-      action: 'RECONCILE_BANK_LINE',
-      entity: 'bank_statement_lines',
-      entityId: line.id,
-      details: { status: line.status, matchedEntryId: line.matchedEntryId },
-      client,
-    });
-  });
+    if (err?.code === '23505') {
+      return c.json({ error: { code: 'ALREADY_MATCHED', message: 'Referenced transaction is already reconciled to another statement line.' } }, 409);
+    }
+    throw err;
+  }
 
   return c.json({ success: true, statement: line });
 });

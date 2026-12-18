@@ -42,6 +42,7 @@ import {
   resolveEffectivePrice,
   computeOrderTotals,
   ensureSystemAccount,
+  lockDocPostDependenciesRel,
 } from '../enterprise-utils';
 
 const salesOps = new Hono<AppContext>();
@@ -230,25 +231,53 @@ salesOps.post(
     if (!doc) return c.json({ error: { code: 'NOT_FOUND', message: 'Sales document not found' } }, 404);
     assertBranchAccess(c, doc.branchId);
     const businessId = doc.businessId;
+    if (doc.approvalStatus !== 'pending') {
+      return c.json({ error: { code: 'ALREADY_DECIDED', message: `Sales document is already ${doc.approvalStatus}` } }, 409);
+    }
     if (doc.createdBy && doc.createdBy === user.id && user.role !== 'super_admin' && user.role !== 'owner') {
       return c.json({ error: { code: 'SELF_APPROVAL_BLOCKED', message: 'Maker-checker rule prevents creator from approving own order' } }, 403);
     }
 
-    await memoryStore.runAtomic(async (client) => {
-      doc.approvalStatus = 'approved';
-      doc.approvedBy = user.id;
-      if (doc.status === 'pending_approval' || doc.status === 'draft') doc.status = 'open';
-      doc.version += 1;
-      if (client) await upsertSalesDocRel(client, doc);
+    const req = memoryStore.enterprise.approvalRequests.find((r) => r.entityId === doc.id && r.status === 'pending');
+    if (req && user.role !== 'super_admin' && req.decisions.some((d) => d.userId === user.id && d.decision === 'approved')) {
+      return c.json({ error: { code: 'DUPLICATE_APPROVER', message: 'Same user cannot approve multiple levels of this workflow' } }, 403);
+    }
 
-      const req = memoryStore.enterprise.approvalRequests.find((r) => r.entityId === doc.id && r.status === 'pending');
+    await memoryStore.runAtomic(async (client) => {
+      let fullyApproved = true;
       if (req) {
-        req.status = 'approved';
+        const rules = memoryStore.enterprise.approvalRules
+          .filter((r) => r.businessId === businessId && r.module === req.entityType && r.isActive && req.amount >= r.minAmount)
+          .sort((a, b) => a.level - b.level);
+        const maxLevel = rules.length > 0 ? Math.max(...rules.map((r) => r.level)) : 1;
         req.decisions.push({ level: req.currentLevel, userId: user.id, decision: 'approved', note: 'Approved', decidedAt: new Date().toISOString() });
+        if (req.currentLevel >= maxLevel) {
+          req.status = 'approved';
+          fullyApproved = true;
+        } else {
+          req.currentLevel += 1;
+          fullyApproved = false;
+        }
         if (client) await upsertApprovalRequestRel(client, req);
       }
 
-      recordAuditLog({ businessId, userId: user.id, action: 'SALES_DOC_APPROVED', entity: 'sales_documents', entityId: doc.id, details: { docNo: doc.docNo }, client });
+      if (fullyApproved) {
+        doc.approvalStatus = 'approved';
+        doc.approvedBy = user.id;
+        if (doc.status === 'pending_approval' || doc.status === 'draft') doc.status = 'open';
+      }
+      doc.version += 1;
+      if (client) await upsertSalesDocRel(client, doc);
+
+      recordAuditLog({
+        businessId,
+        userId: user.id,
+        action: fullyApproved ? 'SALES_DOC_APPROVED' : 'SALES_DOC_LEVEL_APPROVED',
+        entity: 'sales_documents',
+        entityId: doc.id,
+        details: { docNo: doc.docNo, fullyApproved, level: req?.currentLevel || 1 },
+        client,
+      });
     });
 
     return c.json({ document: doc });
@@ -373,7 +402,9 @@ salesOps.post(
       Array.isArray(body.lines) ? body.lines : undefined;
     const overrideCreditLimit = Boolean(body.overrideCreditLimit) && (user.role === 'owner' || user.role === 'super_admin');
 
-    const { createdInvoice, doc } = await withEntityLock(`sales_doc:${initialDoc.id}`, () =>
+    let result!: { createdInvoice: any; doc: any };
+    try {
+      result = await withEntityLock(`sales_doc:${initialDoc.id}`, () =>
       memoryStore.runAtomic(async (client) => {
         const doc = initialDoc;
         if (client) {
@@ -490,11 +521,23 @@ salesOps.post(
         const roundOff = Number(roRes.roundOff);
         const grandTotal = Number(roRes.finalTotal);
 
+        const effWhId = doc.warehouseId || getOrCreateDefaultWarehouse(businessId).id;
+        if (client) {
+          await lockDocPostDependenciesRel(client, {
+            businessId,
+            partyId: party.id,
+            docType: 'sales_invoice',
+            docDate,
+            warehouseId: effWhId,
+            lines: invoiceLines,
+          });
+        }
+
         if (party.blockOnCreditLimit && party.creditLimit && party.creditLimit > 0 && !overrideCreditLimit) {
-          const openReceivables = memoryStore.documents
-            .filter((d) => d.businessId === businessId && d.partyId === party.id && d.docType === 'sales_invoice' && d.status === 'posted')
-            .reduce((s, d) => s + Math.max(0, d.total - d.paidAmount), 0);
-          const projected = (party.openingBalance || 0) + openReceivables + grandTotal;
+          const openBalance = typeof (party as any)._dbOutstanding === 'number'
+            ? (party as any)._dbOutstanding
+            : memoryStore.getPartyOutstanding(businessId, party.id);
+          const projected = openBalance + grandTotal;
           if (projected > party.creditLimit) {
             throw Object.assign(
               new Error(`Credit limit exceeded for ${party.name}: limit ${party.creditLimit}, projected ${projected}`),
@@ -502,6 +545,8 @@ salesOps.post(
             );
           }
         }
+        delete (party as any)._dbOutstanding;
+        delete (party as any)._dbHasOverdue;
 
         const fy = memoryStore.getCompanyFinancialYear(businessId, docDate);
         const seqNo = client ? await allocateNextDocNoRel(client, businessId, 'sales_invoice', fy) : 0;
@@ -563,17 +608,78 @@ salesOps.post(
         const wh = memoryStore.warehouses.find((w) => w.id === newInv.warehouseId) || getOrCreateDefaultWarehouse(businessId);
         if (client) await upsertWarehouseRel(client, wh);
 
+        // ERP-009 & ERP-010: Validate item, warehouse, and allocated batch stock under locks before deducting
+        const activeOrderReservations = memoryStore.enterprise.stockReservations.filter(
+          (r) => r.orderId === doc.id && r.status === 'active'
+        );
+        if (!stockAlreadyDeductedByChallan) {
+          const demandByItem = new Map<string, number>();
+          for (const l of invoiceLines) {
+            const dQty = Number(l.qty || 0) + Number(l.freeQty || 0);
+            if (!l.itemId || dQty <= 0) continue;
+            const it = memoryStore.items.find((i) => i.id === l.itemId && i.businessId === businessId);
+            if (it && it.trackStock) {
+              demandByItem.set(it.id, (demandByItem.get(it.id) || 0) + dQty);
+            }
+          }
+          const batchIds = Array.from(
+            new Set(activeOrderReservations.map((r) => r.batchId).filter((bId): bId is string => Boolean(bId)))
+          ).sort();
+          if (client && batchIds.length > 0) {
+            const bLockRes = await client.query(
+              `SELECT id, qty, reserved_qty FROM item_batches WHERE business_id = $1 AND id = ANY($2::uuid[]) ORDER BY id FOR UPDATE`,
+              [businessId, batchIds]
+            );
+            for (const row of bLockRes.rows) {
+              const b = memoryStore.enterprise.itemBatches.find((bat) => bat.id === row.id);
+              if (b) {
+                b.qty = Number(row.qty || 0);
+                b.reservedQty = Number(row.reserved_qty || 0);
+              }
+            }
+          }
+          if (!body.allowNegativeStock) {
+            const defWh = getOrCreateDefaultWarehouse(businessId);
+            for (const [itemId, needed] of demandByItem.entries()) {
+              const it = memoryStore.items.find((i) => i.id === itemId && i.businessId === businessId)!;
+              const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === itemId && s.warehouseId === wh.id);
+              const whAvail = iws ? Number(iws.qty || 0) : (wh.id === defWh.id ? Number(it.stockQty || 0) : 0);
+              if (Number(it.stockQty || 0) < needed || whAvail < needed) {
+                throw Object.assign(
+                  new Error(`Insufficient stock for ${it.name}: available ${Math.min(Number(it.stockQty || 0), whAvail)}, requested ${needed}`),
+                  { status: 400, code: 'INSUFFICIENT_STOCK' }
+                );
+              }
+            }
+            for (const res of activeOrderReservations) {
+              if (!res.batchId) continue;
+              const adj = lineAdjustments.find((a) => a.itemId === res.itemId);
+              const billed = adj ? adj.qtyBilled + adj.freeQtyAllocated : 0;
+              if (billed <= 0) continue;
+              const batch = memoryStore.enterprise.itemBatches.find((b) => b.id === res.batchId && b.businessId === businessId);
+              if (batch && Number(batch.qty || 0) < billed) {
+                throw Object.assign(
+                  new Error(`Insufficient batch stock (${batch.batchNo}): available ${batch.qty}, requested ${billed}`),
+                  { status: 400, code: 'INSUFFICIENT_STOCK' }
+                );
+              }
+            }
+          }
+        }
+
         const newStockMovements: any[] = [];
         if (!stockAlreadyDeductedByChallan) {
           for (const l of invoiceLines) {
             const item = memoryStore.items.find((i) => i.id === l.itemId && i.businessId === businessId);
             const dispatchQty = Number(l.qty || 0) + Number(l.freeQty || 0);
             if (item && item.trackStock && dispatchQty > 0) {
-              item.stockQty = Number(((item.stockQty || 0) - dispatchQty).toFixed(4));
+              const prevItemQty = Number(item.stockQty || 0);
+              item.stockQty = Number((prevItemQty - dispatchQty).toFixed(4));
               if (client) await upsertItemRel(client, item);
               let iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === item.id && s.warehouseId === wh.id);
+              const defWh = getOrCreateDefaultWarehouse(businessId);
               if (!iws) {
-                iws = { businessId, itemId: item.id, warehouseId: wh.id, qty: 0 };
+                iws = { businessId, itemId: item.id, warehouseId: wh.id, qty: wh.id === defWh.id ? prevItemQty : 0 };
                 memoryStore.itemWarehouseStock.push(iws);
               }
               iws.qty = Number((iws.qty - dispatchQty).toFixed(4));
@@ -665,8 +771,14 @@ salesOps.post(
         return { createdInvoice: newInv, doc };
       })
     );
+    } catch (err: any) {
+      if (err?.status) {
+        return c.json({ error: { code: err.code || 'CONVERSION_FAILED', message: err.message } }, err.status);
+      }
+      throw err;
+    }
 
-    return c.json({ invoice: createdInvoice, sourceOrder: doc }, 201);
+    return c.json({ invoice: result.createdInvoice, sourceOrder: result.doc }, 201);
   }
 );
 

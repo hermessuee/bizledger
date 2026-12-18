@@ -598,6 +598,7 @@ export class MemoryStore {
     narration?: string | null;
     sourceType?: string | null;
     sourceId?: string | null;
+    reversalOf?: string | null;
     createdBy?: string | null;
     lines: Array<{
       accountId: string;
@@ -636,6 +637,7 @@ export class MemoryStore {
       narration: entry.narration,
       sourceType: entry.sourceType,
       sourceId: entry.sourceId,
+      reversalOf: entry.reversalOf ?? null,
       isVoid: false,
       createdBy: entry.createdBy,
       createdAt: new Date().toISOString(),
@@ -680,12 +682,14 @@ export class MemoryStore {
     return wh;
   }
 
-  adjustWarehouseStock(businessId: string, itemId: string, warehouseId: string, delta: number) {
+  adjustWarehouseStock(businessId: string, itemId: string, warehouseId: string, delta: number, initialDefaultQty?: number) {
     let row = this.itemWarehouseStock.find((s) => s.itemId === itemId && s.warehouseId === warehouseId);
     if (!row) {
       const item = this.items.find((i) => i.id === itemId);
       const defWh = this.getDefaultWarehouse(businessId);
-      const initialQty = warehouseId === defWh.id ? Number(item?.stockQty || 0) : 0;
+      const initialQty = warehouseId === defWh.id
+        ? (initialDefaultQty !== undefined ? initialDefaultQty : Number(item?.stockQty || 0))
+        : 0;
       row = { businessId, itemId, warehouseId, qty: initialQty };
       this.itemWarehouseStock.push(row);
     }
@@ -822,6 +826,8 @@ export class MemoryStore {
         }
       }
 
+      if (!item.trackStock) continue;
+
       const delta = Number((qty * cfg.sign).toFixed(3));
       const newBal = Number((prevQty + delta).toFixed(3));
       item.stockQty = newBal;
@@ -829,7 +835,7 @@ export class MemoryStore {
       if (!updatedItems.some((u) => u.id === item!.id)) {
         updatedItems.push(item);
       }
-      this.adjustWarehouseStock(doc.businessId, item.id, targetWhId, delta);
+      this.adjustWarehouseStock(doc.businessId, item.id, targetWhId, delta, prevQty);
 
       const mv: StockMovement = {
         id: crypto.randomUUID(),
@@ -858,16 +864,22 @@ export class MemoryStore {
   // Reverse net unreversed stock movements when a posted document is voided
   reverseDocumentStockMovements(
     doc: any,
-    userId?: string | null
+    userId?: string | null,
+    options?: { allowNegativeStock?: boolean; docMovements?: StockMovement[] }
   ): { movements: StockMovement[]; updatedItems: Item[] } {
     const movements: StockMovement[] = [];
     const updatedItems: Item[] = [];
     const defaultWhId = doc.warehouseId || this.getDefaultWarehouse(doc.businessId).id;
+    const defWhId = this.getDefaultWarehouse(doc.businessId).id;
 
     // Aggregate net qtyDelta per (itemId, warehouseId) across all movements on this doc
     // so editing a posted document (void + re-post) and voiding later never double-reverses prior movements.
+    const sourceMovements = options?.docMovements && options.docMovements.length > 0
+      ? options.docMovements
+      : this.stockMovements.filter((m) => m.documentId === doc.id);
+
     const netByKey = new Map<string, { itemId: string; warehouseId: string; netDelta: number; unitCost: number; documentLineId?: string | null }>();
-    for (const m of this.stockMovements) {
+    for (const m of sourceMovements) {
       if (m.documentId !== doc.id) continue;
       const whId = m.warehouseId || defaultWhId;
       const k = `${m.itemId}::${whId}`;
@@ -886,19 +898,54 @@ export class MemoryStore {
       }
     }
 
+    // ERP-016: Validate before mutating that reversing inbound documents won't push already-consumed stock negative
+    if (!options?.allowNegativeStock) {
+      for (const entry of netByKey.values()) {
+        if (Math.abs(entry.netDelta) < 0.0001) continue;
+        const revDelta = Number((-entry.netDelta).toFixed(3));
+        if (revDelta >= 0) continue;
+        const item = this.items.find((i) => i.id === entry.itemId && i.businessId === doc.businessId);
+        if (!item || !item.trackStock) continue;
+        const prevQty = Number(item.stockQty) || 0;
+        const newBal = Number((prevQty + revDelta).toFixed(3));
+        const iws = this.itemWarehouseStock.find((s) => s.itemId === item.id && s.warehouseId === entry.warehouseId);
+        const whAvail = iws ? Number(iws.qty || 0) : (entry.warehouseId === defWhId ? prevQty : 0);
+        const whAfter = Number((whAvail + revDelta).toFixed(3));
+        if (newBal < 0 || whAfter < 0) {
+          throw Object.assign(
+            new Error(`Cannot void ${doc.docType} #${doc.docNo}: ${item.name} stock (${Math.min(prevQty, whAvail)}) has already been consumed/sold.`),
+            { status: 400, code: 'INSUFFICIENT_STOCK' }
+          );
+        }
+      }
+    }
+
     for (const entry of netByKey.values()) {
       if (Math.abs(entry.netDelta) < 0.0001) continue;
       const item = this.items.find((i) => i.id === entry.itemId && i.businessId === doc.businessId);
-      if (!item) continue;
+      if (!item || !item.trackStock) continue;
 
+      const prevQty = Number(item.stockQty) || 0;
       const revDelta = Number((-entry.netDelta).toFixed(3));
-      const newBal = Number(((Number(item.stockQty) || 0) + revDelta).toFixed(3));
+      const newBal = Number((prevQty + revDelta).toFixed(3));
+
+      // ERP-015: Recompute weighted-average inventory cost when voiding an inbound purchase bill
+      if (doc.docType === 'purchase_bill' && revDelta < 0) {
+        if (newBal > 0) {
+          const curVal = Math.max(0, prevQty) * Number(item.avgCost ?? item.purchasePrice ?? 0);
+          const revVal = Math.abs(revDelta) * Number(entry.unitCost || 0);
+          item.avgCost = Math.max(0, Math.round((curVal - revVal) / newBal));
+        } else {
+          item.avgCost = Number(item.purchasePrice || entry.unitCost || 0);
+        }
+      }
+
       item.stockQty = newBal;
       item.version = (item.version || 1) + 1;
       if (!updatedItems.some((u) => u.id === item.id)) {
         updatedItems.push(item);
       }
-      this.adjustWarehouseStock(doc.businessId, item.id, entry.warehouseId, revDelta);
+      this.adjustWarehouseStock(doc.businessId, item.id, entry.warehouseId, revDelta, prevQty);
 
       const mv: StockMovement = {
         id: crypto.randomUUID(),
@@ -942,7 +989,10 @@ export class MemoryStore {
       const customer = this.parties.find((p) => p.id === doc.partyId && p.businessId === doc.businessId);
       if (customer) {
         if (customer.creditLimit && customer.creditLimit > 0) {
-          const currentOutstanding = this.getPartyOutstanding(doc.businessId, customer.id);
+          const dbOut = (customer as any)._dbOutstanding;
+          const currentOutstanding = typeof dbOut === 'number'
+            ? dbOut
+            : this.getPartyOutstanding(doc.businessId, customer.id);
           if (currentOutstanding + doc.total > customer.creditLimit) {
             const err: any = new Error(
               `Credit limit exceeded for ${customer.name}: Limit ₹${(customer.creditLimit / 100).toFixed(2)}, Projected Balance ₹${((currentOutstanding + doc.total) / 100).toFixed(2)}`
@@ -953,7 +1003,10 @@ export class MemoryStore {
           }
         }
         if (customer.blockOnCreditLimit) {
-          const hasOverdue = this.documents.some(
+          const dbOverdue = (customer as any)._dbHasOverdue;
+          const hasOverdue = typeof dbOverdue === 'boolean'
+            ? dbOverdue
+            : this.documents.some(
             (d) =>
               d.businessId === doc.businessId &&
               d.partyId === customer.id &&
@@ -972,6 +1025,8 @@ export class MemoryStore {
             throw err;
           }
         }
+        delete (customer as any)._dbOutstanding;
+        delete (customer as any)._dbHasOverdue;
       }
     }
 
@@ -1109,11 +1164,20 @@ export class MemoryStore {
   }
 
   // Void document cleanly: preserves original journal entry & posts contra reversal entry (net 0) + reverses stock
-  voidDocument(docId: string, userId?: string) {
+  voidDocument(
+    docId: string,
+    userId?: string,
+    options?: { allowNegativeStock?: boolean; docMovements?: StockMovement[] }
+  ) {
     const doc = this.documents.find((d) => d.id === docId);
     if (!doc || doc.status === 'void') return { doc, reversalEntry: null, stockReversals: [] as StockMovement[], updatedItems: [] as Item[] };
 
     const wasPosted = doc.status === 'posted';
+    // Run stock reversal (and ERP-016 negative stock guard) BEFORE mutating doc.status or appending GL reversal
+    const { movements: stockReversals, updatedItems } = wasPosted
+      ? this.reverseDocumentStockMovements(doc, userId, options)
+      : { movements: [], updatedItems: [] };
+
     doc.status = 'void';
     doc.voidedAt = new Date().toISOString();
     doc.version = (doc.version || 1) + 1;
@@ -1134,20 +1198,16 @@ export class MemoryStore {
           narration: `Reversal of voided ${doc.docType} #${doc.docNo}`,
           sourceType: doc.docType,
           sourceId: doc.id,
+          reversalOf: origEntry.id,
           createdBy: userId || null,
           lines: reversalLines,
         });
-        reversalEntry.reversalOf = origEntry.id;
         origEntry.isReversed = true;
         origEntry.reversedByEntryId = reversalEntry.id;
         origEntry.voidedAt = doc.voidedAt;
         doc.reversalEntryId = reversalEntry.id;
       }
     }
-
-    const { movements: stockReversals, updatedItems } = wasPosted
-      ? this.reverseDocumentStockMovements(doc, userId)
-      : { movements: [], updatedItems: [] };
 
     return { doc, reversalEntry, stockReversals, updatedItems };
   }
