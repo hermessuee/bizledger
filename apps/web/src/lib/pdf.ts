@@ -1196,195 +1196,219 @@ export interface PnlPdfData {
     stateCode?: string;
   };
   pnl: {
-    incomeRows: Array<{ id: string; name: string; amount: number }>;
-    expenseRows: Array<{ id: string; name: string; amount: number }>;
+    fromDate?: string | null;
+    toDate?: string | null;
+    incomeRows: Array<{ id: string; code?: string; name: string; amount: number }>;
+    expenseRows: Array<{ id: string; code?: string; name: string; amount: number }>;
     totalIncome: number;
     totalExpense: number;
     netProfit: number;
+    detailedEntries?: Array<{
+      date: string;
+      voucherNo: string;
+      sourceType: string;
+      accountCode: string;
+      accountName: string;
+      accountType: 'income' | 'expense';
+      partyOrCategory: string;
+      narration: string;
+      debit: number;
+      credit: number;
+      runningBalance: number;
+    }>;
   };
 }
 
 export function downloadPnlPdf(data: PnlPdfData) {
-  const doc = new jsPDF({ unit: 'pt', format: 'a4', orientation: 'portrait' });
+  const doc = new jsPDF({ unit: 'pt', format: 'a4', orientation: 'landscape' });
   const { business, pnl } = data;
+  const entries = pnl.detailedEntries || [];
 
-  // Header Banner (Slate-900)
+  // 1. Header Banner (Slate-900, matching Detailed Trading & Entries)
   doc.setFillColor(15, 23, 42);
-  doc.rect(0, 0, 595, 68, 'F');
+  doc.rect(0, 0, 842, 68, 'F');
 
-  // Business Name
   doc.setTextColor(255, 255, 255);
-  doc.setFontSize(15);
+  doc.setFontSize(16);
   doc.setFont('helvetica', 'bold');
   const bizName = (business.name || 'DISTRIBUTOR FIRM').toUpperCase();
   doc.text(bizName, 25, 28);
 
-  // Address & GSTIN
   doc.setFontSize(8.5);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(226, 232, 240);
   const bizInfo = `GSTIN: ${business.gstin || 'Unregistered'} | State: ${business.stateCode || '32'} - Kerala | Address: ${business.address || 'Kerala'}`;
-  doc.text(bizInfo.substring(0, 80), 25, 45);
+  doc.text(bizInfo.substring(0, 105), 25, 45);
 
-  // Report Title
   doc.setTextColor(255, 255, 255);
-  doc.setFontSize(12);
+  doc.setFontSize(13);
   doc.setFont('helvetica', 'bold');
-  doc.text('PROFIT & LOSS STATEMENT', 380, 28);
+  doc.text('PROFIT & LOSS — SUMMARY & DETAILED', 500, 28);
 
-  // Subtitle / Date
   doc.setFontSize(8.5);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(226, 232, 240);
   const todayStr = new Date().toLocaleDateString('en-GB');
-  doc.text(`Financial Summary | As on ${todayStr}`, 380, 45);
+  const periodStr = `Period: ${pnl.fromDate || 'All Time'} to ${pnl.toDate || 'Present'} | Entries: ${entries.length}`;
+  doc.text(periodStr, 500, 45);
 
-  // KPI Summary Cards
-  const cardY = 78;
-  const cardH = 46;
+  // 2. KPI Summary Cards
+  const cardY = 76;
+  const cardH = 44;
 
-  // Card 1: Total Revenue (Emerald)
   doc.setFillColor(255, 255, 255);
   doc.setDrawColor(203, 213, 225);
   doc.setLineWidth(1);
-  doc.roundedRect(25, cardY, 170, cardH, 3, 3, 'FD');
-  doc.setFillColor(16, 185, 129); // emerald-500
-  doc.rect(25, cardY, 170, 3, 'F');
+  doc.roundedRect(25, cardY, 255, cardH, 3, 3, 'FD');
+  doc.setFillColor(16, 185, 129);
+  doc.rect(25, cardY, 255, 3, 'F');
   doc.setTextColor(71, 85, 105);
   doc.setFontSize(7.5);
   doc.setFont('helvetica', 'bold');
-  doc.text('TOTAL REVENUE / INCOME', 35, cardY + 16);
+  doc.text('TOTAL INCOME / REVENUE (CREDIT)', 35, cardY + 16);
   doc.setTextColor(5, 150, 105);
   doc.setFontSize(12);
-  doc.setFont('helvetica', 'bold');
-  doc.text(`Rs. ${formatPaise(pnl.totalIncome)}`, 35, cardY + 35);
+  doc.text(`Rs. ${formatPaise(pnl.totalIncome)}`, 35, cardY + 34);
 
-  // Card 2: Total Expenses (Red)
   doc.setFillColor(255, 255, 255);
-  doc.roundedRect(212, cardY, 170, cardH, 3, 3, 'FD');
-  doc.setFillColor(239, 68, 68); // red-500
-  doc.rect(212, cardY, 170, 3, 'F');
+  doc.roundedRect(293, cardY, 255, cardH, 3, 3, 'FD');
+  doc.setFillColor(220, 38, 38);
+  doc.rect(293, cardY, 255, 3, 'F');
   doc.setTextColor(71, 85, 105);
   doc.setFontSize(7.5);
   doc.setFont('helvetica', 'bold');
-  doc.text('TOTAL EXPENSES & PURCHASES', 222, cardY + 16);
+  doc.text('TOTAL EXPENSES & PURCHASES (DEBIT)', 303, cardY + 16);
   doc.setTextColor(220, 38, 38);
   doc.setFontSize(12);
-  doc.setFont('helvetica', 'bold');
-  doc.text(`Rs. ${formatPaise(pnl.totalExpense)}`, 222, cardY + 35);
+  doc.text(`Rs. ${formatPaise(pnl.totalExpense)}`, 303, cardY + 34);
 
-  // Card 3: Net Profit (Blue / Violet)
   const isProfit = pnl.netProfit >= 0;
   doc.setFillColor(255, 255, 255);
-  doc.roundedRect(400, cardY, 170, cardH, 3, 3, 'FD');
+  doc.roundedRect(561, cardY, 256, cardH, 3, 3, 'FD');
   doc.setFillColor(isProfit ? 37 : 220, isProfit ? 99 : 38, isProfit ? 235 : 38);
-  doc.rect(400, cardY, 170, 3, 'F');
+  doc.rect(561, cardY, 256, 3, 'F');
   doc.setTextColor(71, 85, 105);
   doc.setFontSize(7.5);
   doc.setFont('helvetica', 'bold');
-  doc.text(isProfit ? 'NET TRADING PROFIT' : 'NET DEFICIT (LOSS)', 410, cardY + 16);
+  doc.text(isProfit ? 'NET PROFIT (INCOME - EXPENSES)' : 'NET DEFICIT (LOSS)', 571, cardY + 16);
   doc.setTextColor(isProfit ? 29 : 185, isProfit ? 78 : 28, isProfit ? 216 : 28);
   doc.setFontSize(12);
-  doc.setFont('helvetica', 'bold');
-  doc.text(`Rs. ${formatPaise(Math.abs(pnl.netProfit))}${!isProfit ? ' (Loss)' : ''}`, 410, cardY + 35);
+  doc.text(`Rs. ${formatPaise(Math.abs(pnl.netProfit))}${!isProfit ? ' (Loss)' : ''}`, 571, cardY + 34);
 
-  // Table 1: Revenue / Income Breakdown
-  const incomeRows = pnl.incomeRows.map((r, idx) => [
-    idx + 1,
-    r.name,
-    formatPaise(r.amount),
-  ]);
+  // 3. Summary Tables (Side-by-side: Income Left | Expenses Right)
+  const summaryStartY = cardY + cardH + 12;
+  const incomeBody = pnl.incomeRows.map((r, idx) => [idx + 1, `${r.code ? r.code + ' - ' : ''}${r.name}`, formatPaise(r.amount)]);
+  const expenseBody = pnl.expenseRows.map((r, idx) => [idx + 1, `${r.code ? r.code + ' - ' : ''}${r.name}`, formatPaise(r.amount)]);
 
   autoTable(doc, {
-    startY: cardY + cardH + 12,
-    head: [['#', 'Income / Revenue Account', 'Amount (INR)']],
-    body: incomeRows.length > 0 ? incomeRows : [['-', 'No revenue entries recorded', '0.00']],
+    startY: summaryStartY,
+    head: [['#', 'Income / Revenue Account (Summary)', 'Amount (Rs)']],
+    body: incomeBody.length > 0 ? incomeBody : [['-', 'No income entries recorded', '0.00']],
     theme: 'grid',
-    styles: {
-      fontSize: 8,
-      cellPadding: 4.5,
-      textColor: [15, 23, 42],
-      lineColor: [203, 213, 225],
-      lineWidth: 0.5,
-    },
-    headStyles: {
-      fillColor: [5, 150, 105], // emerald-600
-      textColor: [255, 255, 255],
-      fontStyle: 'bold',
-      fontSize: 8.5,
-    },
-    columnStyles: {
-      0: { cellWidth: 30, halign: 'center' },
-      1: { cellWidth: 380, halign: 'left' },
-      2: { cellWidth: 135, halign: 'right', fontStyle: 'bold' },
-    },
-    foot: [
-      [
-        { content: 'TOTAL INCOME / REVENUE', colSpan: 2, styles: { halign: 'right', fontStyle: 'bold', fillColor: [209, 250, 229] } },
-        { content: `Rs. ${formatPaise(pnl.totalIncome)}`, styles: { halign: 'right', fontStyle: 'bold', textColor: [5, 150, 105], fillColor: [209, 250, 229] } },
-      ],
-    ],
-    margin: { left: 25, right: 25 },
+    styles: { fontSize: 7.5, cellPadding: 3.5, textColor: [15, 23, 42], lineColor: [203, 213, 225], lineWidth: 0.5 },
+    headStyles: { fillColor: [5, 150, 105], textColor: [255, 255, 255], fontStyle: 'bold', fontSize: 8 },
+    columnStyles: { 0: { cellWidth: 26, halign: 'center' }, 1: { cellWidth: 264, halign: 'left' }, 2: { cellWidth: 100, halign: 'right', fontStyle: 'bold' } },
+    foot: [[
+      { content: 'TOTAL INCOME', colSpan: 2, styles: { halign: 'right', fontStyle: 'bold', fillColor: [209, 250, 229] } },
+      { content: `Rs. ${formatPaise(pnl.totalIncome)}`, styles: { halign: 'right', fontStyle: 'bold', textColor: [5, 150, 105], fillColor: [209, 250, 229] } },
+    ]],
+    margin: { left: 25, right: 427 },
   });
-
-  const afterIncomeY = (doc as any).lastAutoTable?.finalY || 240;
-
-  // Table 2: Expenses & Purchases Breakdown
-  const expenseRows = pnl.expenseRows.map((r, idx) => [
-    idx + 1,
-    r.name,
-    formatPaise(r.amount),
-  ]);
+  const afterIncY = (doc as any).lastAutoTable?.finalY || summaryStartY + 60;
 
   autoTable(doc, {
-    startY: afterIncomeY + 12,
-    head: [['#', 'Expenses & Purchases Account', 'Amount (INR)']],
-    body: expenseRows.length > 0 ? expenseRows : [['-', 'No expense entries recorded', '0.00']],
+    startY: summaryStartY,
+    head: [['#', 'Expenses & Purchases Account (Summary)', 'Amount (Rs)']],
+    body: expenseBody.length > 0 ? expenseBody : [['-', 'No expense entries recorded', '0.00']],
     theme: 'grid',
-    styles: {
-      fontSize: 8,
-      cellPadding: 4.5,
-      textColor: [15, 23, 42],
-      lineColor: [203, 213, 225],
-      lineWidth: 0.5,
-    },
-    headStyles: {
-      fillColor: [220, 38, 38], // red-600
-      textColor: [255, 255, 255],
-      fontStyle: 'bold',
-      fontSize: 8.5,
-    },
-    columnStyles: {
-      0: { cellWidth: 30, halign: 'center' },
-      1: { cellWidth: 380, halign: 'left' },
-      2: { cellWidth: 135, halign: 'right', fontStyle: 'bold' },
-    },
-    foot: [
-      [
-        { content: 'TOTAL EXPENSES & PURCHASES', colSpan: 2, styles: { halign: 'right', fontStyle: 'bold', fillColor: [254, 226, 226] } },
-        { content: `Rs. ${formatPaise(pnl.totalExpense)}`, styles: { halign: 'right', fontStyle: 'bold', textColor: [220, 38, 38], fillColor: [254, 226, 226] } },
-      ],
-    ],
-    margin: { left: 25, right: 25 },
+    styles: { fontSize: 7.5, cellPadding: 3.5, textColor: [15, 23, 42], lineColor: [203, 213, 225], lineWidth: 0.5 },
+    headStyles: { fillColor: [220, 38, 38], textColor: [255, 255, 255], fontStyle: 'bold', fontSize: 8 },
+    columnStyles: { 0: { cellWidth: 26, halign: 'center' }, 1: { cellWidth: 264, halign: 'left' }, 2: { cellWidth: 100, halign: 'right', fontStyle: 'bold' } },
+    foot: [[
+      { content: 'TOTAL EXPENSES & PURCHASES', colSpan: 2, styles: { halign: 'right', fontStyle: 'bold', fillColor: [254, 226, 226] } },
+      { content: `Rs. ${formatPaise(pnl.totalExpense)}`, styles: { halign: 'right', fontStyle: 'bold', textColor: [220, 38, 38], fillColor: [254, 226, 226] } },
+    ]],
+    margin: { left: 427, right: 25 },
   });
+  const afterExpY = (doc as any).lastAutoTable?.finalY || summaryStartY + 60;
+  const afterSummaryY = Math.max(afterIncY, afterExpY);
 
-  const finalY = (doc as any).lastAutoTable?.finalY || 380;
-
-  // Bottom Net Profit Summary Box
+  // Net Profit Highlight Bar
   doc.setFillColor(isProfit ? 238 : 254, isProfit ? 242 : 242, isProfit ? 255 : 242);
   doc.setDrawColor(isProfit ? 199 : 254, isProfit ? 210 : 202, isProfit ? 254 : 202);
-  doc.roundedRect(25, finalY + 14, 545, 36, 4, 4, 'FD');
-
-  doc.setFontSize(10);
+  doc.roundedRect(25, afterSummaryY + 8, 792, 26, 3, 3, 'FD');
+  doc.setFontSize(9);
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(isProfit ? 30 : 185, isProfit ? 58 : 28, isProfit ? 138 : 28);
-  doc.text('NET PROFIT / (LOSS) FOR THE FINANCIAL PERIOD:', 40, finalY + 36);
+  doc.text('NET PROFIT / (LOSS) FOR THE PERIOD:', 38, afterSummaryY + 24);
+  doc.setFontSize(11);
+  doc.text(`Rs. ${formatPaise(pnl.netProfit)}`, 805, afterSummaryY + 24, { align: 'right' });
 
-  doc.setFontSize(14);
-  doc.text(`Rs. ${formatPaise(pnl.netProfit)}`, 550, finalY + 36, { align: 'right' });
+  // 4. Detailed Section (matching Detailed Trading & Entries grid format, including expenses)
+  const detailStartY = afterSummaryY + 46;
+  doc.setFontSize(9.5);
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(15, 23, 42);
+  doc.text('DETAILED PROFIT & LOSS ENTRIES (INCOME, PURCHASES, EXPENSE CLAIMS & JOURNALS)', 25, detailStartY);
+
+  const totalDebitAll = entries.reduce((s, e) => s + Number(e.debit || 0), 0);
+  const totalCreditAll = entries.reduce((s, e) => s + Number(e.credit || 0), 0);
+  const detailRows = entries.map((e, idx) => [
+    idx + 1,
+    e.date,
+    e.voucherNo,
+    e.sourceType,
+    `${e.accountCode} - ${e.accountName}`,
+    e.partyOrCategory || '-',
+    e.narration || '-',
+    e.debit > 0 ? formatPaise(e.debit) : '-',
+    e.credit > 0 ? formatPaise(e.credit) : '-',
+    formatPaise(e.runningBalance),
+  ]);
+
+  autoTable(doc, {
+    startY: detailStartY + 6,
+    head: [['#', 'Date', 'Voucher / Doc #', 'Type', 'Account', 'Party / Category', 'Description / Narration', 'Debit (Rs)', 'Credit (Rs)', 'Net Bal (Rs)']],
+    body: detailRows.length > 0 ? detailRows : [['-', '-', '-', '-', '-', '-', 'No income or expense entries in selected period', '-', '-', '0.00']],
+    theme: 'grid',
+    styles: {
+      fontSize: 7,
+      cellPadding: 3,
+      textColor: [15, 23, 42],
+      lineColor: [203, 213, 225],
+      lineWidth: 0.5,
+      overflow: 'linebreak',
+      valign: 'middle',
+    },
+    headStyles: {
+      fillColor: [15, 23, 42],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 7.2,
+    },
+    columnStyles: {
+      0: { cellWidth: 22, halign: 'center' },
+      1: { cellWidth: 52, halign: 'center' },
+      2: { cellWidth: 74, halign: 'left' },
+      3: { cellWidth: 64, halign: 'left' },
+      4: { cellWidth: 112, halign: 'left' },
+      5: { cellWidth: 88, halign: 'left' },
+      6: { cellWidth: 170, halign: 'left' },
+      7: { cellWidth: 70, halign: 'right' },
+      8: { cellWidth: 70, halign: 'right' },
+      9: { cellWidth: 70, halign: 'right', fontStyle: 'bold' },
+    },
+    foot: [[
+      { content: 'TOTALS', colSpan: 7, styles: { halign: 'right', fontStyle: 'bold', fillColor: [241, 245, 249] } },
+      { content: formatPaise(totalDebitAll), styles: { halign: 'right', fontStyle: 'bold', textColor: [180, 83, 9], fillColor: [241, 245, 249] } },
+      { content: formatPaise(totalCreditAll), styles: { halign: 'right', fontStyle: 'bold', textColor: [5, 150, 105], fillColor: [241, 245, 249] } },
+      { content: formatPaise(pnl.netProfit), styles: { halign: 'right', fontStyle: 'bold', textColor: isProfit ? [29, 78, 216] : [185, 28, 28], fillColor: [241, 245, 249] } },
+    ]],
+    margin: { left: 25, right: 25 },
+  });
 
   const safeBiz = (business.name || 'Distributor').replace(/[^a-zA-Z0-9]/g, '_');
-  doc.save(`Profit_and_Loss_Report_${safeBiz}_${todayStr.replace(/\//g, '')}.pdf`);
+  doc.save(`Profit_and_Loss_Detailed_${safeBiz}_${todayStr.replace(/\//g, '')}.pdf`);
 }
 
 // ---------------------------------------------------------------------------

@@ -67,6 +67,26 @@ export default function ReportsPage() {
   const [detailedData, setDetailedData] = useState<any>(null);
   const [loadingDetailed, setLoadingDetailed] = useState(false);
   const [businessesList, setBusinessesList] = useState<any[]>([]);
+  const [pnlFilters, setPnlFilters] = useState({ fromDate: '', toDate: '', type: 'all' });
+  const [loadingPnl, setLoadingPnl] = useState(false);
+
+  const fetchPnlReport = async (override?: { fromDate?: string; toDate?: string }) => {
+    setLoadingPnl(true);
+    try {
+      const fFrom = override?.fromDate !== undefined ? override.fromDate : pnlFilters.fromDate;
+      const fTo = override?.toDate !== undefined ? override.toDate : pnlFilters.toDate;
+      const params = new URLSearchParams();
+      if (fFrom) params.set('fromDate', fFrom);
+      if (fTo) params.set('toDate', fTo);
+      const qs = params.toString();
+      const res = await api.get(`/api/v1/reports/profit-loss${qs ? `?${qs}` : ''}`);
+      setPnlData(res);
+    } catch (err) {
+      console.error('Failed to load P&L report:', err);
+    } finally {
+      setLoadingPnl(false);
+    }
+  };
 
   // Product Sale Report (PSR) State
   const [psrData, setPsrData] = useState<any>(null);
@@ -1050,7 +1070,7 @@ export default function ReportsPage() {
     const ExcelJSModule = await import('exceljs');
     const ExcelJS = ExcelJSModule.default || ExcelJSModule;
     const wb = new ExcelJS.Workbook();
-    const ws = wb.addWorksheet('Profit & Loss', { views: [{ showGridLines: true }] });
+    const ws = wb.addWorksheet('Summary', { views: [{ showGridLines: true }] });
 
     const thinBorder = {
       top: { style: 'thin' as const, color: { argb: 'FF94A3B8' } },
@@ -1067,8 +1087,9 @@ export default function ReportsPage() {
     const addr = dist?.address || business?.address || 'Kerala';
     const now = new Date();
     const genTimeStr = `${now.toLocaleDateString('en-GB')}, ${now.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true }).toLowerCase()}`;
+    const periodLabel = `${pnlData.fromDate || 'All Time'} to ${pnlData.toDate || 'Present'}`;
 
-    // Row 1: Merged A1:B1 Red
+    // Sheet 1: Summary
     ws.mergeCells('A1:B1');
     const row1 = ws.getRow(1);
     row1.height = 26;
@@ -1081,11 +1102,10 @@ export default function ReportsPage() {
       cell.border = thinBorder;
     }
 
-    // Rows 2-4: Merged A:B Slate Blue
     const subRows = [
       `GSTIN: ${gstin} | State: ${state} | Address: ${addr}`,
-      'PROFIT & LOSS STATEMENT (FINANCIAL SUMMARY)',
-      `Generated: ${genTimeStr} | Net Trading Profit: Rs. ${formatPaise(pnlData.netProfit)}`,
+      'PROFIT & LOSS STATEMENT — SUMMARY',
+      `Period: ${periodLabel} | Generated: ${genTimeStr} | Net Profit: Rs. ${formatPaise(pnlData.netProfit)}`,
     ];
     subRows.forEach((txt, idx) => {
       const r = idx + 2;
@@ -1103,7 +1123,6 @@ export default function ReportsPage() {
     });
 
     let currRow = 6;
-    // Section 1: Income
     const rIncHead = ws.getRow(currRow);
     rIncHead.height = 24;
     rIncHead.getCell(1).value = 'INCOME / REVENUE ACCOUNTS';
@@ -1120,8 +1139,9 @@ export default function ReportsPage() {
     pnlData.incomeRows.forEach((r: any) => {
       const row = ws.getRow(currRow);
       row.height = 20;
-      row.getCell(1).value = r.name;
+      row.getCell(1).value = `${r.code ? r.code + ' - ' : ''}${r.name}`;
       row.getCell(2).value = r.amount / 100;
+      row.getCell(2).numFmt = '#,##0.00';
       for (let c = 1; c <= 2; c++) {
         const cell = row.getCell(c);
         cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF0F172A' } };
@@ -1131,11 +1151,11 @@ export default function ReportsPage() {
       currRow++;
     });
 
-    // Total Income Row
     const rTotInc = ws.getRow(currRow);
     rTotInc.height = 22;
     rTotInc.getCell(1).value = 'TOTAL INCOME / REVENUE';
     rTotInc.getCell(2).value = pnlData.totalIncome / 100;
+    rTotInc.getCell(2).numFmt = '#,##0.00';
     for (let c = 1; c <= 2; c++) {
       const cell = rTotInc.getCell(c);
       cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
@@ -1145,7 +1165,6 @@ export default function ReportsPage() {
     }
     currRow += 2;
 
-    // Section 2: Expense
     const rExpHead = ws.getRow(currRow);
     rExpHead.height = 24;
     rExpHead.getCell(1).value = 'EXPENSES & PURCHASES ACCOUNTS';
@@ -1162,8 +1181,9 @@ export default function ReportsPage() {
     pnlData.expenseRows.forEach((r: any) => {
       const row = ws.getRow(currRow);
       row.height = 20;
-      row.getCell(1).value = r.name;
+      row.getCell(1).value = `${r.code ? r.code + ' - ' : ''}${r.name}`;
       row.getCell(2).value = r.amount / 100;
+      row.getCell(2).numFmt = '#,##0.00';
       for (let c = 1; c <= 2; c++) {
         const cell = row.getCell(c);
         cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF0F172A' } };
@@ -1173,11 +1193,11 @@ export default function ReportsPage() {
       currRow++;
     });
 
-    // Total Expense Row
     const rTotExp = ws.getRow(currRow);
     rTotExp.height = 22;
     rTotExp.getCell(1).value = 'TOTAL EXPENSES & PURCHASES';
     rTotExp.getCell(2).value = pnlData.totalExpense / 100;
+    rTotExp.getCell(2).numFmt = '#,##0.00';
     for (let c = 1; c <= 2; c++) {
       const cell = rTotExp.getCell(c);
       cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF2F2' } };
@@ -1187,11 +1207,11 @@ export default function ReportsPage() {
     }
     currRow += 2;
 
-    // Grand Net Profit Row
     const rNet = ws.getRow(currRow);
     rNet.height = 24;
     rNet.getCell(1).value = 'NET PROFIT / (LOSS) FOR PERIOD';
     rNet.getCell(2).value = pnlData.netProfit / 100;
+    rNet.getCell(2).numFmt = '#,##0.00';
     for (let c = 1; c <= 2; c++) {
       const cell = rNet.getCell(c);
       cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEFF6FF' } };
@@ -1200,13 +1220,128 @@ export default function ReportsPage() {
       cell.alignment = { horizontal: c === 1 ? 'left' : 'right', vertical: 'middle' };
     }
 
+    // Sheet 2: Detailed (Income, Purchases, Expense Claims, Recurring, Depreciation, Journals)
+    const wsDet = wb.addWorksheet('Detailed', { views: [{ showGridLines: true }] });
+    wsDet.columns = [
+      { width: 7 },
+      { width: 13 },
+      { width: 20 },
+      { width: 18 },
+      { width: 12 },
+      { width: 26 },
+      { width: 22 },
+      { width: 38 },
+      { width: 15 },
+      { width: 15 },
+      { width: 16 },
+    ];
+
+    wsDet.mergeCells('A1:K1');
+    const dRow1 = wsDet.getRow(1);
+    dRow1.height = 26;
+    wsDet.getCell('A1').value = distName;
+    for (let c = 1; c <= 11; c++) {
+      const cell = dRow1.getCell(c);
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFB83B2F' } };
+      cell.font = { name: 'Calibri', size: 14, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.alignment = { horizontal: 'center', vertical: 'middle' };
+      cell.border = thinBorder;
+    }
+
+    const dSubRows = [
+      `GSTIN: ${gstin} | State: ${state} | Address: ${addr}`,
+      'PROFIT & LOSS — DETAILED ENTRIES (INCOME, PURCHASES & EXPENSES)',
+      `Period: ${periodLabel} | Generated: ${genTimeStr} | Total Lines: ${(pnlData.detailedEntries || []).length}`,
+    ];
+    dSubRows.forEach((txt, idx) => {
+      const r = idx + 2;
+      wsDet.mergeCells(`A${r}:K${r}`);
+      const row = wsDet.getRow(r);
+      row.height = 20;
+      wsDet.getCell(`A${r}`).value = txt;
+      for (let c = 1; c <= 11; c++) {
+        const cell = row.getCell(c);
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF3B6E9F' } };
+        cell.font = { name: 'Calibri', size: 10, bold: idx === 1, color: { argb: 'FFFFFFFF' } };
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        cell.border = thinBorder;
+      }
+    });
+
+    const headers = ['Sl No', 'Date', 'Voucher / Doc #', 'Type', 'Acct Code', 'Account Name', 'Party / Category', 'Description / Narration', 'Debit (INR)', 'Credit (INR)', 'Net Bal (INR)'];
+    const hRow = wsDet.getRow(6);
+    hRow.height = 24;
+    headers.forEach((h, i) => {
+      const cell = hRow.getCell(i + 1);
+      cell.value = h;
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+      cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.alignment = { horizontal: i >= 8 ? 'right' : i <= 1 ? 'center' : 'left', vertical: 'middle', wrapText: true };
+      cell.border = thinBorder;
+    });
+
+    let detRowIdx = 7;
+    let totDebit = 0;
+    let totCredit = 0;
+    const allEntries: any[] = pnlData.detailedEntries || [];
+    allEntries.forEach((e, idx) => {
+      const row = wsDet.getRow(detRowIdx);
+      const dVal = Number(e.debit || 0);
+      const cVal = Number(e.credit || 0);
+      totDebit += dVal;
+      totCredit += cVal;
+      const vals = [
+        idx + 1,
+        e.date,
+        e.voucherNo,
+        e.sourceType,
+        e.accountCode,
+        e.accountName,
+        e.partyOrCategory || '-',
+        e.narration || '-',
+        dVal / 100,
+        cVal / 100,
+        Number(e.runningBalance || 0) / 100,
+      ];
+      vals.forEach((v, i) => {
+        const cell = row.getCell(i + 1);
+        cell.value = v;
+        if (i >= 8) cell.numFmt = '#,##0.00';
+        cell.font = {
+          name: 'Calibri',
+          size: 9.5,
+          bold: i === 10,
+          color: { argb: i === 8 && dVal > 0 ? 'FFB45309' : i === 9 && cVal > 0 ? 'FF059669' : 'FF0F172A' },
+        };
+        cell.alignment = { horizontal: i >= 8 ? 'right' : i <= 1 ? 'center' : 'left', vertical: 'middle', wrapText: i === 5 || i === 6 || i === 7 };
+        cell.border = thinBorder;
+      });
+      detRowIdx++;
+    });
+
+    const tRow = wsDet.getRow(detRowIdx);
+    tRow.height = 22;
+    wsDet.mergeCells(`A${detRowIdx}:H${detRowIdx}`);
+    tRow.getCell(1).value = `GRAND TOTAL (${allEntries.length} entries)`;
+    tRow.getCell(9).value = totDebit / 100;
+    tRow.getCell(10).value = totCredit / 100;
+    tRow.getCell(11).value = pnlData.netProfit / 100;
+    for (let c = 1; c <= 11; c++) {
+      const cell = tRow.getCell(c);
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+      cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: c === 9 ? 'FFB45309' : c === 10 ? 'FF059669' : c === 11 ? 'FF1D4ED8' : 'FF0F172A' } };
+      if (c >= 9) cell.numFmt = '#,##0.00';
+      cell.alignment = { horizontal: c >= 9 ? 'right' : 'right', vertical: 'middle' };
+      cell.border = thinBorder;
+    }
+
     const buffer = await wb.xlsx.writeBuffer();
     const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     const safeDist = (dist?.name || 'Distributor').replace(/[^a-zA-Z0-9]/g, '_');
     link.setAttribute('href', url);
-    link.setAttribute('download', `Profit_and_Loss_Report_${safeDist}.xlsx`);
+    link.setAttribute('download', `Profit_and_Loss_Detailed_${safeDist}.xlsx`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -3070,64 +3205,218 @@ export default function ReportsPage() {
           </div>
         )}
 
-        {/* Tab 2: Profit & Loss (Summary) */}
-        {activeTab === 'pnl' && pnlData && (
-          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-6 space-y-6">
-            <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-              Profit & Loss Statement (Financial Summary)
-            </h3>
+        {/* Tab 2: Profit & Loss (Summary + Detailed with Expenses) */}
+        {activeTab === 'pnl' && pnlData && (() => {
+          const allPnlEntries: any[] = pnlData.detailedEntries || [];
+          const filteredPnlEntries = allPnlEntries.filter((e) => {
+            if (pnlFilters.type === 'all') return true;
+            if (pnlFilters.type === 'income') return e.accountType === 'income';
+            if (pnlFilters.type === 'expense_claim') return e.sourceTypeKey === 'expense_claim';
+            if (pnlFilters.type === 'cogs') return e.accountCode === '5060';
+            if (pnlFilters.type === 'other_expense') return e.accountType === 'expense' && e.accountCode !== '5060';
+            return true;
+          });
+          const fDebitSum = filteredPnlEntries.reduce((s, e) => s + Number(e.debit || 0), 0);
+          const fCreditSum = filteredPnlEntries.reduce((s, e) => s + Number(e.credit || 0), 0);
+          return (
+          <div className="space-y-6">
+            {/* Summary Card (Top) */}
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-6 space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                    Profit & Loss Statement (Summary & Detailed)
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Period: {pnlData.fromDate || 'All Time'} to {pnlData.toDate || 'Present'} • Includes Sales, Purchases/COGS, Expense Claims, Recurring & Journals
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <input
+                    type="date"
+                    value={pnlFilters.fromDate}
+                    onChange={(e) => setPnlFilters((p) => ({ ...p, fromDate: e.target.value }))}
+                    className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
+                    title="From Date"
+                  />
+                  <span className="text-slate-400">to</span>
+                  <input
+                    type="date"
+                    value={pnlFilters.toDate}
+                    onChange={(e) => setPnlFilters((p) => ({ ...p, toDate: e.target.value }))}
+                    className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
+                    title="To Date"
+                  />
+                  <button
+                    onClick={() => fetchPnlReport()}
+                    disabled={loadingPnl}
+                    className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-semibold disabled:opacity-50"
+                  >
+                    {loadingPnl ? 'Loading...' : 'Apply'}
+                  </button>
+                  {(pnlFilters.fromDate || pnlFilters.toDate) && (
+                    <button
+                      onClick={() => {
+                        setPnlFilters((p) => ({ ...p, fromDate: '', toDate: '' }));
+                        fetchPnlReport({ fromDate: '', toDate: '' });
+                      }}
+                      className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg font-semibold text-slate-600 hover:bg-slate-50"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              {/* Income */}
-              <div className="space-y-3">
-                <h4 className="font-bold text-xs uppercase text-emerald-600 border-b pb-1">
-                  Income / Revenue
-                </h4>
-                <div className="divide-y text-xs">
-                  {pnlData.incomeRows.map((r: any) => (
-                    <div key={r.id} className="py-2 flex justify-between">
-                      <span className="text-slate-800 dark:text-slate-200">{r.name}</span>
-                      <span className="font-semibold">₹ {formatPaise(r.amount)}</span>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                {/* Income */}
+                <div className="space-y-3">
+                  <h4 className="font-bold text-xs uppercase text-emerald-600 border-b pb-1">
+                    Income / Revenue
+                  </h4>
+                  <div className="divide-y text-xs">
+                    {pnlData.incomeRows.map((r: any) => (
+                      <div key={r.id} className="py-2 flex justify-between">
+                        <span className="text-slate-800 dark:text-slate-200">{r.code ? `${r.code} - ` : ''}{r.name}</span>
+                        <span className="font-semibold">₹ {formatPaise(r.amount)}</span>
+                      </div>
+                    ))}
+                    <div className="pt-2 flex justify-between font-bold text-emerald-700">
+                      <span>Total Income:</span>
+                      <span>₹ {formatPaise(pnlData.totalIncome)}</span>
                     </div>
-                  ))}
-                  <div className="pt-2 flex justify-between font-bold text-emerald-700">
-                    <span>Total Income:</span>
-                    <span>₹ {formatPaise(pnlData.totalIncome)}</span>
+                  </div>
+                </div>
+
+                {/* Expense */}
+                <div className="space-y-3">
+                  <h4 className="font-bold text-xs uppercase text-red-600 border-b pb-1">
+                    Expenses & Purchases
+                  </h4>
+                  <div className="divide-y text-xs">
+                    {pnlData.expenseRows.map((r: any) => (
+                      <div key={r.id} className="py-2 flex justify-between">
+                        <span className="text-slate-800 dark:text-slate-200">{r.code ? `${r.code} - ` : ''}{r.name}</span>
+                        <span className="font-semibold">₹ {formatPaise(r.amount)}</span>
+                      </div>
+                    ))}
+                    <div className="pt-2 flex justify-between font-bold text-red-700">
+                      <span>Total Expense:</span>
+                      <span>₹ {formatPaise(pnlData.totalExpense)}</span>
+                    </div>
                   </div>
                 </div>
               </div>
 
-              {/* Expense */}
-              <div className="space-y-3">
-                <h4 className="font-bold text-xs uppercase text-red-600 border-b pb-1">
-                  Expenses & Purchases
-                </h4>
-                <div className="divide-y text-xs">
-                  {pnlData.expenseRows.map((r: any) => (
-                    <div key={r.id} className="py-2 flex justify-between">
-                      <span className="text-slate-800 dark:text-slate-200">{r.name}</span>
-                      <span className="font-semibold">₹ {formatPaise(r.amount)}</span>
-                    </div>
-                  ))}
-                  <div className="pt-2 flex justify-between font-bold text-red-700">
-                    <span>Total Expense:</span>
-                    <span>₹ {formatPaise(pnlData.totalExpense)}</span>
-                  </div>
-                </div>
+              {/* Net Profit Banner */}
+              <div className="p-4 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 flex justify-between items-center text-sm">
+                <span className="font-bold text-blue-900 dark:text-blue-100">
+                  Net Profit / (Loss) for Period:
+                </span>
+                <span className="text-xl font-extrabold text-blue-700 dark:text-blue-300">
+                  ₹ {formatPaise(pnlData.netProfit)}
+                </span>
               </div>
             </div>
 
-            {/* Net Profit Banner */}
-            <div className="p-4 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 flex justify-between items-center text-sm">
-              <span className="font-bold text-blue-900 dark:text-blue-100">
-                Net Profit / (Loss) for Period:
-              </span>
-              <span className="text-xl font-extrabold text-blue-700 dark:text-blue-300">
-                ₹ {formatPaise(pnlData.netProfit)}
-              </span>
+            {/* Detailed Entries Section (Below Summary) */}
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+              <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    Detailed P&L Entries ({filteredPnlEntries.length} lines)
+                  </h4>
+                  <p className="text-xs text-slate-500">
+                    All posted Income, Purchases/COGS, Expense Claims, Recurring Expenses, Depreciation & Journal entries
+                  </p>
+                </div>
+                <select
+                  value={pnlFilters.type}
+                  onChange={(e) => setPnlFilters((p) => ({ ...p, type: e.target.value }))}
+                  className="px-3 py-1.5 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 font-semibold"
+                >
+                  <option value="all">All P&L Entries</option>
+                  <option value="income">Income / Sales Only</option>
+                  <option value="expense_claim">Expense Claims Only</option>
+                  <option value="cogs">Purchases / COGS (5060)</option>
+                  <option value="other_expense">All Operating & Other Expenses</option>
+                </select>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-900 text-white uppercase font-semibold">
+                    <tr>
+                      <th className="py-2.5 px-3 text-center">#</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">Date</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">Voucher / Doc #</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">Type</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">Account</th>
+                      <th className="py-2.5 px-3">Party / Category</th>
+                      <th className="py-2.5 px-3">Description / Narration</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Debit (₹)</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Credit (₹)</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Net Bal (₹)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {filteredPnlEntries.length === 0 ? (
+                      <tr>
+                        <td colSpan={10} className="py-8 text-center text-slate-400">
+                          No matching income or expense entries for the selected filter.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredPnlEntries.map((e: any, idx: number) => (
+                        <tr key={e.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                          <td className="py-2 px-3 text-center text-slate-400">{idx + 1}</td>
+                          <td className="py-2 px-3 whitespace-nowrap">{e.date}</td>
+                          <td className="py-2 px-3 font-medium whitespace-nowrap">{e.voucherNo}</td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                              e.accountType === 'income'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : e.sourceTypeKey === 'expense_claim'
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}>
+                              {e.sourceType}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap text-slate-700 dark:text-slate-300">
+                            <span className="font-mono text-[10px] text-slate-400 mr-1">{e.accountCode}</span>
+                            {e.accountName}
+                          </td>
+                          <td className="py-2 px-3">{e.partyOrCategory}</td>
+                          <td className="py-2 px-3 max-w-xs break-words text-slate-600 dark:text-slate-400">{e.narration}</td>
+                          <td className="py-2 px-3 text-right font-semibold text-amber-700 whitespace-nowrap">
+                            {e.debit > 0 ? formatPaise(e.debit) : '-'}
+                          </td>
+                          <td className="py-2 px-3 text-right font-semibold text-emerald-700 whitespace-nowrap">
+                            {e.credit > 0 ? formatPaise(e.credit) : '-'}
+                          </td>
+                          <td className="py-2 px-3 text-right font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                            {formatPaise(e.runningBalance)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                  <tfoot className="bg-slate-100 dark:bg-slate-800 font-bold border-t-2 border-slate-300 dark:border-slate-700">
+                    <tr>
+                      <td colSpan={7} className="py-2.5 px-3 text-right uppercase text-slate-600 dark:text-slate-300">
+                        Totals ({filteredPnlEntries.length} lines):
+                      </td>
+                      <td className="py-2.5 px-3 text-right text-amber-700 whitespace-nowrap">₹ {formatPaise(fDebitSum)}</td>
+                      <td className="py-2.5 px-3 text-right text-emerald-700 whitespace-nowrap">₹ {formatPaise(fCreditSum)}</td>
+                      <td className="py-2.5 px-3 text-right text-blue-700 whitespace-nowrap">₹ {formatPaise(fCreditSum - fDebitSum)}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {/* Tab 3: Trial Balance */}
         {activeTab === 'tb' && tbData && (

@@ -141,57 +141,155 @@ reports.get('/trial-balance', requirePermission('reports', 'view'), (c) => {
 });
 
 // GET /reports/profit-loss
-reports.get('/profit-loss', requirePermission('reports', 'view'), (c) => {
+reports.get('/profit-loss', requirePermission('reports', 'view'), async (c) => {
   const businessId = c.get('businessId');
   const user = c.get('user');
   const isSuperAdmin = user.role === 'super_admin';
-  const isAll = isSuperAdmin && (!businessId || businessId === 'all' || businessId === '00000000-0000-0000-0000-000000000000');
+  const queryBiz = c.req.query('businessId');
+  const targetBizId = isSuperAdmin && queryBiz ? queryBiz : businessId;
+  const isAll = isSuperAdmin && (!targetBizId || targetBizId === 'all' || targetBizId === '00000000-0000-0000-0000-000000000000');
   const branchScope = getReportBranchScope(c);
+  const fromDate = c.req.query('fromDate') || '';
+  const toDate = c.req.query('toDate') || '';
 
-  const accounts = isAll ? memoryStore.accounts : memoryStore.accounts.filter((a) => a.businessId === businessId);
+  await memoryStore.syncIfNeeded();
+
+  const accounts = isAll ? memoryStore.accounts : memoryStore.accounts.filter((a) => a.businessId === targetBizId);
+  const acctById = new Map(accounts.map((a) => [a.id, a]));
+
+  const sourceTypeLabel = (st?: string | null): string => {
+    switch (st) {
+      case 'sales_invoice': return 'Sales Invoice';
+      case 'purchase_bill': return 'Purchase Bill';
+      case 'purchase_bill_variance_reclass': return 'Purchase Variance';
+      case 'credit_note': return 'Credit Note';
+      case 'debit_note': return 'Debit Note';
+      case 'expense_claim': return 'Expense Claim';
+      case 'recurring': return 'Recurring Expense';
+      case 'depreciation': return 'Depreciation';
+      case 'fixed_asset_depreciation': return 'Depreciation';
+      case 'cheque': return 'Cheque / Bank';
+      case 'landed_cost': return 'Landed Cost';
+      case 'landed_cost_reversal': return 'Landed Cost Reversal';
+      case 'stock_adjustment': return 'Stock Adjustment';
+      case 'payroll': return 'Payroll';
+      case 'manual': return 'Journal Entry';
+      default: return st ? st.replace(/_/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase()) : 'Journal Entry';
+    }
+  };
 
   let totalIncome = 0;
   let totalExpense = 0;
-
   const incomeRows: any[] = [];
   const expenseRows: any[] = [];
+  const balByAcct = new Map<string, { debit: number; credit: number }>();
+  for (const acct of accounts) {
+    if (acct.type === 'income' || acct.type === 'expense') {
+      balByAcct.set(acct.id, { debit: 0, credit: 0 });
+    }
+  }
+
+  const rawEntries: Array<{
+    id: string;
+    date: string;
+    voucherNo: string;
+    entryNo: string;
+    sourceType: string;
+    sourceTypeKey: string;
+    accountCode: string;
+    accountName: string;
+    accountType: 'income' | 'expense';
+    partyOrCategory: string;
+    narration: string;
+    debit: number;
+    credit: number;
+  }> = [];
+
+  for (const entry of memoryStore.journalEntries) {
+    if (entry.isVoid) continue;
+    if (!isAll && entry.businessId !== targetBizId) continue;
+    if (fromDate && entry.entryDate < fromDate) continue;
+    if (toDate && entry.entryDate > toDate) continue;
+    const ratio = getJournalBranchRatio(entry, branchScope);
+    if (ratio <= 0) continue;
+
+    const linkedDoc = entry.sourceId ? memoryStore.documents.find((d) => d.id === entry.sourceId) : undefined;
+    const linkedClaim =
+      entry.sourceType === 'expense_claim' && entry.sourceId
+        ? memoryStore.enterprise.expenseClaims.find((e) => e.id === entry.sourceId)
+        : undefined;
+    const voucherNo = linkedDoc?.docNo || entry.entryNo || '-';
+
+    for (const line of entry.lines) {
+      const acct = acctById.get(line.accountId);
+      if (!acct || (acct.type !== 'income' && acct.type !== 'expense')) continue;
+      const dAmt = ratio === 1 ? Number(line.debit || 0) : Math.round(Number(line.debit || 0) * ratio);
+      const cAmt = ratio === 1 ? Number(line.credit || 0) : Math.round(Number(line.credit || 0) * ratio);
+      if (dAmt === 0 && cAmt === 0) continue;
+
+      const b = balByAcct.get(acct.id)!;
+      b.debit += dAmt;
+      b.credit += cAmt;
+
+      let partyOrCategory = '-';
+      if (linkedClaim) {
+        partyOrCategory = linkedClaim.category || 'Expense Claim';
+      } else if (line.partyId) {
+        partyOrCategory = memoryStore.parties.find((p) => p.id === line.partyId)?.name || '-';
+      } else if (linkedDoc?.partyId) {
+        partyOrCategory = memoryStore.parties.find((p) => p.id === linkedDoc.partyId)?.name || '-';
+      }
+
+      rawEntries.push({
+        id: `${entry.id}_${line.id}`,
+        date: entry.entryDate,
+        voucherNo,
+        entryNo: entry.entryNo,
+        sourceType: sourceTypeLabel(entry.sourceType),
+        sourceTypeKey: entry.sourceType || 'manual',
+        accountCode: acct.code,
+        accountName: acct.name,
+        accountType: acct.type,
+        partyOrCategory,
+        narration: linkedClaim?.description || entry.narration || '-',
+        debit: dAmt,
+        credit: cAmt,
+      });
+    }
+  }
 
   for (const acct of accounts) {
-    if (acct.type !== 'income' && acct.type !== 'expense') continue;
-
-    let debit = 0;
-    let credit = 0;
-    for (const entry of memoryStore.journalEntries) {
-      const ratio = (isAll || entry.businessId === businessId) && !entry.isVoid ? getJournalBranchRatio(entry, branchScope) : 0;
-      if (ratio > 0) {
-        for (const line of entry.lines) {
-          if (line.accountId === acct.id) {
-            debit += ratio === 1 ? line.debit : Math.round(line.debit * ratio);
-            credit += ratio === 1 ? line.credit : Math.round(line.credit * ratio);
-          }
-        }
-      }
-    }
-
+    const b = balByAcct.get(acct.id);
+    if (!b) continue;
     if (acct.type === 'income') {
-      const net = credit - debit;
+      const net = b.credit - b.debit;
       totalIncome += net;
       if (net !== 0) incomeRows.push({ ...acct, amount: net });
     } else {
-      const net = debit - credit;
+      const net = b.debit - b.credit;
       totalExpense += net;
       if (net !== 0) expenseRows.push({ ...acct, amount: net });
     }
   }
 
+  rawEntries.sort((a, b) => a.date.localeCompare(b.date) || a.voucherNo.localeCompare(b.voucherNo) || a.entryNo.localeCompare(b.entryNo));
+  let running = 0;
+  const detailedEntries = rawEntries.map((row) => {
+    running += row.credit - row.debit;
+    return { ...row, runningBalance: running };
+  });
+
   const netProfit = totalIncome - totalExpense;
 
   return c.json({
+    fromDate: fromDate || null,
+    toDate: toDate || null,
     incomeRows,
     expenseRows,
     totalIncome,
     totalExpense,
     netProfit,
+    detailedEntries,
   });
 });
 
