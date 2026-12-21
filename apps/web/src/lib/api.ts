@@ -12,6 +12,8 @@ class ApiClient {
   // High-performance client-side response cache (TTL set to 0 for real-time ledger consistency)
   private cache = new Map<string, CacheEntry>();
   private defaultCacheTtl = 0; // 0ms TTL: always query live backend for financial/audit accuracy
+  private inflightMutations = new Map<string, Promise<any>>();
+  private refreshPromise: Promise<string | null> | null = null;
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -37,6 +39,65 @@ class ApiClient {
 
   clearCache() {
     this.cache.clear();
+  }
+
+  /**
+   * CA-11: Coordinated single-flight & cross-tab token refresh.
+   * Ensures simultaneous 401 responses await a single /auth/refresh call instead of racing token rotation.
+   */
+  private async refreshAccessTokenOnce(failedToken: string | null): Promise<string | null> {
+    if (typeof window === 'undefined') return null;
+
+    const currentStored = localStorage.getItem('bizledger_access_token');
+    if (currentStored && failedToken && currentStored !== failedToken) {
+      this.accessToken = currentStored;
+      return currentStored;
+    }
+
+    if (this.refreshPromise) {
+      return this.refreshPromise;
+    }
+
+    const doRefresh = async (): Promise<string | null> => {
+      const againStored = localStorage.getItem('bizledger_access_token');
+      if (againStored && failedToken && againStored !== failedToken) {
+        this.accessToken = againStored;
+        return againStored;
+      }
+
+      const refreshToken = localStorage.getItem('bizledger_refresh_token');
+      if (!refreshToken) return null;
+
+      try {
+        const refreshRes = await fetch(`${API_BASE}/api/v1/auth/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken }),
+        });
+        if (!refreshRes.ok) return null;
+        const data = await refreshRes.json();
+        this.setToken(data.accessToken);
+        if (data.refreshToken) {
+          localStorage.setItem('bizledger_refresh_token', data.refreshToken);
+        }
+        return data.accessToken || null;
+      } catch {
+        return null;
+      }
+    };
+
+    const runWithCrossTabLock = async (): Promise<string | null> => {
+      const navLocks = typeof navigator !== 'undefined' ? (navigator as any).locks : undefined;
+      if (navLocks && typeof navLocks.request === 'function') {
+        return await navLocks.request('bizledger_token_refresh_lock', doRefresh);
+      }
+      return await doRefresh();
+    };
+
+    this.refreshPromise = runWithCrossTabLock().finally(() => {
+      this.refreshPromise = null;
+    });
+    return this.refreshPromise;
   }
 
   async request<T = any>(
@@ -68,8 +129,15 @@ class ApiClient {
     }
 
     const methodUpper = String(options.method || 'GET').toUpperCase();
+    const isMut = methodUpper === 'POST' || methodUpper === 'PUT';
+    const bodyStr = typeof options.body === 'string' ? options.body : '';
+    const dedupKey = isMut && !endpoint.includes('/auth/') ? `${methodUpper}:${endpoint}:${bodyStr}` : '';
+    if (dedupKey && this.inflightMutations.has(dedupKey)) {
+      return this.inflightMutations.get(dedupKey) as Promise<T>;
+    }
+
     if (
-      (methodUpper === 'POST' || methodUpper === 'PUT') &&
+      isMut &&
       !endpoint.includes('/auth/') &&
       !headers['Idempotency-Key'] &&
       !headers['x-idempotency-key'] &&
@@ -110,72 +178,83 @@ class ApiClient {
       url = `${url}${separator}businessId=${encodeURIComponent(activeBizId)}`;
     }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 30000);
+    const execFetch = async (): Promise<T> => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 30000);
 
-    let response: Response;
-    try {
-      response = await fetch(url, {
-        cache: 'no-store',
-        ...options,
-        headers,
-        signal: options.signal || controller.signal,
-      });
-    } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        throw new Error('Connection to Hermes ERP timed out. Please check your network and retry.');
+      let response: Response;
+      try {
+        response = await fetch(url, {
+          cache: 'no-store',
+          ...options,
+          headers,
+          signal: options.signal || controller.signal,
+        });
+      } catch (err: any) {
+        if (err?.name === 'AbortError') {
+          throw new Error('Connection to Hermes ERP timed out. Please check your network and retry.');
+        }
+        throw new Error(
+          'Unable to connect to the Hermes ERP server. Please check your internet connection or verify the backend service.'
+        );
+      } finally {
+        clearTimeout(timeoutId);
       }
-      throw new Error(
-        'Unable to connect to the Hermes ERP server. Please check your internet connection or verify the backend service.'
-      );
-    } finally {
-      clearTimeout(timeoutId);
-    }
 
-    // Auto-refresh token on 401 if refresh token is available
-    if (response.status === 401 && typeof window !== 'undefined' && !endpoint.includes('/auth/login')) {
-      const refreshToken = localStorage.getItem('bizledger_refresh_token');
-      if (refreshToken) {
-        try {
-          const refreshRes = await fetch(`${API_BASE}/api/v1/auth/refresh`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ refreshToken }),
-          });
-          if (refreshRes.ok) {
-            const data = await refreshRes.json();
-            this.setToken(data.accessToken);
-            headers['Authorization'] = `Bearer ${data.accessToken}`;
-            const retryRes = await fetch(url, { ...options, headers });
-            const retryData = await retryRes.json();
-            if (method === 'GET') {
-              this.cache.set(cacheKey, { data: retryData, timestamp: Date.now() });
-            }
-            return retryData;
+      // CA-11: Coordinate simultaneous 401 refreshes via single-flight + Web Locks; preserve exact Idempotency-Key on retry
+      if (response.status === 401 && typeof window !== 'undefined' && !endpoint.includes('/auth/login') && !endpoint.includes('/auth/refresh')) {
+        const nextAccessToken = await this.refreshAccessTokenOnce(token);
+        if (nextAccessToken) {
+          headers['Authorization'] = `Bearer ${nextAccessToken}`;
+          const retryRes = await fetch(url, { cache: 'no-store', ...options, headers });
+          const retryData = await retryRes.json().catch(() => ({}));
+          if (!retryRes.ok) {
+            const msg = retryData.error?.message || retryRes.statusText || 'An error occurred';
+            const error: any = new Error(msg);
+            error.code = retryData.error?.code;
+            error.details = retryData.error?.details;
+            error.status = retryRes.status;
+            throw error;
           }
-        } catch {}
+          if (method === 'GET') {
+            this.cache.set(cacheKey, { data: retryData, timestamp: Date.now() });
+          } else {
+            this.clearCache();
+          }
+          return retryData;
+        }
       }
+
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const msg = data.error?.message || response.statusText || 'An error occurred';
+        const error: any = new Error(msg);
+        error.code = data.error?.code;
+        error.details = data.error?.details;
+        error.status = response.status;
+        throw error;
+      }
+
+      // 2. Cache successful GET responses for instant reuse
+      if (method === 'GET') {
+        this.cache.set(cacheKey, { data, timestamp: Date.now() });
+      } else {
+        // 3. Clear cache on mutations (POST, PUT, DELETE) so modified data is instantly fresh
+        this.clearCache();
+      }
+
+      return data;
+    };
+
+    if (dedupKey) {
+      const p = execFetch().finally(() => {
+        this.inflightMutations.delete(dedupKey);
+      });
+      this.inflightMutations.set(dedupKey, p);
+      return p;
     }
 
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const msg = data.error?.message || response.statusText || 'An error occurred';
-      const error: any = new Error(msg);
-      error.code = data.error?.code;
-      error.details = data.error?.details;
-      error.status = response.status;
-      throw error;
-    }
-
-    // 2. Cache successful GET responses for instant reuse
-    if (method === 'GET') {
-      this.cache.set(cacheKey, { data, timestamp: Date.now() });
-    } else {
-      // 3. Clear cache on mutations (POST, PUT, DELETE) so modified data is instantly fresh
-      this.clearCache();
-    }
-
-    return data;
+    return execFetch();
   }
 
   // Convenience methods

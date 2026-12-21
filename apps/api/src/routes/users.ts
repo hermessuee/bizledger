@@ -14,6 +14,7 @@ import { hashPassword } from '../crypto';
 import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
 import { upsertUserRel } from '../db-relational';
+import { revokeUserRefreshTokensTx } from '../domain-services';
 
 const users = new Hono<AppContext>();
 
@@ -158,6 +159,9 @@ users.put('/:id', requirePermission('users', 'edit'), async (c) => {
     if (data.mustChangePassword !== undefined) user.mustChangePassword = data.mustChangePassword;
 
     if (client) await upsertUserRel(client, user);
+    if (data.isActive === false) {
+      await revokeUserRefreshTokensTx(client, user.id, 'user_deactivated');
+    }
 
     recordAuditLog({
       businessId,
@@ -196,6 +200,7 @@ users.post('/:id/reset-password', requirePermission('users', 'edit'), async (c) 
     user.failedAttempts = 0;
     user.lockedUntil = null;
     if (client) await upsertUserRel(client, user);
+    await revokeUserRefreshTokensTx(client, user.id, 'admin_password_reset');
 
     recordAuditLog({
       businessId,

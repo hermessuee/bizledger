@@ -7,6 +7,7 @@ import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
 import { insertJournalEntryRel, insertPaymentRel, updateDocumentPaidAmountRel } from '../db-relational';
 import { assertBranchAccess, isBranchRestrictedUser, resolveEffectiveBranchId, withEntityLock } from '../enterprise-utils';
+import { createAndPersistJournalReversalTx } from '../domain-services';
 
 const payments = new Hono<AppContext>();
 payments.use('/*', authMiddleware);
@@ -290,9 +291,6 @@ payments.post(
 
     let journalEntry: any;
     let newPayment: any;
-    const prevJeLen = memoryStore.journalEntries.length;
-    const prevPayLen = memoryStore.payments.length;
-    const prevPaidSnapshots = allocatedDocs.map((a) => ({ doc: a.doc, paid: a.doc.paidAmount, version: a.doc.version }));
 
     const lockKeys = Array.from(aggregatedAllocMap.keys())
       .sort()
@@ -303,7 +301,7 @@ payments.post(
         await withEntityLock(lockKeys[idx], () => runInSerializedLocks(idx + 1));
         return;
       }
-      await memoryStore.runAtomic(async (client) => {
+      await memoryStore.runIsolatedTx(async (client, onCommit) => {
         for (const item of allocatedDocs) {
           const itemChqIds =
             data.kind === 'receipt'
@@ -333,28 +331,32 @@ payments.post(
             throw err;
           }
         }
-        const lockedVersions = new Map<string, number>();
+        const docAuthUpdates: Array<{ doc: any; nextPaid: number; nextVer: number; expectedVer: number }> = [];
         if (client && allocatedDocs.length > 0) {
           const docIds = allocatedDocs.map((a) => a.doc.id);
           const lockRes = await client.query(
-            `SELECT id, total, paid_amount, version, status FROM documents WHERE id = ANY($1::uuid[]) FOR UPDATE`,
+            `SELECT id, total, paid_amount, version, status FROM documents WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE`,
             [docIds]
           );
+          const hasCdTable = (await client.query(`SELECT to_regclass('public.cheque_documents') IS NOT NULL AS exists`)).rows[0]?.exists;
           for (const row of lockRes.rows) {
             const addAmt = aggregatedAllocMap.get(row.id) || 0;
             const freshTotal = Number(row.total || 0);
             const freshPaid = Number(row.paid_amount || 0);
-            const chqRes =
-              data.kind === 'receipt'
-                ? await client.query(
-                    `SELECT COALESCE(SUM(ch.amount), 0) AS pending_amt
-                     FROM cheques ch
-                     JOIN deliveries d ON d.cheque_id = ch.id
-                     WHERE ch.business_id = $1 AND d.document_id = $2 AND ch.status IN ('pending', 'received', 'deposited')`,
-                    [targetBusinessId, row.id]
-                  )
-                : { rows: [{ pending_amt: 0 }] };
-            const dbPendingChq = Number(chqRes.rows[0]?.pending_amt || 0);
+            let dbPendingChq = 0;
+            if (data.kind === 'receipt') {
+              const chqRes = await client.query(
+                `SELECT COALESCE(SUM(sub.amt), 0) AS pending_amt FROM (
+                   SELECT c.id, c.amount AS amt
+                   FROM deliveries d
+                   JOIN cheques c ON c.id = d.cheque_id
+                   WHERE d.business_id = $1 AND d.document_id = $2 AND c.status IN ('pending', 'deposited')
+                   ${hasCdTable ? `UNION SELECT c.id, COALESCE(cd.amount, c.amount) AS amt FROM cheque_documents cd JOIN cheques c ON c.id = cd.cheque_id WHERE cd.document_id = $2 AND c.status IN ('pending', 'deposited')` : ''}
+                 ) sub`,
+                [targetBusinessId, row.id]
+              );
+              dbPendingChq = Number(chqRes.rows[0]?.pending_amt || 0);
+            }
             if (row.status !== 'posted' || freshPaid + addAmt + dbPendingChq > freshTotal) {
               const err: any = new Error(
                 `Concurrent payment conflict on document #${row.id}: allocation exceeds remaining unpaid balance.`
@@ -365,22 +367,47 @@ payments.post(
             }
             const item = allocatedDocs.find((a) => a.doc.id === row.id);
             if (item) {
-              item.doc.paidAmount = freshPaid;
-              lockedVersions.set(row.id, Number(row.version || 1));
+              const expectedVer = Number(row.version || 1);
+              docAuthUpdates.push({
+                doc: item.doc,
+                nextPaid: freshPaid + item.amount,
+                nextVer: expectedVer + 1,
+                expectedVer,
+              });
             }
+          }
+        } else {
+          for (const item of allocatedDocs) {
+            const nextPaid = (item.doc.paidAmount || 0) + item.amount;
+            if (nextPaid > item.doc.total) {
+              const err: any = new Error(`Allocation exceeds total on #${item.doc.docNo}.`);
+              err.status = 400;
+              err.code = 'OVER_ALLOCATION';
+              throw err;
+            }
+            const expectedVer = Number(item.doc.version ?? 1);
+            docAuthUpdates.push({
+              doc: item.doc,
+              nextPaid,
+              nextVer: expectedVer + 1,
+              expectedVer,
+            });
           }
         }
 
         const paymentId = crypto.randomUUID();
-        journalEntry = memoryStore.createJournalEntry({
-          businessId: targetBusinessId,
-          entryDate: data.payDate,
-          narration: `${data.kind === 'receipt' ? 'Receipt' : 'Payment'} via ${data.mode.toUpperCase()}${data.reference ? ' Ref: ' + data.reference : ''}`,
-          sourceType: data.kind,
-          sourceId: paymentId,
-          createdBy: user.id,
-          lines,
-        });
+        journalEntry = memoryStore.createJournalEntry(
+          {
+            businessId: targetBusinessId,
+            entryDate: data.payDate,
+            narration: `${data.kind === 'receipt' ? 'Receipt' : 'Payment'} via ${data.mode.toUpperCase()}${data.reference ? ' Ref: ' + data.reference : ''}`,
+            sourceType: data.kind,
+            sourceId: paymentId,
+            createdBy: user.id,
+            lines,
+          },
+          true
+        );
 
         newPayment = {
           id: paymentId,
@@ -400,29 +427,12 @@ payments.post(
           allocations: Array.from(aggregatedAllocMap.entries()).map(([documentId, amount]) => ({ documentId, amount })),
         };
 
-        for (const item of allocatedDocs) {
-          const nextPaid = (item.doc.paidAmount || 0) + item.amount;
-          if (nextPaid > item.doc.total) {
-            const err: any = new Error(`Allocation exceeds total on #${item.doc.docNo}.`);
-            err.status = 400;
-            err.code = 'OVER_ALLOCATION';
-            throw err;
-          }
-          item.doc.paidAmount = nextPaid;
-          item.doc.version = Number(item.doc.version ?? 1) + 1;
-        }
-        memoryStore.payments.push(newPayment);
-
         if (client) {
           await insertJournalEntryRel(client, journalEntry);
           await insertPaymentRel(client, newPayment);
-          for (const item of allocatedDocs) {
-            await updateDocumentPaidAmountRel(
-              client,
-              item.doc.id,
-              item.doc.paidAmount || 0,
-              lockedVersions.get(item.doc.id)
-            );
+          for (const u of docAuthUpdates) {
+            const persistedVer = await updateDocumentPaidAmountRel(client, u.doc.id, u.nextPaid, u.expectedVer);
+            u.nextVer = persistedVer;
           }
         }
 
@@ -435,15 +445,24 @@ payments.post(
           details: { amount: newPayment.amount, mode: newPayment.mode, allocationsCount: allocatedDocs.length },
           client,
         });
+
+        onCommit(() => {
+          memoryStore.journalEntries.push(journalEntry);
+          memoryStore.payments.push(newPayment);
+          for (const u of docAuthUpdates) {
+            u.doc.paidAmount = u.nextPaid;
+            u.doc.version = u.nextVer;
+          }
+        });
       });
     };
 
     try {
       await runInSerializedLocks(0);
-    } catch (err) {
-      memoryStore.journalEntries.length = prevJeLen;
-      memoryStore.payments.length = prevPayLen;
-      for (const s of prevPaidSnapshots) s.doc.paidAmount = s.paid;
+    } catch (err: any) {
+      if (err?.status || err?.statusCode) {
+        return c.json({ error: { code: err.code || 'PAYMENT_ERROR', message: err.message } }, err.status || err.statusCode);
+      }
       throw err;
     }
 
@@ -505,13 +524,9 @@ payments.post(
         return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
       }
 
-      const prevJeLen = memoryStore.journalEntries.length;
-      const prevVersion = pay.version || 1;
-      const touchedDocs: Array<{ doc: any; prevPaid: number; prevVersion: number }> = [];
       let reversalEntry: any = null;
-
       try {
-        await memoryStore.runAtomic(async (client) => {
+        await memoryStore.runIsolatedTx(async (client, onCommit) => {
           if (client) {
             const { rows: payRows } = await client.query(
               `SELECT status, amount, entry_id FROM payments_received_paid WHERE id = $1 FOR UPDATE`,
@@ -525,10 +540,8 @@ payments.post(
             }
           }
 
-          pay.status = 'void';
-          pay.voidedAt = new Date().toISOString();
-          pay.version = (pay.version || 1) + 1;
-          if (idempotencyKey) (pay as any).voidIdempotencyKey = idempotencyKey;
+          const voidedAtIso = new Date().toISOString();
+          const docUpdates: Array<{ doc: any; nextPaid: number; nextVer: number }> = [];
 
           // Lock & restore authoritative document paid_amount for every allocation inside the transaction
           if (pay.allocations && pay.allocations.length > 0) {
@@ -536,59 +549,53 @@ payments.post(
             for (const alloc of sortedAllocs) {
               const doc = memoryStore.documents.find((d) => d.id === alloc.documentId && d.businessId === pay.businessId);
               if (doc) {
+                let curPaid = Number(doc.paidAmount || 0);
+                let curVer = Number(doc.version || 1);
                 if (client) {
                   const { rows: docRows } = await client.query(
                     `SELECT paid_amount, version FROM documents WHERE id = $1 FOR UPDATE`,
                     [doc.id]
                   );
                   if (docRows[0]?.paid_amount !== undefined) {
-                    doc.paidAmount = Number(docRows[0].paid_amount);
+                    curPaid = Number(docRows[0].paid_amount);
+                    curVer = Number(docRows[0].version || 1);
                   }
                 }
-                touchedDocs.push({ doc, prevPaid: doc.paidAmount || 0, prevVersion: doc.version || 1 });
-                doc.paidAmount = Math.max(0, (doc.paidAmount || 0) - alloc.amount);
-                doc.version = (doc.version || 1) + 1;
+                const nextPaid = Math.max(0, curPaid - Number(alloc.amount || 0));
+                const persistedVer = client ? await updateDocumentPaidAmountRel(client, doc.id, nextPaid, curVer) : curVer + 1;
+                docUpdates.push({ doc, nextPaid, nextVer: persistedVer });
               }
             }
           }
 
-          // Create contra reversal journal entry (keeping original entry intact so net = 0)
+          // CR-02: FK-safe contra reversal journal entry (insert rev FIRST before orig update)
           if (pay.entryId) {
             const origEntry = memoryStore.journalEntries.find((e) => e.id === pay.entryId);
-            if (origEntry && !origEntry.isReversed) {
-              const reversalLines = origEntry.lines.map((l) => ({
-                accountId: l.accountId,
-                partyId: l.partyId,
-                debit: l.credit,
-                credit: l.debit,
-              }));
-              reversalEntry = memoryStore.createJournalEntry({
-                businessId: pay.businessId,
-                entryDate: todayStr,
+            if (origEntry && !origEntry.isReversed && !origEntry.isVoid) {
+              reversalEntry = await createAndPersistJournalReversalTx({
+                client,
+                origJe: origEntry,
+                reversalDate: todayStr,
                 narration: `Reversal of voided ${pay.kind} #${pay.reference || pay.id.slice(0, 8)}`,
                 sourceType: pay.kind,
                 sourceId: pay.id,
-                createdBy: user.id,
-                lines: reversalLines,
+                userId: user.id,
+                onCommit,
               });
-              reversalEntry.reversalOf = origEntry.id;
-              origEntry.isReversed = true;
-              origEntry.reversedByEntryId = reversalEntry.id;
-              origEntry.voidedAt = pay.voidedAt;
-              pay.reversalEntryId = reversalEntry.id;
             }
           }
 
+          const nextPay = {
+            ...pay,
+            status: 'void' as const,
+            voidedAt: voidedAtIso,
+            version: (pay.version || 1) + 1,
+            reversalEntryId: reversalEntry?.id || pay.reversalEntryId,
+            ...(idempotencyKey ? { voidIdempotencyKey: idempotencyKey } : {}),
+          };
+
           if (client) {
-            if (reversalEntry) await insertJournalEntryRel(client, reversalEntry);
-            if (pay.entryId) {
-              const orig = memoryStore.journalEntries.find((e) => e.id === pay.entryId);
-              if (orig) await insertJournalEntryRel(client, orig);
-            }
-            await insertPaymentRel(client, pay);
-            for (const item of touchedDocs) {
-              await updateDocumentPaidAmountRel(client, item.doc.id, item.doc.paidAmount || 0, item.prevVersion);
-            }
+            await insertPaymentRel(client, nextPay);
           }
 
           recordAuditLog({
@@ -597,20 +604,20 @@ payments.post(
             action: `VOID_${pay.kind.toUpperCase()}`,
             entity: 'payments',
             entityId: pay.id,
-            details: { amount: pay.amount, restoredDocsCount: touchedDocs.length, reversalEntryId: reversalEntry?.id },
+            details: { amount: pay.amount, restoredDocsCount: docUpdates.length, reversalEntryId: reversalEntry?.id },
             client,
+          });
+
+          onCommit(() => {
+            Object.assign(pay, nextPay);
+            for (const u of docUpdates) {
+              u.doc.paidAmount = u.nextPaid;
+              u.doc.version = u.nextVer;
+            }
           });
         });
       } catch (err: any) {
-        pay.status = 'posted';
-        pay.version = prevVersion;
-        pay.voidedAt = undefined;
-        memoryStore.journalEntries.length = prevJeLen;
-        for (const s of touchedDocs) {
-          s.doc.paidAmount = s.prevPaid;
-          s.doc.version = s.prevVersion;
-        }
-        if (err?.status === 409) {
+        if (err?.status === 409 || err?.statusCode === 409) {
           return c.json({ error: { code: err.code || 'ALREADY_VOIDED', message: err.message } }, 409);
         }
         throw err;

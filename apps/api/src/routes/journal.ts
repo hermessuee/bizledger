@@ -7,6 +7,7 @@ import { memoryStore } from '../store';
 import { recordAuditLog } from '../audit';
 import { insertJournalEntryRel } from '../db-relational';
 import { withEntityLock } from '../enterprise-utils';
+import { createAndPersistJournalReversalTx } from '../domain-services';
 
 const journal = new Hono<AppContext>();
 journal.use('/*', authMiddleware);
@@ -85,35 +86,36 @@ journal.post('/', requirePermission('journal', 'create'), async (c) => {
     }
   }
 
-  let entry: any;
-  const prevLen = memoryStore.journalEntries.length;
-  try {
-    await memoryStore.runAtomic(async (client) => {
-      entry = memoryStore.createJournalEntry({
+  const entry = await memoryStore.runIsolatedTx(async (client, onCommit) => {
+    const staged = memoryStore.createJournalEntry(
+      {
         businessId: targetBusinessId,
         entryDate: parsed.data.entryDate,
         narration: parsed.data.narration,
         sourceType: 'manual',
         createdBy: user.id,
         lines: parsed.data.lines,
-      });
+      },
+      true
+    );
 
-      if (client) await insertJournalEntryRel(client, entry);
+    if (client) await insertJournalEntryRel(client, staged);
 
-      recordAuditLog({
-        businessId: targetBusinessId,
-        userId: user.id,
-        action: 'CREATE_JOURNAL_ENTRY',
-        entity: 'journal_entries',
-        entityId: entry.id,
-        details: { entryNo: entry.entryNo, linesCount: entry.lines.length },
-        client,
-      });
+    recordAuditLog({
+      businessId: targetBusinessId,
+      userId: user.id,
+      action: 'CREATE_JOURNAL_ENTRY',
+      entity: 'journal_entries',
+      entityId: staged.id,
+      details: { entryNo: staged.entryNo, linesCount: staged.lines.length },
+      client,
     });
-  } catch (err) {
-    memoryStore.journalEntries.length = prevLen;
-    throw err;
-  }
+
+    onCommit(() => {
+      memoryStore.journalEntries.push(staged);
+    });
+    return staged;
+  });
 
   return c.json({ entry }, 201);
 });
@@ -156,47 +158,19 @@ journal.post('/:id/void', requirePermission('journal', 'delete'), async (c) => {
       return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
     }
 
-    const reversalLines = existing.lines.map((l) => ({
-      accountId: l.accountId,
-      partyId: l.partyId,
-      debit: l.credit,
-      credit: l.debit,
-    }));
-
     let reversalEntry: any;
-    const prevLen = memoryStore.journalEntries.length;
     try {
-      await memoryStore.runAtomic(async (client) => {
-        if (client) {
-          const { rows } = await client.query(
-            `SELECT is_void, is_reversed FROM journal_entries WHERE id = $1 FOR UPDATE`,
-            [existing.id]
-          );
-          if (rows[0]?.is_void || rows[0]?.is_reversed) {
-            const err: any = new Error('Journal entry is already reversed/void');
-            err.status = 409;
-            err.code = 'ALREADY_REVERSED';
-            throw err;
-          }
-        }
-        reversalEntry = memoryStore.createJournalEntry({
-          businessId: existing.businessId,
-          entryDate: todayStr,
+      reversalEntry = await memoryStore.runIsolatedTx(async (client, onCommit) => {
+        const rev = await createAndPersistJournalReversalTx({
+          client,
+          origJe: existing,
+          reversalDate: todayStr,
           narration: `Reversal of entry ${existing.entryNo}: ${existing.narration || ''}`,
           sourceType: 'manual',
           sourceId: existing.id,
-          createdBy: user.id,
-          lines: reversalLines,
+          userId: user.id,
+          onCommit,
         });
-        reversalEntry.reversalOf = existing.id;
-        existing.isReversed = true;
-        existing.reversedByEntryId = reversalEntry.id;
-        existing.voidedAt = new Date().toISOString();
-
-        if (client) {
-          await insertJournalEntryRel(client, reversalEntry);
-          await insertJournalEntryRel(client, existing);
-        }
 
         recordAuditLog({
           businessId: existing.businessId,
@@ -204,16 +178,13 @@ journal.post('/:id/void', requirePermission('journal', 'delete'), async (c) => {
           action: 'VOID_JOURNAL_ENTRY',
           entity: 'journal_entries',
           entityId: existing.id,
-          details: { reversalEntryNo: reversalEntry.entryNo },
+          details: { reversalEntryNo: rev?.entryNo || null },
           client,
         });
+        return rev;
       });
     } catch (err: any) {
-      existing.isReversed = false;
-      existing.reversedByEntryId = null;
-      existing.voidedAt = undefined;
-      memoryStore.journalEntries.length = prevLen;
-      if (err?.status === 409) {
+      if (err?.status === 409 || err?.statusCode === 409) {
         return c.json({ error: { code: err.code || 'ALREADY_REVERSED', message: err.message } }, 409);
       }
       throw err;

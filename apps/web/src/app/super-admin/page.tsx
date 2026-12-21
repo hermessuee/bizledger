@@ -402,14 +402,20 @@ export default function SuperAdminPage() {
     setEditError(null);
     try {
       setEditSubmitting(true);
-      await api.put(`/api/v1/admin/transactions/${editTx.type}/${editTx.id}`, {
-        amount: Math.round((Number(editAmount) || 0) * 100),
+      const nextAmtPaise = Math.round((Number(editAmount) || 0) * 100);
+      const origAmtPaise = Math.round(Number(editTx.amount || 0));
+      const payload: Record<string, any> = {
         date: editDate,
         partyName: editPartyName,
         status: editStatus,
         narration: editNarration,
         refNo: editRefNo,
-      });
+      };
+      // FINAL-08: Only send amount when the user actually changed it
+      if (Math.abs(nextAmtPaise - origAmtPaise) > 1) {
+        payload.amount = nextAmtPaise;
+      }
+      await api.put(`/api/v1/admin/transactions/${editTx.type}/${editTx.id}`, payload);
       setSuccessMessage(`Transaction ${editRefNo || editTx.refNo} updated successfully`);
       setEditTx(null);
       fetchTransactions();

@@ -3,6 +3,7 @@ import { AppContext } from '../types';
 import { authMiddleware } from '../middleware/auth';
 import { requirePermission, requireAnyPermission } from '../middleware/permissions';
 import { memoryStore } from '../store';
+import { computeDetailedPurchaseCorrection, type PurchaseCostAllocationEntry } from '../domain-services';
 import { recordAuditLog } from '../audit';
 import {
   PurchaseDocument,
@@ -12,7 +13,7 @@ import {
   calculateRoundOff,
 } from '@bizledger/shared';
 import { upsertPurchaseDocRel, upsertApprovalRequestRel, upsertLandedCostAdjustmentRel } from '../db-enterprise';
-import { upsertDocumentRel, insertJournalEntryRel, allocateNextDocNoRel, upsertItemRel } from '../db-relational';
+import { upsertDocumentRel, insertJournalEntryRel, allocateNextDocNoRel, upsertItemRel, updateItemAvgCostOnlyRel, insertPurchasePriceAdjustmentRel } from '../db-relational';
 import {
   resolveEffectiveBusinessId,
   resolveEffectiveBranchId,
@@ -123,8 +124,8 @@ purchaseOps.post(
           assertBranchAccess(c, src.branchId);
           if (client) {
             const lockRes = await client.query(
-              `SELECT party_id, branch_id, warehouse_id, status, approval_status, lines, version FROM purchase_documents WHERE id = $1 FOR UPDATE`,
-              [src.id]
+              `SELECT party_id, branch_id, warehouse_id, status, approval_status, lines, version FROM purchase_documents WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+              [src.id, businessId]
             );
             if (lockRes.rowCount && lockRes.rows[0]) {
               const r = lockRes.rows[0];
@@ -203,7 +204,7 @@ purchaseOps.post(
           version: 1,
         };
         memoryStore.enterprise.purchaseDocuments.push(doc);
-        if (client) await upsertPurchaseDocRel(client, doc);
+        if (client && kind !== 'grn') await upsertPurchaseDocRel(client, doc);
 
         if (src) {
           if (kind === 'purchase_order') {
@@ -212,7 +213,8 @@ purchaseOps.post(
             if (client) await upsertPurchaseDocRel(client, src);
           } else if (kind === 'grn') {
             for (const gLine of doc.lines) {
-              const poLine = src.lines.find((pl) => pl.id === (gLine as any).sourceLineId || pl.itemId === gLine.itemId);
+              const gSrcLineId = (gLine as any).sourceLineId;
+              const poLine = src.lines.find((pl) => pl.id === gSrcLineId || (!gSrcLineId && pl.itemId === gLine.itemId));
               if (poLine) {
                 poLine.fulfilledQty = Number(((poLine.fulfilledQty || 0) + gLine.qty).toFixed(4));
               }
@@ -230,7 +232,7 @@ purchaseOps.post(
           const accrualAcc = await ensureSystemAccount(businessId, '1090', 'Unbilled GRN Accrual', 'liability', client);
           let receiptValue = 0;
           for (const l of doc.lines) {
-            await adjustStockAndBatch({
+            const receiptMovementId = await adjustStockAndBatch({
               businessId,
               itemId: l.itemId || '',
               warehouseId: whId,
@@ -244,8 +246,10 @@ purchaseOps.post(
               notes: `GRN ${doc.docNo}`,
               client,
             });
+            if (receiptMovementId) Object.assign(l, { receiptMovementId });
             receiptValue += Math.round(l.qty * l.rate);
           }
+          if (client) await upsertPurchaseDocRel(client, doc);
           if (receiptValue > 0) {
             const je = memoryStore.createJournalEntry({
               businessId,
@@ -317,74 +321,118 @@ purchaseOps.post(
     if (grn.status === 'converted' || grn.status === 'partially_converted' || grn.lines.some((l) => (l.fulfilledQty || 0) > 0)) {
       return c.json({ error: { code: 'GRN_ALREADY_BILLED', message: 'Cannot reverse a GRN that has already been billed' } }, 400);
     }
-    const lockedUntil = memoryStore.isDateLocked(businessId, grn.docDate);
+    const todayIso = new Date().toISOString().split('T')[0];
+    const lockedUntil = memoryStore.isDateLocked(businessId, grn.docDate) || memoryStore.isDateLocked(businessId, todayIso);
     if (lockedUntil) {
       return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
     }
 
     const whId = grn.warehouseId || getOrCreateDefaultWarehouse(businessId).id;
-    const result = await withEntityLock(`purchase_doc:${grn.sourceDocId || grn.id}`, () =>
-      memoryStore.runAtomic(async (client) => {
-        const invAcc = await ensureSystemAccount(businessId, '1060', 'Inventory Asset', 'asset', client);
-        const accrualAcc = await ensureSystemAccount(businessId, '1090', 'Unbilled GRN Accrual', 'liability', client);
-        let reversalValue = 0;
+    let result: any;
+    try {
+      result = await withEntityLock(`purchase_doc:${grn.id}`, () =>
+        memoryStore.runAtomic(async (client) => {
+          // CA-08: Lock GRN row in PostgreSQL FIRST and reload authoritative status & lines
+          if (client) {
+            const lockGrnRes = await client.query(
+              `SELECT status, lines, version, source_doc_id FROM purchase_documents WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+              [grn.id, businessId]
+            );
+            if (!lockGrnRes.rows[0]) {
+              throw Object.assign(new Error('GRN not found in database'), { status: 404, code: 'NOT_FOUND' });
+            }
+            grn.status = lockGrnRes.rows[0].status;
+            grn.lines = Array.isArray(lockGrnRes.rows[0].lines) ? lockGrnRes.rows[0].lines : grn.lines;
+            grn.version = Number(lockGrnRes.rows[0].version || grn.version);
+          }
 
-        for (const l of grn.lines) {
-          await adjustStockAndBatch({
-            businessId,
-            itemId: l.itemId || '',
-            warehouseId: whId,
-            batchId: l.batchId || null,
-            deltaQty: -l.qty,
-            unitCost: l.rate,
-            refType: 'grn_reversal',
-            refId: grn.id,
-            notes: `Reverse GRN ${grn.docNo}`,
-            client,
-          });
-          reversalValue += Math.round(l.qty * l.rate);
-        }
+          if (grn.status === 'cancelled') {
+            throw Object.assign(new Error('GRN is already cancelled/reversed'), { status: 409, code: 'ALREADY_REVERSED' });
+          }
+          if (grn.status === 'converted' || grn.status === 'partially_converted' || grn.lines.some((l) => (l.fulfilledQty || 0) > 0)) {
+            throw Object.assign(new Error('Cannot reverse a GRN that has already been billed'), { status: 409, code: 'GRN_ALREADY_BILLED' });
+          }
 
-        let reversalEntry: any = null;
-        if (reversalValue > 0) {
-          reversalEntry = memoryStore.createJournalEntry({
-            businessId,
-            entryDate: new Date().toISOString().split('T')[0],
-            narration: `GRN Reversal ${grn.docNo}`,
-            sourceType: 'grn_reversal',
-            sourceId: grn.id,
-            createdBy: user.id,
-            lines: [
-              { accountId: accrualAcc.id, partyId: grn.partyId || null, debit: reversalValue, credit: 0 },
-              { accountId: invAcc.id, debit: 0, credit: reversalValue },
-            ],
-          });
-          if (client) await insertJournalEntryRel(client, reversalEntry);
-        }
+          let lockedPo: any = null;
+          if (grn.sourceDocId) {
+            lockedPo = memoryStore.enterprise.purchaseDocuments.find((p) => p.id === grn.sourceDocId && p.businessId === businessId) || null;
+            if (client) {
+              const lockPoRes = await client.query(
+                `SELECT status, lines, version FROM purchase_documents WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+                [grn.sourceDocId, businessId]
+              );
+              if (lockPoRes.rows[0] && lockedPo) {
+                lockedPo.status = lockPoRes.rows[0].status;
+                lockedPo.lines = Array.isArray(lockPoRes.rows[0].lines) ? lockPoRes.rows[0].lines : lockedPo.lines;
+                lockedPo.version = Number(lockPoRes.rows[0].version || lockedPo.version);
+              }
+            }
+          }
 
-        if (grn.sourceDocId) {
-          const po = memoryStore.enterprise.purchaseDocuments.find((p) => p.id === grn.sourceDocId && p.businessId === businessId);
-          if (po) {
+          const invAcc = await ensureSystemAccount(businessId, '1060', 'Inventory Asset', 'asset', client);
+          const accrualAcc = await ensureSystemAccount(businessId, '1090', 'Unbilled GRN Accrual', 'liability', client);
+          let reversalValue = 0;
+
+          for (const l of grn.lines) {
+            await adjustStockAndBatch({
+              businessId,
+              itemId: l.itemId || '',
+              warehouseId: whId,
+              batchId: l.batchId || null,
+              deltaQty: -l.qty,
+              unitCost: l.rate,
+              refType: 'grn_reversal',
+              refId: grn.id,
+              notes: `Reverse GRN ${grn.docNo}`,
+              client,
+            });
+            reversalValue += Math.round(l.qty * l.rate);
+          }
+
+          let reversalEntry: any = null;
+          if (reversalValue > 0) {
+            reversalEntry = memoryStore.createJournalEntry({
+              businessId,
+              entryDate: new Date().toISOString().split('T')[0],
+              narration: `GRN Reversal ${grn.docNo}`,
+              sourceType: 'grn_reversal',
+              sourceId: grn.id,
+              createdBy: user.id,
+              lines: [
+                { accountId: accrualAcc.id, partyId: grn.partyId || null, debit: reversalValue, credit: 0 },
+                { accountId: invAcc.id, debit: 0, credit: reversalValue },
+              ],
+            });
+            if (client) await insertJournalEntryRel(client, reversalEntry);
+          }
+
+          if (lockedPo) {
             for (const gLine of grn.lines) {
-              const poLine = po.lines.find((pl) => pl.id === (gLine as any).sourceLineId || pl.itemId === gLine.itemId);
+              const gSrcLineId = (gLine as any).sourceLineId;
+              const poLine = lockedPo.lines.find((pl: any) => pl.id === gSrcLineId || (!gSrcLineId && pl.itemId === gLine.itemId));
               if (poLine) {
                 poLine.fulfilledQty = Math.max(0, Number(((poLine.fulfilledQty || 0) - gLine.qty).toFixed(4)));
               }
             }
-            const anyReceived = po.lines.some((pl) => (pl.fulfilledQty || 0) > 0);
-            po.status = anyReceived ? 'partially_converted' : 'open';
-            po.version += 1;
-            if (client) await upsertPurchaseDocRel(client, po);
+            const anyReceived = lockedPo.lines.some((pl: any) => (pl.fulfilledQty || 0) > 0);
+            lockedPo.status = anyReceived ? 'partially_converted' : 'open';
+            lockedPo.version += 1;
+            if (client) await upsertPurchaseDocRel(client, lockedPo);
           }
-        }
 
-        grn.status = 'cancelled';
-        grn.version += 1;
-        if (client) await upsertPurchaseDocRel(client, grn);
-        recordAuditLog({ businessId, userId: user.id, action: 'GRN_REVERSED', entity: 'purchase_documents', entityId: grn.id, details: { docNo: grn.docNo, reversalValue }, client });
-        return { grn, reversalEntry };
-      })
-    );
+          grn.status = 'cancelled';
+          grn.version += 1;
+          if (client) await upsertPurchaseDocRel(client, grn);
+          recordAuditLog({ businessId, userId: user.id, action: 'GRN_REVERSED', entity: 'purchase_documents', entityId: grn.id, details: { docNo: grn.docNo, reversalValue }, client });
+          return { grn, reversalEntry };
+        })
+      );
+    } catch (err: any) {
+      if (err?.status) {
+        return c.json({ error: { code: err.code || 'GRN_REVERSE_ERROR', message: err.message } }, err.status);
+      }
+      throw err;
+    }
 
     return c.json(result);
   }
@@ -555,7 +603,7 @@ purchaseOps.post('/documents/:id/convert-to-bill', requirePermission('purchase_b
     createdBill = await withEntityLock(`purchase_doc:${grn.id}`, () =>
       memoryStore.runAtomic(async (client) => {
         if (client) {
-          const lockRes = await client.query(`SELECT status, lines, version FROM purchase_documents WHERE id = $1 FOR UPDATE`, [grn.id]);
+          const lockRes = await client.query(`SELECT status, lines, version FROM purchase_documents WHERE id = $1 AND business_id = $2 FOR UPDATE`, [grn.id, businessId]);
           if (lockRes.rowCount && lockRes.rows[0]) {
             grn.status = lockRes.rows[0].status;
             grn.lines = Array.isArray(lockRes.rows[0].lines) ? lockRes.rows[0].lines : grn.lines;
@@ -566,10 +614,78 @@ purchaseOps.post('/documents/:id/convert-to-bill', requirePermission('purchase_b
           throw Object.assign(new Error('GRN already billed or cancelled'), { status: 400, code: 'ALREADY_BILLED' });
         }
 
-        // ERP-019/020: Re-validate 3-way match & remaining open GRN quantities strictly INSIDE row lock
+        // ERP-019/020 + FINAL-10 + RC-09: Strict non-negotiable integrity validation BEFORE matching or override confirmation
+        if (overrideLines) {
+          const seenExplicitIds = new Set<string>();
+          for (const ol of overrideLines) {
+            const qtyNum = Number(ol.qty);
+            const rateNum = Number(ol.rate);
+            if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
+              throw Object.assign(new Error(`Invalid bill quantity (${ol.qty}) for item ${ol.itemId}`), {
+                status: 400,
+                code: 'INVALID_QUANTITY',
+              });
+            }
+            if (!Number.isFinite(rateNum) || rateNum < 0) {
+              throw Object.assign(new Error(`Invalid bill rate (${ol.rate}) for item ${ol.itemId}`), {
+                status: 400,
+                code: 'INVALID_RATE',
+              });
+            }
+            if (ol.sourceLineId && ol.grnLineId && ol.sourceLineId !== ol.grnLineId) {
+              throw Object.assign(
+                new Error(`Conflicting sourceLineId (${ol.sourceLineId}) and grnLineId (${ol.grnLineId})`),
+                { status: 400, code: 'CONFLICTING_SOURCE_LINE' }
+              );
+            }
+            const explicitId = ol.sourceLineId || ol.grnLineId;
+            if (explicitId) {
+              if (seenExplicitIds.has(explicitId)) {
+                throw Object.assign(new Error(`Duplicate GRN line override requested for ${explicitId}`), {
+                  status: 400,
+                  code: 'DUPLICATE_SOURCE_LINE',
+                });
+              }
+              seenExplicitIds.add(explicitId);
+              const matchedLine = grn.lines.find((l) => l.id === explicitId);
+              if (!matchedLine) {
+                throw Object.assign(new Error(`GRN line ${explicitId} does not exist on GRN ${grn.docNo}`), {
+                  status: 400,
+                  code: 'INVALID_SOURCE_LINE',
+                });
+              }
+              if (ol.itemId && matchedLine.itemId && ol.itemId !== matchedLine.itemId) {
+                throw Object.assign(new Error(`Item ID (${ol.itemId}) does not match GRN line ${explicitId}`), {
+                  status: 400,
+                  code: 'ITEM_LINE_MISMATCH',
+                });
+              }
+              const openQty = Math.max(0, Number(matchedLine.qty || 0) - Number(matchedLine.fulfilledQty || 0));
+              if (qtyNum > openQty) {
+                throw Object.assign(new Error(`Bill qty (${qtyNum}) exceeds open GRN qty (${openQty}) for ${matchedLine.description}`), {
+                  status: 400,
+                  code: 'EXCESS_BILL_QTY',
+                });
+              }
+            } else if (ol.itemId) {
+              const matchingOpen = grn.lines.filter(
+                (l) => l.itemId === ol.itemId && Math.max(0, Number(l.qty || 0) - Number(l.fulfilledQty || 0)) > 0
+              );
+              if (matchingOpen.length > 1) {
+                throw Object.assign(
+                  new Error(`Ambiguous item-only override for ${ol.itemId}: multiple open GRN lines exist. Specify sourceLineId.`),
+                  { status: 400, code: 'AMBIGUOUS_ITEM_LINE' }
+                );
+              }
+            }
+          }
+        }
         if (overrideLines && !body.overrideConfirmed) {
           for (const ol of overrideLines) {
-            const gl = grn.lines.find((l) => l.id === (ol.sourceLineId || ol.grnLineId)) || grn.lines.find((l) => l.itemId === ol.itemId);
+            const explicitId = ol.sourceLineId || ol.grnLineId;
+            const gl = explicitId
+              ? grn.lines.find((l) => l.id === explicitId)
+              : grn.lines.find((l) => l.itemId === ol.itemId);
             const pl = gl?.sourceLineId
               ? po?.lines.find((l) => l.id === gl.sourceLineId)
               : po?.lines.find((l) => l.itemId === ol.itemId);
@@ -589,11 +705,41 @@ purchaseOps.post('/documents/:id/convert-to-bill', requirePermission('purchase_b
           }
         }
 
+        // CA-03: Lock & reload authoritative stock_qty and avg_cost for all GRN item lines before price-variance calc
+        const billItemIds = Array.from(new Set(grn.lines.map((l) => l.itemId).filter(Boolean) as string[])).sort();
+        const dbItemLockMap = new Map<string, { stockQty: number; avgCost: number; purchasePrice: number; trackStock: boolean }>();
+        if (client && billItemIds.length > 0) {
+          const itLockRes = await client.query(
+            `SELECT id, stock_qty, avg_cost, purchase_price, track_stock
+             FROM items WHERE id = ANY($1::uuid[]) AND business_id = $2 ORDER BY id FOR UPDATE`,
+            [billItemIds, businessId]
+          );
+          for (const ir of itLockRes.rows) {
+            dbItemLockMap.set(ir.id, {
+              stockQty: Number(ir.stock_qty || 0),
+              avgCost: Number(ir.avg_cost ?? ir.purchase_price ?? 0),
+              purchasePrice: Number(ir.purchase_price || 0),
+              trackStock: Boolean(ir.track_stock),
+            });
+          }
+        }
+
         const consumedOverrideIdx = new Set<number>();
         const billLines: any[] = [];
+        const pendingPriceAdjustments: Array<{
+          grnLineId: string;
+          itemId: string;
+          origValue: number;
+          billedValue: number;
+          invVariance: number;
+          expenseVariance: number;
+          qtyAtBilling: number;
+          billedQty: number;
+        }> = [];
         let accrualClearTotal = 0;
         let invVariance = 0;
         let expenseVariance = 0;
+        const soldCosts: Array<PurchaseCostAllocationEntry & { itemId: string; id: string }> = [];
 
         for (const l of grn.lines) {
           const openQty = Math.max(0, Number(l.qty || 0) - Number(l.fulfilledQty || 0));
@@ -601,11 +747,14 @@ purchaseOps.post('/documents/:id/convert-to-bill', requirePermission('purchase_b
 
           let ovIdx = -1;
           if (overrideLines) {
+            // ERP-F06: Match explicit sourceLineId/grnLineId strictly; only allow itemId fallback when NO explicit line ID is provided
             ovIdx = overrideLines.findIndex(
               (o, i) => !consumedOverrideIdx.has(i) && (o.sourceLineId === l.id || o.grnLineId === l.id)
             );
             if (ovIdx === -1) {
-              ovIdx = overrideLines.findIndex((o, i) => !consumedOverrideIdx.has(i) && o.itemId === l.itemId);
+              ovIdx = overrideLines.findIndex(
+                (o, i) => !consumedOverrideIdx.has(i) && !o.sourceLineId && !o.grnLineId && o.itemId === l.itemId
+              );
             }
             if (ovIdx === -1) continue;
             consumedOverrideIdx.add(ovIdx);
@@ -651,18 +800,69 @@ purchaseOps.post('/documents/:id/convert-to-bill', requirePermission('purchase_b
           const lineVar = lineBilled - lineAccrual;
           if (lineVar !== 0) {
             const it = l.itemId ? memoryStore.items.find((i) => i.id === l.itemId && i.businessId === businessId) : null;
-            if (it && it.trackStock && Number(it.stockQty || 0) > 0) {
-              const ratio = Math.min(1, Number(it.stockQty || 0) / qty);
-              const invPart = Math.round(lineVar * ratio);
+            const dbIt = it ? dbItemLockMap.get(it.id) : undefined;
+            const authStockQty = dbIt ? dbIt.stockQty : Number(it?.stockQty || 0);
+            const authAvgCost = dbIt ? dbIt.avgCost : Number(it?.avgCost ?? it?.purchasePrice ?? l.rate);
+            const isTracked = dbIt ? dbIt.trackStock : Boolean(it?.trackStock);
+            if (it && isTracked) {
+              // Only the server-recorded receipt can establish which outbound movements
+              // consumed this GRN before billing. Preserve legacy split for older receipts.
+              const receiptId = (l as typeof l & { receiptMovementId?: string }).receiptMovementId;
+              let invPart = Math.round(lineVar * Math.min(1, Math.max(0, authStockQty) / qty));
+              if (client && receiptId) {
+                const receipt = await client.query(
+                  `SELECT balance_after, created_at FROM stock_movements
+                   WHERE id=$1 AND business_id=$2 AND item_id=$3 AND qty_delta > 0`, [receiptId, businessId, it.id]);
+                if (!receipt.rows.length) throw Object.assign(new Error('Missing GRN receipt movement'), {status: 409, code: 'MISSING_GRN_MOVEMENT'});
+                const history = await client.query(
+                  `SELECT id, movement_type, qty_delta, document_id FROM stock_movements
+                   WHERE business_id=$1 AND item_id=$2 AND created_at > $3 ORDER BY created_at, id`,
+                  [businessId, it.id, receipt.rows[0].created_at]);
+                const correction = computeDetailedPurchaseCorrection({
+                  oldValue: lineAccrual, newValue: lineBilled, currentStockQty: authStockQty,
+                  qtyAtPurchase: Number(receipt.rows[0].balance_after), currentAvgCost: authAvgCost,
+                  billDocId: grn.id,
+                  movements: history.rows.map((r: any) => ({ id: r.id, movementType: r.movement_type,
+                    qtyDelta: Number(r.qty_delta), documentId: r.document_id })),
+                });
+                invPart = correction.invDelta;
+                for (const part of correction.allocations) {
+                  soldCosts.push({ ...part, itemId: it.id, id: crypto.randomUUID() });
+                }
+              } else {
+                expenseVariance += lineVar - invPart;
+              }
+              const expPart = lineVar - invPart;
               invVariance += invPart;
-              expenseVariance += lineVar - invPart;
-              const curStock = Math.max(1, Number(it.stockQty || 0));
-              it.avgCost = Math.max(0, Math.round(Number(it.avgCost ?? it.purchasePrice ?? l.rate) + invPart / curStock));
-              if (client) await upsertItemRel(client, it);
+              if (authStockQty > 0 && invPart !== 0) {
+                const nextAvgCost = Math.max(0, Math.round(authAvgCost + invPart / authStockQty));
+                it.stockQty = authStockQty;
+                it.avgCost = nextAvgCost;
+                if (dbIt) dbIt.avgCost = nextAvgCost;
+                if (client) it.version = await updateItemAvgCostOnlyRel(client, it.id, businessId, nextAvgCost);
+              }
+              pendingPriceAdjustments.push({
+                grnLineId: l.id,
+                itemId: it.id,
+                origValue: lineAccrual,
+                billedValue: lineBilled,
+                invVariance: invPart,
+                expenseVariance: expPart,
+                qtyAtBilling: authStockQty,
+                billedQty: qty,
+              });
             } else {
               expenseVariance += lineVar;
             }
           }
+        }
+
+        // FINAL-10: Require every submitted override line to have been consumed exactly once
+        if (overrideLines && consumedOverrideIdx.size !== overrideLines.length) {
+          throw Object.assign(
+            new Error('One or more requested GRN override lines could not be matched to an open GRN line.'),
+            { status: 400, code: 'INVALID_SOURCE_LINE' }
+          );
         }
 
         if (billLines.length === 0) {
@@ -723,6 +923,12 @@ purchaseOps.post('/documents/:id/convert-to-bill', requirePermission('purchase_b
         else if (invVariance < 0) jeLines.push({ accountId: invAcc.id, debit: 0, credit: Math.abs(invVariance) });
         if (expenseVariance > 0) jeLines.push({ accountId: cogsAcc.id, debit: expenseVariance, credit: 0 });
         else if (expenseVariance < 0) jeLines.push({ accountId: cogsAcc.id, debit: 0, credit: Math.abs(expenseVariance) });
+        for (const part of soldCosts) {
+          const account = part.expenseAccountCode === '5060' ? cogsAcc
+            : await ensureSystemAccount(businessId, '5070', 'Inventory Adjustment / Shrinkage', 'expense', client);
+          const line = { id: part.id, accountId: account.id, debit: Math.max(0, part.amountPaise), credit: Math.max(0, -part.amountPaise) };
+          jeLines.push(line);
+        }
         if (cgstTotal > 0) jeLines.push({ accountId: inCgst.id, debit: cgstTotal, credit: 0 });
         if (sgstTotal > 0) jeLines.push({ accountId: inSgst.id, debit: sgstTotal, credit: 0 });
         if (igstTotal > 0) jeLines.push({ accountId: inIgst.id, debit: igstTotal, credit: 0 });
@@ -745,6 +951,32 @@ purchaseOps.post('/documents/:id/convert-to-bill', requirePermission('purchase_b
         if (client) {
           await insertJournalEntryRel(client, je);
           await upsertDocumentRel(client, newBill);
+          for (const part of soldCosts) {
+            await client.query(
+              `INSERT INTO purchase_cost_allocations
+               (id,business_id,purchase_doc_id,item_id,outbound_doc_id,outbound_movement_id,
+                outbound_movement_type,expense_account_code,allocated_paise,created_by)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+              [part.id, businessId, newBill.id, part.itemId, part.outboundDocId, part.outboundMovementId,
+               part.movementType, part.expenseAccountCode, part.amountPaise, user.id]);
+          }
+          // FA-02: Persist authoritative GRN-to-bill valuation adjustments for accurate reversal on void
+          for (const adj of pendingPriceAdjustments) {
+            await insertPurchasePriceAdjustmentRel(client, {
+              businessId,
+              documentId: newBill.id,
+              grnId: grn.id,
+              grnLineId: adj.grnLineId,
+              itemId: adj.itemId,
+              origValue: adj.origValue,
+              billedValue: adj.billedValue,
+              invVariance: adj.invVariance,
+              expenseVariance: adj.expenseVariance,
+              qtyAtBilling: adj.qtyAtBilling,
+              billedQty: adj.billedQty,
+              journalId: je.id,
+            });
+          }
         }
 
         grn.lines.forEach((l) => {
@@ -817,6 +1049,29 @@ purchaseOps.post('/documents/:id/landed-cost', requirePermission('purchase_order
       throw Object.assign(new Error('Selected payableAccountId does not belong to this business'), { status: 400, code: 'ACCOUNT_NOT_FOUND' });
     }
 
+    // CA-03: Lock affected items in sorted order inside PostgreSQL & reload authoritative stock_qty/avg_cost
+    const lcItemIds = Array.from(new Set(doc.lines.map((l) => l.itemId).filter(Boolean) as string[])).sort();
+    const lcItemMap = new Map<string, { stockQty: number; avgCost: number; purchasePrice: number; trackStock: boolean }>();
+    if (client && lcItemIds.length > 0) {
+      const itRes = await client.query(
+        `SELECT id, stock_qty, avg_cost, purchase_price, track_stock
+         FROM items WHERE id = ANY($1::uuid[]) AND business_id = $2 ORDER BY id FOR UPDATE`,
+        [lcItemIds, businessId]
+      );
+      for (const ir of itRes.rows) {
+        lcItemMap.set(ir.id, {
+          stockQty: Number(ir.stock_qty || 0),
+          avgCost: Number(ir.avg_cost ?? ir.purchase_price ?? 0),
+          purchasePrice: Number(ir.purchase_price || 0),
+          trackStock: Boolean(ir.track_stock),
+        });
+      }
+      await client.query(
+        `SELECT id FROM item_batches WHERE business_id = $1 AND item_id = ANY($2::uuid[]) ORDER BY id FOR UPDATE`,
+        [businessId, lcItemIds]
+      );
+    }
+
     let remainingToAllocate = amount;
     let totalInventoryAmount = 0;
     let totalCogsAmount = 0;
@@ -830,23 +1085,33 @@ purchaseOps.post('/documents/:id/landed-cost', requirePermission('purchase_order
       remainingToAllocate -= share;
 
       const item = memoryStore.items.find((i) => i.id === l.itemId && i.businessId === businessId);
+      const dbIt = item ? lcItemMap.get(item.id) : undefined;
+      const authStock = dbIt ? dbIt.stockQty : Number(item?.stockQty || 0);
+      const authAvg = dbIt ? dbIt.avgCost : Number(item?.avgCost ?? item?.purchasePrice ?? 0);
+      const isTracked = dbIt ? dbIt.trackStock : Boolean(item?.trackStock);
+
       const lineQty = Math.max(0.0001, Number(l.qty || 0));
       const whBatches = memoryStore.enterprise.itemBatches.filter(
         (b) => b.businessId === businessId && b.itemId === l.itemId && (!doc.warehouseId || b.warehouseId === doc.warehouseId) && !b.isQuarantined && Number(b.qty || 0) - Number(b.reservedQty || 0) > 0
       );
       const whBatchAvail = whBatches.reduce((s, b) => s + Math.max(0, Number(b.qty || 0) - Number(b.reservedQty || 0)), 0);
-      const rawInStock = whBatches.length > 0 ? Math.min(whBatchAvail, Number(item?.stockQty || 0)) : Number(item?.stockQty || 0);
-      const qtyInStockAtPosting = item && item.trackStock ? Math.min(lineQty, Math.max(0, rawInStock)) : 0;
-      const inStockRatio = item && item.trackStock ? Math.min(1, qtyInStockAtPosting / lineQty) : 0;
+      const rawInStock = whBatches.length > 0 ? Math.min(whBatchAvail, authStock) : authStock;
+      const qtyInStockAtPosting = item && isTracked ? Math.min(lineQty, Math.max(0, rawInStock)) : 0;
+      const inStockRatio = item && isTracked ? Math.min(1, qtyInStockAtPosting / lineQty) : 0;
       const inventoryPortion = Math.round(share * inStockRatio);
       const cogsPortion = share - inventoryPortion;
       totalInventoryAmount += inventoryPortion;
       totalCogsAmount += cogsPortion;
 
-      if (item && inventoryPortion > 0 && (item.stockQty || 0) > 0) {
-        const currentStockVal = Number(item.avgCost ?? item.purchasePrice ?? 0) * Number(item.stockQty || 0);
-        item.avgCost = Math.round((currentStockVal + inventoryPortion) / Number(item.stockQty || 1));
-        if (client) await upsertItemRel(client, item);
+      if (item && inventoryPortion > 0 && authStock > 0) {
+        const currentStockVal = authAvg * authStock;
+        const nextAvgCost = Math.round((currentStockVal + inventoryPortion) / authStock);
+        item.stockQty = authStock;
+        item.avgCost = nextAvgCost;
+        if (dbIt) dbIt.avgCost = nextAvgCost;
+        if (client) {
+          item.version = await updateItemAvgCostOnlyRel(client, item.id, businessId, nextAvgCost);
+        }
       }
 
       allocations.push({
@@ -936,9 +1201,9 @@ purchaseOps.post('/landed-cost/:adjId/reverse', requirePermission('purchase_orde
   let reversalEntry: any = null;
   try {
     reversalEntry = await withEntityLock(`landed_cost:${adj.id}`, async () =>
-      memoryStore.runAtomic(async (client) => {
+      memoryStore.runIsolatedTx(async (client, onCommit) => {
         if (client) {
-          const lockRes = await client.query(`SELECT id, status FROM landed_cost_adjustments WHERE id = $1 FOR UPDATE`, [adj.id]);
+          const lockRes = await client.query(`SELECT id, status FROM landed_cost_adjustments WHERE id = $1 AND business_id = $2 FOR UPDATE`, [adj.id, adj.businessId]);
           if (lockRes.rows[0]?.status === 'reversed') {
             throw Object.assign(new Error('Landed cost adjustment already reversed'), { statusCode: 409, code: 'ALREADY_REVERSED' });
           }
@@ -953,14 +1218,35 @@ purchaseOps.post('/landed-cost/:adjId/reverse', requirePermission('purchase_orde
           memoryStore.accounts.find((a) => a.id === adj.payableAccountId && a.businessId === adj.businessId) ||
           (await ensureSystemAccount(adj.businessId, '2055', 'Freight & Landed Cost Payable', 'liability', client));
 
+        const allocItemIds = Array.from(
+          new Set((adj.allocations || []).map((al: any) => al.itemId).filter(Boolean))
+        ).sort() as string[];
+        const dbItemState = new Map<string, { stockQty: number; avgCost: number; purchasePrice: number }>();
+        if (client && allocItemIds.length > 0) {
+          const itRes = await client.query(
+            `SELECT id, stock_qty, avg_cost, purchase_price FROM items WHERE id = ANY($1::uuid[]) AND business_id = $2 ORDER BY id FOR UPDATE`,
+            [allocItemIds, adj.businessId]
+          );
+          for (const r of itRes.rows) {
+            dbItemState.set(r.id, {
+              stockQty: Number(r.stock_qty || 0),
+              avgCost: Number(r.avg_cost ?? r.purchase_price ?? 0),
+              purchasePrice: Number(r.purchase_price || 0),
+            });
+          }
+        }
+
         let totalInvReversed = 0;
         let totalCogsReversed = 0;
+        const itemUpdates: Array<{ item: any; nextAvgCost: number }> = [];
 
         for (const alloc of adj.allocations || []) {
           const origInv = Number(alloc.inventoryPortion || 0);
           const origCogs = Number(alloc.cogsPortion || 0);
           const item = alloc.itemId ? memoryStore.items.find((i) => i.id === alloc.itemId && i.businessId === adj.businessId) : null;
-          const currentStock = Math.max(0, Number(item?.stockQty || 0));
+          const dbSt = item ? dbItemState.get(item.id) : undefined;
+          const currentStock = Math.max(0, dbSt ? dbSt.stockQty : Number(item?.stockQty || 0));
+          const curAvg = dbSt ? dbSt.avgCost : Number(item?.avgCost ?? item?.purchasePrice ?? 0);
           const origQtyInStock = Number(alloc.qtyInStockAtPosting ?? currentStock);
           const stillInStockRatio =
             item && item.trackStock && origInv > 0 && origQtyInStock > 0 ? Math.min(1, currentStock / origQtyInStock) : 0;
@@ -970,9 +1256,12 @@ purchaseOps.post('/landed-cost/:adjId/reverse', requirePermission('purchase_orde
           totalCogsReversed += origCogs + soldAfterPostingCogsRev;
 
           if (item && invRev > 0 && currentStock > 0) {
-            const curStockVal = Number(item.avgCost ?? item.purchasePrice ?? 0) * currentStock;
-            item.avgCost = Math.max(0, Math.round((curStockVal - invRev) / currentStock));
-            if (client) await upsertItemRel(client, item);
+            const curStockVal = curAvg * currentStock;
+            const nextAvgCost = Math.max(0, Math.round((curStockVal - invRev) / currentStock));
+            itemUpdates.push({ item, nextAvgCost });
+            if (client) {
+              item.version = await updateItemAvgCostOnlyRel(client, item.id, adj.businessId, nextAvgCost);
+            }
           }
         }
 
@@ -983,38 +1272,51 @@ purchaseOps.post('/landed-cost/:adjId/reverse', requirePermission('purchase_orde
         }
 
         const origJe = adj.journalId ? memoryStore.journalEntries.find((j) => j.id === adj.journalId) : null;
+        if (client && origJe) {
+          const jeLock = await client.query(`SELECT id, is_reversed FROM journal_entries WHERE id = $1 AND business_id = $2 FOR UPDATE`, [origJe.id, adj.businessId]);
+          if (jeLock.rows[0]?.is_reversed) {
+            throw Object.assign(new Error('Landed cost journal already reversed'), { statusCode: 409, code: 'ALREADY_REVERSED' });
+          }
+        }
+
         const revLines: Array<{ accountId: string; partyId?: string | null; debit: number; credit: number }> = [
           { accountId: payableAcc.id, debit: adj.totalAmount, credit: 0 },
         ];
         if (totalInvReversed > 0) revLines.push({ accountId: invAcc.id, debit: 0, credit: totalInvReversed });
         if (totalCogsReversed > 0) revLines.push({ accountId: cogsAcc.id, debit: 0, credit: totalCogsReversed });
 
-        const rev = memoryStore.createJournalEntry({
-          businessId: adj.businessId,
-          entryDate: reversalDate,
-          narration: `Reversal of Landed Cost ${adj.id}`,
-          sourceType: 'landed_cost_reversal',
-          sourceId: adj.id,
-          createdBy: user.id,
-          lines: revLines,
-        });
+        const rev = memoryStore.createJournalEntry(
+          {
+            businessId: adj.businessId,
+            entryDate: reversalDate,
+            narration: `Reversal of Landed Cost ${adj.id}`,
+            sourceType: 'landed_cost_reversal',
+            sourceId: adj.id,
+            createdBy: user.id,
+            lines: revLines,
+          },
+          true
+        );
+        const voidedAtIso = new Date().toISOString();
         if (origJe) {
           (rev as any).reversalOf = origJe.id;
-          (origJe as any).isReversed = true;
-          (origJe as any).reversedByEntryId = rev.id;
-          (origJe as any).voidedAt = new Date().toISOString();
-          if (client) await insertJournalEntryRel(client, origJe);
         }
+        // CR-02: Insert reversal journal FIRST before updating origJe.reversed_by_entry_id FK
         if (client) await insertJournalEntryRel(client, rev);
+        if (origJe && client) {
+          await client.query(
+            `UPDATE journal_entries SET is_reversed = true, reversed_by_entry_id = $1, voided_at = $2 WHERE id = $3 AND business_id = $4`,
+            [rev.id, voidedAtIso, origJe.id, adj.businessId]
+          );
+        }
 
-        adj.status = 'reversed';
-        adj.reversalJournalId = rev.id;
-        if (client) await upsertLandedCostAdjustmentRel(client, adj);
+        const nextAdj = { ...adj, status: 'reversed' as const, reversalJournalId: rev.id };
+        if (client) await upsertLandedCostAdjustmentRel(client, nextAdj);
         const srcDoc = memoryStore.enterprise.purchaseDocuments.find((d) => d.id === adj.sourceDocId);
-        if (srcDoc) {
-          srcDoc.landedCostTotal = Math.max(0, Number(srcDoc.landedCostTotal || 0) - adj.totalAmount);
-          srcDoc.version += 1;
-          if (client) await upsertPurchaseDocRel(client, srcDoc);
+        const nextLandedTotal = srcDoc ? Math.max(0, Number(srcDoc.landedCostTotal || 0) - adj.totalAmount) : 0;
+        const nextDocVer = srcDoc ? Number(srcDoc.version || 0) + 1 : 0;
+        if (srcDoc && client) {
+          await upsertPurchaseDocRel(client, { ...srcDoc, landedCostTotal: nextLandedTotal, version: nextDocVer });
         }
         recordAuditLog({
           businessId: adj.businessId,
@@ -1024,6 +1326,24 @@ purchaseOps.post('/landed-cost/:adjId/reverse', requirePermission('purchase_orde
           entityId: adj.id,
           details: { totalAmount: adj.totalAmount, inventoryReversed: totalInvReversed, cogsReversed: totalCogsReversed },
           client,
+        });
+
+        onCommit(() => {
+          for (const upd of itemUpdates) {
+            upd.item.avgCost = upd.nextAvgCost;
+          }
+          memoryStore.journalEntries.push(rev);
+          if (origJe) {
+            (origJe as any).isReversed = true;
+            (origJe as any).reversedByEntryId = rev.id;
+            (origJe as any).voidedAt = voidedAtIso;
+          }
+          adj.status = 'reversed';
+          adj.reversalJournalId = rev.id;
+          if (srcDoc) {
+            srcDoc.landedCostTotal = nextLandedTotal;
+            srcDoc.version = nextDocVer;
+          }
         });
         return rev;
       })

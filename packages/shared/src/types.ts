@@ -160,6 +160,8 @@ export interface StockMovement {
   movementType: 'sale' | 'purchase' | 'sale_return' | 'purchase_return' | 'void_reversal' | 'adjustment' | 'opening' | 'transfer_in' | 'transfer_out';
   qtyDelta: number;
   unitCost: number; // paise
+  totalCost?: number | null; // exact line value in paise when recorded (FA-09)
+  batchId?: string | null;
   balanceAfter: number;
   movementDate: string;
   reference?: string | null;
@@ -257,6 +259,7 @@ export interface StockReservation {
   id: string;
   businessId: string;
   orderId: string;
+  sourceLineId?: string | null;
   itemId: string;
   warehouseId?: string | null;
   batchId?: string | null;

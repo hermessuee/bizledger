@@ -2,6 +2,7 @@ import { MiddlewareHandler } from 'hono';
 import { AppContext } from '../types';
 import { verifyJwt, getJwtSecret } from '../jwt';
 import { memoryStore } from '../store';
+import { runWithRequestContext } from '../request-context';
 
 export const authMiddleware: MiddlewareHandler<AppContext> = async (c, next) => {
   const authHeader = c.req.header('Authorization');
@@ -109,5 +110,5 @@ export const authMiddleware: MiddlewareHandler<AppContext> = async (c, next) => 
   });
   c.set('businessId', activeBusinessId);
 
-  await next();
+  await runWithRequestContext({ businessId: activeBusinessId }, next);
 };

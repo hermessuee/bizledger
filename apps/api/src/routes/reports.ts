@@ -826,7 +826,7 @@ reports.get('/ageing', requirePermission('reports', 'view'), (c) => {
     if ((!isAll && doc.businessId !== targetBizId) || doc.status !== 'posted' || doc.docType !== docType) continue;
     if (branchScope && doc.branchId !== branchScope) continue;
     if (doc.docDate > asOfDate) continue;
-    // ERP-038: Reconstruct historical paidAmount as of asOfDate
+    // ERP-038 & CR-07: Reconstruct historical paidAmount as of asOfDate including payment allocations & delivery cheque settlements/bounces
     let paidAfterAsOf = 0;
     let voidedAfterAsOf = 0;
     for (const p of memoryStore.payments) {
@@ -840,6 +840,22 @@ reports.get('/ageing', requirePermission('reports', 'view'), (c) => {
         paidAfterAsOf += allocAmt;
       } else if (p.status === 'void' && p.payDate <= asOfDate && p.voidedAt && p.voidedAt.slice(0, 10) > asOfDate) {
         voidedAfterAsOf += allocAmt;
+      }
+    }
+    for (const del of memoryStore.enterprise.deliveries) {
+      if (del.businessId !== doc.businessId || del.documentId !== doc.id || !del.chequeId) continue;
+      const chq = memoryStore.cheques.find((ch) => ch.id === del.chequeId && ch.businessId === doc.businessId);
+      if (!chq) continue;
+      const chqJes = memoryStore.journalEntries.filter(
+        (j) => j.businessId === doc.businessId && j.sourceType === 'cheque' && j.sourceId === chq.id
+      );
+      const clearJe = chqJes.find((j) => (j.narration || '').includes('cleared in bank'));
+      const bounceJe = chqJes.find((j) => (j.narration || '').includes('BOUNCED'));
+      const clearDate = clearJe?.entryDate || chq.txnDate || chq.chequeDate;
+      if (chq.status === 'cleared' && del.settlementStatus === 'settled' && clearDate > asOfDate) {
+        paidAfterAsOf += Number(chq.amount || 0);
+      } else if (chq.status === 'bounced' && clearJe && clearDate <= asOfDate && bounceJe && bounceJe.entryDate > asOfDate) {
+        voidedAfterAsOf += Number(chq.amount || 0);
       }
     }
     const paidAsOf = Math.max(0, Number(doc.paidAmount || 0) - paidAfterAsOf + voidedAfterAsOf);

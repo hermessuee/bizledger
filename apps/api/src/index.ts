@@ -138,16 +138,104 @@ app.onError((err: any, c) => {
   );
 });
 
-// Health check with PostgreSQL persistence status
-app.get('/api/health', (c) =>
-  c.json({
-    status: 'ok',
-    time: new Date().toISOString(),
-    database: Boolean(c.env?.DATABASE_URL || process.env.DATABASE_URL),
-    hydrated: memoryStore.isHydrated,
-    businessesCount: memoryStore.businesses.length,
-  })
-);
+// Readiness / Health check verifying live PostgreSQL connectivity, required migrations (013/014), schema & hydration
+app.get('/api/health', async (c) => {
+  const pool = memoryStore.getPool();
+  const hasDbUrl = Boolean(c.env?.DATABASE_URL || process.env.DATABASE_URL);
+  const isMemoryTestMode =
+    process.env?.ALLOW_MEMORY_STORE_FOR_TESTS === 'true' ||
+    process.env?.NODE_ENV === 'test' ||
+    Boolean((globalThis as any).__vitest_worker__);
+
+  if (hasDbUrl && !pool) {
+    return c.json(
+      { status: 'degraded', ready: false, time: new Date().toISOString(), database: false, hydrated: false },
+      503
+    );
+  }
+  if (!pool) {
+    if (!isMemoryTestMode) {
+      return c.json(
+        { status: 'degraded', ready: false, time: new Date().toISOString(), database: false, schema: false, hydrated: false },
+        503
+      );
+    }
+    return c.json({
+      status: 'ok',
+      ready: true,
+      time: new Date().toISOString(),
+      database: false,
+      hydrated: memoryStore.isHydrated,
+    });
+  }
+
+  try {
+    await pool.query('SELECT 1');
+    const reqTables = await pool.query(
+      `SELECT
+         to_regclass('public.documents') IS NOT NULL AS docs,
+         to_regclass('public.journal_entries') IS NOT NULL AS jes,
+         to_regclass('public.refresh_tokens') IS NOT NULL AS rts,
+         to_regclass('public.cheque_documents') IS NOT NULL AS cds,
+         to_regclass('public.document_batch_allocations') IS NOT NULL AS dba,
+         to_regclass('public.fixed_asset_depreciations') IS NOT NULL AS fad,
+         to_regclass('public.fixed_asset_depreciation_runs') IS NOT NULL AS fadr,
+         to_regclass('public.recurring_executions') IS NOT NULL AS re,
+         to_regclass('public.idempotency_keys') IS NOT NULL AS ik,
+         to_regclass('public.purchase_price_adjustments') IS NOT NULL AS ppa,
+         to_regclass('public.schema_migrations') IS NOT NULL AS sm`
+    );
+    const tRow = reqTables.rows[0] || {};
+    const tablesOk = Boolean(
+      tRow.docs && tRow.jes && tRow.rts && tRow.cds && tRow.dba && tRow.fad && tRow.fadr && tRow.re && tRow.ik && tRow.ppa && tRow.sm
+    );
+
+    let migrationsOk = false;
+    let columnsOk = false;
+    if (tablesOk) {
+      const migRes = await pool.query(
+        `SELECT COUNT(*)::int AS cnt FROM schema_migrations
+         WHERE filename IN ('013_critical_erp_stabilization.sql', '014_final_audit_hardening.sql', '015_final_audit_fa01_fa10.sql')`
+      );
+      migrationsOk = Number(migRes.rows[0]?.cnt || 0) === 3;
+
+      const colRes = await pool.query(
+        `SELECT COUNT(*)::int AS cnt FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND (
+             (table_name = 'refresh_tokens' AND column_name = 'token_lookup_hash')
+             OR (table_name = 'idempotency_keys' AND column_name = 'tx_committed')
+             OR (table_name = 'idempotency_keys' AND column_name = 'owner_token')
+             OR (table_name = 'idempotency_keys' AND column_name = 'lease_expires_at')
+             OR (table_name = 'businesses' AND column_name = 'maintenance_mode')
+             OR (table_name = 'stock_reservations' AND column_name = 'source_line_id')
+             OR (table_name = 'stock_movements' AND column_name = 'total_cost')
+           )`
+      );
+      columnsOk = Number(colRes.rows[0]?.cnt || 0) === 7;
+    }
+
+    const schemaOk = tablesOk && migrationsOk && columnsOk;
+    const ready = schemaOk && memoryStore.isHydrated;
+    return c.json(
+      {
+        status: ready ? 'ok' : 'degraded',
+        ready,
+        time: new Date().toISOString(),
+        database: true,
+        schema: schemaOk,
+        migrations: migrationsOk,
+        hydrated: memoryStore.isHydrated,
+      },
+      ready ? 200 : 503
+    );
+  } catch {
+    return c.json(
+      { status: 'degraded', ready: false, time: new Date().toISOString(), database: false, hydrated: memoryStore.isHydrated },
+      503
+    );
+  }
+});
 
 // Mount API v1 routes
 app.route('/api/v1/auth', authRoutes);

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import { app } from '../src/index';
 import { memoryStore } from '../src/store';
 
-const DB_URL = process.env.DEV_PHASE1_DATABASE_URL || process.env.DEV_V3_DATABASE_URL || '';
+const DB_URL = process.env.DEV_PHASE1_DATABASE_URL || process.env.DEV_V3_DATABASE_URL || process.env.DATABASE_URL || '';
 
 async function loginAs(usernameOrEmail: string, password: string) {
   const res = await app.request('/api/v1/auth/login', {
@@ -165,8 +165,10 @@ describe('Independent Codex Audit Remediation Regression (ERP-001..ERP-040)', ()
     });
     expect(purRes.status).toBe(201);
     const purBill = (await purRes.json()).document;
-    expect(trackedItem.stockQty).toBe(20);
-    expect(trackedItem.avgCost).toBe(15000);
+    const getTracked = () => memoryStore.items.find((i) => i.id === trackedItem.id)!;
+    const getService = () => memoryStore.items.find((i) => i.id === serviceItem.id)!;
+    expect(getTracked().stockQty).toBe(20);
+    expect(getTracked().avgCost).toBe(15000);
 
     // Sell 15 units + 2 service units (ERP-011: serviceItem.stockQty stays 0)
     const saleRes = await app.request('/api/v1/documents', {
@@ -191,8 +193,8 @@ describe('Independent Codex Audit Remediation Regression (ERP-001..ERP-040)', ()
     });
     expect(saleRes.status).toBe(201);
     const saleInv = (await saleRes.json()).document;
-    expect(trackedItem.stockQty).toBe(5);
-    expect(serviceItem.stockQty).toBe(0);
+    expect(getTracked().stockQty).toBe(5);
+    expect(getService().stockQty).toBe(0);
 
     // ERP-016: Cannot void purchase bill after 15 units were sold (remaining 5 < 10)
     const blockedVoidPur = await app.request(`/api/v1/documents/${purBill.id}/void`, {
@@ -200,14 +202,17 @@ describe('Independent Codex Audit Remediation Regression (ERP-001..ERP-040)', ()
       headers: hdrs,
       body: '{}',
     });
-    expect(blockedVoidPur.status).toBe(400);
+    expect(blockedVoidPur.status).toBe(409);
+    expect((await blockedVoidPur.json()).error.code).toBe('CONSUMED_PURCHASE_VOID_LOCKED');
+    expect(getTracked().stockQty).toBe(5);
+    expect(getTracked().avgCost).toBe(15000);
 
     // Void sale first -> stock back to 20 -> then void purchase bill -> stock back to 10 & avgCost=10000
     expect((await app.request(`/api/v1/documents/${saleInv.id}/void`, { method: 'POST', headers: hdrs, body: '{}' })).status).toBe(200);
-    expect(trackedItem.stockQty).toBe(20);
+    expect(getTracked().stockQty).toBe(20);
     expect((await app.request(`/api/v1/documents/${purBill.id}/void`, { method: 'POST', headers: hdrs, body: '{}' })).status).toBe(200);
-    expect(trackedItem.stockQty).toBe(10);
-    expect(trackedItem.avgCost).toBe(10000);
+    expect(getTracked().stockQty).toBe(10);
+    expect(getTracked().avgCost).toBe(10000);
 
     // ERP-004: Bulk imported invoice must post GL journal with COGS + Inventory (entryId set)
     const impInvRes = await app.request('/api/v1/imports/invoices', {
@@ -221,7 +226,7 @@ describe('Independent Codex Audit Remediation Regression (ERP-001..ERP-040)', ()
     const impDoc = memoryStore.documents.find((d) => d.businessId === businessId && d.partyId === customer.id && d.docType === 'sales_invoice' && d.status === 'posted' && d.docDate === '2026-11-05')!;
     expect(impDoc).toBeDefined();
     expect(impDoc.entryId).toBeTruthy();
-    expect(trackedItem.stockQty).toBe(8);
+    expect(getTracked().stockQty).toBe(8);
   });
 
   it('ERP-005/025/026: cheque delivery PDC lifecycle, cancel reversal, and DELETE period/contra-reversal', async () => {

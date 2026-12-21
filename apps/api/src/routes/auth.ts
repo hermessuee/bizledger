@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Hono } from 'hono';
 import { loginSchema, refreshTokenSchema, changePasswordSchema, MENU_KEYS } from '@bizledger/shared';
 import { AppContext } from '../types';
@@ -9,6 +10,11 @@ import { recordAuditLog } from '../audit';
 import { upsertBusinessRel, upsertAccountRel, upsertUserRel } from '../db-relational';
 import { verifyTotpWithStep, decryptTotpSecret, matchAndConsumeRecoveryCode } from '../enterprise-utils';
 import { updateUserEnterpriseRel } from '../db-enterprise';
+import { revokeUserRefreshTokensTx } from '../domain-services';
+
+function computeTokenLookupHash(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
 
 const auth = new Hono<AppContext>();
 const ACCESS_TOKEN_EXPIRY = 15 * 60; // 15 minutes
@@ -122,9 +128,6 @@ auth.post('/login', async (c) => {
     if (otpCheck.valid) {
       const matchedStep = otpCheck.matchedStep ?? 0;
       const prevStep = user.lastTotpStep;
-      user.lastTotpStep = matchedStep;
-      user.totpFailedAttempts = 0;
-      user.totpLockedUntil = null;
       await memoryStore.runAtomic(async (client) => {
         if (client) {
           // ERP-034: Atomic conditional update prevents concurrent OTP replay
@@ -142,6 +145,9 @@ auth.post('/login', async (c) => {
           }
         }
       });
+      user.lastTotpStep = matchedStep;
+      user.totpFailedAttempts = 0;
+      user.totpLockedUntil = null;
     } else {
       const recCheck = await matchAndConsumeRecoveryCode(user.recoveryCodes, providedCode);
       if (!recCheck.matched) {
@@ -192,17 +198,20 @@ auth.post('/login', async (c) => {
     secret
   );
 
-  // Create Refresh Token
+  // Create Refresh Token with indexed lookup hash + token family ID (CR-08)
   const refreshToken = generateRandomHex(32);
+  const tokenLookupHash = computeTokenLookupHash(refreshToken);
+  const familyId = crypto.randomUUID();
   const tokenHash = await hashPassword(refreshToken, 2000);
   const rtRecord = {
     id: crypto.randomUUID(),
     userId: user.id,
     tokenHash,
+    tokenLookupHash,
+    familyId,
     expiresAt: new Date(Date.now() + REFRESH_TOKEN_EXPIRY_MS),
     revoked: false,
   };
-  memoryStore.refreshTokens.push(rtRecord);
 
   await memoryStore.runAtomic(async (client) => {
     if (client) {
@@ -212,8 +221,9 @@ auth.post('/login', async (c) => {
         [user.id, user.lastLoginAt]
       );
       await client.query(
-        `INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, revoked) VALUES ($1,$2,$3,$4,$5)`,
-        [rtRecord.id, rtRecord.userId, rtRecord.tokenHash, rtRecord.expiresAt.toISOString(), false]
+        `INSERT INTO refresh_tokens (id, user_id, token_hash, token_lookup_hash, family_id, expires_at, revoked)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+        [rtRecord.id, rtRecord.userId, rtRecord.tokenHash, tokenLookupHash, familyId, rtRecord.expiresAt.toISOString(), false]
       );
     }
     recordAuditLog({
@@ -224,6 +234,7 @@ auth.post('/login', async (c) => {
       client,
     });
   });
+  memoryStore.refreshTokens.push(rtRecord);
 
   const business =
     user.role === 'super_admin' && (user.businessId === 'all' || !user.businessId)
@@ -304,15 +315,18 @@ auth.post('/register', async (c) => {
   );
 
   const refreshToken = generateRandomHex(32);
+  const regLookupHash = computeTokenLookupHash(refreshToken);
+  const regFamilyId = crypto.randomUUID();
   const tokenHash = await hashPassword(refreshToken, 10000);
   const rtRecord = {
     id: crypto.randomUUID(),
     userId: user.id,
     tokenHash,
+    tokenLookupHash: regLookupHash,
+    familyId: regFamilyId,
     expiresAt: new Date(Date.now() + REFRESH_TOKEN_EXPIRY_MS),
     revoked: false,
   };
-  memoryStore.refreshTokens.push(rtRecord);
 
   await memoryStore.runAtomic(async (client) => {
     if (client) {
@@ -322,8 +336,9 @@ auth.post('/register', async (c) => {
       }
       await upsertUserRel(client, user);
       await client.query(
-        `INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, revoked) VALUES ($1,$2,$3,$4,$5)`,
-        [rtRecord.id, rtRecord.userId, rtRecord.tokenHash, rtRecord.expiresAt.toISOString(), false]
+        `INSERT INTO refresh_tokens (id, user_id, token_hash, token_lookup_hash, family_id, expires_at, revoked)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+        [rtRecord.id, rtRecord.userId, rtRecord.tokenHash, regLookupHash, regFamilyId, rtRecord.expiresAt.toISOString(), false]
       );
     }
     recordAuditLog({
@@ -336,6 +351,7 @@ auth.post('/register', async (c) => {
       client,
     });
   });
+  memoryStore.refreshTokens.push(rtRecord);
 
   return c.json(
     {
@@ -359,7 +375,7 @@ auth.post('/register', async (c) => {
   );
 });
 
-// POST /auth/refresh
+// POST /auth/refresh (CR-08: PostgreSQL-authoritative indexed lookup, atomic rotation, fail-closed on DB errors)
 auth.post('/refresh', async (c) => {
   const body = await c.req.json();
   const parsed = refreshTokenSchema.safeParse(body);
@@ -368,54 +384,203 @@ auth.post('/refresh', async (c) => {
   }
 
   const { refreshToken } = parsed.data;
-
-  // Find valid refresh token (ERP-033: query PostgreSQL directly if available so multi-instance / restarts work)
+  const lookupHash = computeTokenLookupHash(refreshToken);
   const now = new Date();
-  let matchedTokenId: string | null = null;
-  let user: typeof memoryStore.users[0] | null = null;
-
   const pool = memoryStore.getPool();
-  if (pool) {
-    try {
-      const dbRes = await pool.query(
-        `SELECT id, user_id, token_hash, expires_at FROM refresh_tokens
-         WHERE revoked = false AND expires_at > now()
-         ORDER BY expires_at DESC LIMIT 200`
-      );
-      for (const row of dbRes.rows) {
-        if (await verifyPassword(refreshToken, row.token_hash)) {
-          matchedTokenId = row.id;
-          user = memoryStore.users.find((u) => u.id === row.user_id) || null;
-          break;
-        }
-      }
-    } catch {}
-  }
 
-  if (!matchedTokenId) {
-    for (const record of memoryStore.refreshTokens) {
-      if (!record.revoked && new Date(record.expiresAt) > now) {
-        if (await verifyPassword(refreshToken, record.tokenHash)) {
-          matchedTokenId = record.id;
-          user = memoryStore.users.find((u) => u.id === record.userId) || null;
-          break;
+  if (pool) {
+    let client: any = null;
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
+
+      // 1. Direct indexed O(1) lookup by SHA-256 lookup hash
+      let matchedRow: any = null;
+      const directRes = await client.query(
+        `SELECT id, user_id, token_hash, family_id, replaced_by_id, revoked, expires_at
+         FROM refresh_tokens
+         WHERE token_lookup_hash = $1
+         FOR UPDATE`,
+        [lookupHash]
+      );
+      if (directRes.rows[0] && (await verifyPassword(refreshToken, directRes.rows[0].token_hash))) {
+        matchedRow = directRes.rows[0];
+      }
+
+      // 2. Legacy backward-compatibility scan ONLY for rows created before token_lookup_hash (no LIMIT 200 cap)
+      if (!matchedRow) {
+        const legacyRes = await client.query(
+          `SELECT id, user_id, token_hash, family_id, replaced_by_id, revoked, expires_at
+           FROM refresh_tokens
+           WHERE token_lookup_hash IS NULL AND revoked = false AND expires_at > now()
+           ORDER BY expires_at DESC`
+        );
+        for (const row of legacyRes.rows) {
+          if (await verifyPassword(refreshToken, row.token_hash)) {
+            const lockedLegacy = await client.query(
+              `SELECT id, user_id, token_hash, family_id, replaced_by_id, revoked, expires_at
+               FROM refresh_tokens WHERE id = $1 FOR UPDATE`,
+              [row.id]
+            );
+            matchedRow = lockedLegacy.rows[0] || row;
+            break;
+          }
         }
       }
+
+      if (!matchedRow) {
+        await client.query('ROLLBACK');
+        return c.json({ error: { code: 'UNAUTHORIZED', message: 'Invalid or expired refresh token' } }, 401);
+      }
+
+      // Reuse detection on rotated tokens revokes the entire token family
+      if (matchedRow.revoked) {
+        if (matchedRow.replaced_by_id && matchedRow.family_id) {
+          await client.query(
+            `UPDATE refresh_tokens
+             SET revoked = true, revoked_at = now(), revoked_reason = 'reuse_detected'
+             WHERE family_id = $1 AND revoked = false`,
+            [matchedRow.family_id]
+          );
+          await client.query('COMMIT');
+        } else {
+          await client.query('ROLLBACK');
+        }
+        return c.json({ error: { code: 'UNAUTHORIZED', message: 'Invalid or revoked refresh token' } }, 401);
+      }
+
+      if (new Date(matchedRow.expires_at) <= now) {
+        await client.query('ROLLBACK');
+        return c.json({ error: { code: 'UNAUTHORIZED', message: 'Invalid or expired refresh token' } }, 401);
+      }
+
+      // Load live user & business status directly from PostgreSQL (cross-instance safe, fail-closed)
+      const userRes = await client.query(
+        `SELECT id, business_id, role, is_active FROM users WHERE id = $1`,
+        [matchedRow.user_id]
+      );
+      const dbUser = userRes.rows[0];
+      if (!dbUser || !dbUser.is_active) {
+        await client.query('ROLLBACK');
+        return c.json({ error: { code: 'UNAUTHORIZED', message: 'Account inactive or invalid' } }, 401);
+      }
+      const effUserId = dbUser.id;
+      const effBizId = dbUser.business_id;
+      const effRole = dbUser.role;
+
+      if (effRole !== 'super_admin' && effBizId) {
+        const bizRes = await client.query(`SELECT status FROM businesses WHERE id = $1`, [effBizId]);
+        if (!bizRes.rows[0]) {
+          await client.query('ROLLBACK');
+          return c.json({ error: { code: 'UNAUTHORIZED', message: 'Distributor account not found.' } }, 401);
+        }
+        if (bizRes.rows[0].status === 'suspended') {
+          await client.query('ROLLBACK');
+          return c.json({ error: { code: 'BUSINESS_SUSPENDED', message: 'Distributor account is suspended.' } }, 403);
+        }
+      }
+
+      // Atomic single-use consumption + rotation
+      const newRefreshToken = generateRandomHex(32);
+      const newLookupHash = computeTokenLookupHash(newRefreshToken);
+      const newTokenHash = await hashPassword(newRefreshToken, 2000);
+      const newRtId = crypto.randomUUID();
+      const familyId = matchedRow.family_id || crypto.randomUUID();
+      const newExpiry = new Date(Date.now() + REFRESH_TOKEN_EXPIRY_MS);
+
+      const consumeRes = await client.query(
+        `UPDATE refresh_tokens
+         SET revoked = true, revoked_at = now(), revoked_reason = 'rotated'
+         WHERE id = $1 AND revoked = false AND expires_at > now()
+         RETURNING id`,
+        [matchedRow.id]
+      );
+      if (consumeRes.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return c.json({ error: { code: 'UNAUTHORIZED', message: 'Refresh token already consumed' } }, 401);
+      }
+
+      await client.query(
+        `INSERT INTO refresh_tokens (id, user_id, token_hash, token_lookup_hash, family_id, expires_at, revoked)
+         VALUES ($1,$2,$3,$4,$5,$6,false)`,
+        [newRtId, effUserId, newTokenHash, newLookupHash, familyId, newExpiry.toISOString()]
+      );
+
+      await client.query(
+        `UPDATE refresh_tokens SET replaced_by_id = $2 WHERE id = $1`,
+        [matchedRow.id, newRtId]
+      );
+
+      await client.query('COMMIT');
+
+      const memOld = memoryStore.refreshTokens.find((rt) => rt.id === matchedRow.id);
+      if (memOld) memOld.revoked = true;
+      memoryStore.refreshTokens.push({
+        id: newRtId,
+        userId: effUserId,
+        tokenHash: newTokenHash,
+        expiresAt: newExpiry,
+        revoked: false,
+      });
+
+      const secret = getJwtSecret(c.env);
+      const accessToken = await signJwt(
+        {
+          sub: effUserId,
+          businessId: effBizId,
+          role: effRole,
+          exp: Math.floor(Date.now() / 1000) + ACCESS_TOKEN_EXPIRY,
+        },
+        secret
+      );
+
+      return c.json({ accessToken, refreshToken: newRefreshToken });
+    } catch {
+      if (client) await client.query('ROLLBACK').catch(() => {});
+      return c.json(
+        { error: { code: 'AUTH_STORE_UNAVAILABLE', message: 'Session verification store unavailable' } },
+        503
+      );
+    } finally {
+      if (client) client.release();
     }
   }
 
-  if (!matchedTokenId || !user || !user.isActive) {
+  // Pure in-memory mode (unit tests without PostgreSQL pool only)
+  let matchedRecord: (typeof memoryStore.refreshTokens)[0] | null = null;
+  for (const record of memoryStore.refreshTokens) {
+    if (!record.revoked && new Date(record.expiresAt) > now) {
+      if (await verifyPassword(refreshToken, record.tokenHash)) {
+        matchedRecord = record;
+        break;
+      }
+    }
+  }
+  const user = matchedRecord ? memoryStore.users.find((u) => u.id === matchedRecord!.userId) || null : null;
+  if (!matchedRecord || !user || !user.isActive) {
     return c.json({ error: { code: 'UNAUTHORIZED', message: 'Invalid or expired refresh token' } }, 401);
   }
   if (user.role !== 'super_admin') {
-    const userBiz = memoryStore.businesses.find((b) => b.id === user!.businessId);
+    const userBiz = memoryStore.businesses.find((b) => b.id === user.businessId);
     if (userBiz && userBiz.status === 'suspended') {
-      return c.json(
-        { error: { code: 'BUSINESS_SUSPENDED', message: 'Distributor account is suspended.' } },
-        403
-      );
+      return c.json({ error: { code: 'BUSINESS_SUSPENDED', message: 'Distributor account is suspended.' } }, 403);
     }
   }
+
+  // Verification yields. Recheck the same record before consuming it without another await.
+  if (matchedRecord.revoked || new Date(matchedRecord.expiresAt).getTime() <= Date.now()) {
+    return c.json({ error: { code: 'UNAUTHORIZED', message: 'Refresh token already consumed or expired' } }, 401);
+  }
+  matchedRecord.revoked = true;
+  const newRefreshToken = generateRandomHex(32);
+  const newTokenHash = await hashPassword(newRefreshToken, 2000);
+  memoryStore.refreshTokens.push({
+    id: crypto.randomUUID(),
+    userId: user.id,
+    tokenHash: newTokenHash,
+    expiresAt: new Date(Date.now() + REFRESH_TOKEN_EXPIRY_MS),
+    revoked: false,
+  });
 
   const secret = getJwtSecret(c.env);
   const accessToken = await signJwt(
@@ -428,27 +593,45 @@ auth.post('/refresh', async (c) => {
     secret
   );
 
-  return c.json({ accessToken });
+  return c.json({ accessToken, refreshToken: newRefreshToken });
 });
 
-// POST /auth/logout
+// POST /auth/logout (CR-08: indexed DB revocation + fail-closed when DB pool exists)
 auth.post('/logout', async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const refreshToken = body.refreshToken;
   if (refreshToken) {
+    const lookupHash = computeTokenLookupHash(refreshToken);
     const pool = memoryStore.getPool();
     if (pool) {
       try {
-        const dbRes = await pool.query(
-          `SELECT id, token_hash FROM refresh_tokens WHERE revoked = false AND expires_at > now() LIMIT 200`
+        const upd = await pool.query(
+          `UPDATE refresh_tokens
+           SET revoked = true, revoked_at = now(), revoked_reason = 'logout'
+           WHERE token_lookup_hash = $1 AND revoked = false
+           RETURNING id`,
+          [lookupHash]
         );
-        for (const row of dbRes.rows) {
-          if (await verifyPassword(refreshToken, row.token_hash)) {
-            await pool.query(`UPDATE refresh_tokens SET revoked = true WHERE id = $1`, [row.id]);
-            break;
+        if (upd.rowCount === 0) {
+          const legacyRes = await pool.query(
+            `SELECT id, token_hash FROM refresh_tokens WHERE token_lookup_hash IS NULL AND revoked = false AND expires_at > now()`
+          );
+          for (const row of legacyRes.rows) {
+            if (await verifyPassword(refreshToken, row.token_hash)) {
+              await pool.query(
+                `UPDATE refresh_tokens SET revoked = true, revoked_at = now(), revoked_reason = 'logout' WHERE id = $1`,
+                [row.id]
+              );
+              break;
+            }
           }
         }
-      } catch {}
+      } catch {
+        return c.json(
+          { error: { code: 'AUTH_STORE_UNAVAILABLE', message: 'Failed to revoke session in database' } },
+          503
+        );
+      }
     }
     for (const record of memoryStore.refreshTokens) {
       if (!record.revoked) {
@@ -506,11 +689,12 @@ auth.post('/change-password', async (c) => {
     return c.json({ error: { code: 'INVALID_CREDENTIALS', message: 'Current password does not match' } }, 400);
   }
 
-  user.passwordHash = await hashPassword(parsed.data.newPassword);
-  user.mustChangePassword = false;
+  const nextPasswordHash = await hashPassword(parsed.data.newPassword);
+  const nextUser = { ...user, passwordHash: nextPasswordHash, mustChangePassword: false };
 
   await memoryStore.runAtomic(async (client) => {
-    if (client) await upsertUserRel(client, user);
+    if (client) await upsertUserRel(client, nextUser);
+    await revokeUserRefreshTokensTx(client, user.id, 'password_changed');
     recordAuditLog({
       businessId: user.businessId,
       userId: user.id,
@@ -519,6 +703,8 @@ auth.post('/change-password', async (c) => {
       client,
     });
   });
+  user.passwordHash = nextPasswordHash;
+  user.mustChangePassword = false;
 
   return c.json({ success: true, message: 'Password changed successfully' });
 });

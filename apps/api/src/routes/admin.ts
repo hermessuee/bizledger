@@ -18,9 +18,13 @@ import {
   upsertItemRel,
   upsertItemWarehouseStockRel,
   updateDocumentPaidAmountRel,
+  updatePaymentMetadataRel,
+  updateChequeMetadataRel,
 } from '../db-relational';
-import { upsertSalesDocRel } from '../db-enterprise';
-import { withEntityLock, lockDocPostDependenciesRel } from '../enterprise-utils';
+import { upsertSalesDocRel, upsertDeliveryRel } from '../db-enterprise';
+import { withEntityLock } from '../enterprise-utils';
+import { createAndPersistJournalReversalTx, voidFinancialDocumentTx, revokeUserRefreshTokensTx, postFinancialDocumentTx } from '../domain-services';
+import { runWithRequestContext } from '../request-context';
 
 const admin = new Hono<AppContext>();
 
@@ -421,6 +425,9 @@ admin.put('/businesses/:id/users/:userId', async (c) => {
     if (body.isActive !== undefined) user.isActive = body.isActive;
 
     if (client) await upsertUserRel(client, user);
+    if (body.isActive === false) {
+      await revokeUserRefreshTokensTx(client, user.id, 'super_admin_deactivated');
+    }
 
     recordAuditLog({
       businessId,
@@ -468,6 +475,7 @@ admin.post('/businesses/:id/users/:userId/password', async (c) => {
     user.failedAttempts = 0;
     user.lockedUntil = null;
     if (client) await upsertUserRel(client, user);
+    await revokeUserRefreshTokensTx(client, user.id, 'super_admin_password_reset');
 
     recordAuditLog({
       businessId,
@@ -728,10 +736,11 @@ admin.post('/transactions', async (c) => {
     const docNo = refNo?.trim() || memoryStore.getNextDocNo(type, fy, businessId);
     let createdDoc!: any;
 
-    await memoryStore.runAtomic(async (client) => {
-      const resolvedPartyId = await resolvePartyForBusiness(client);
-      const shouldPost = status === 'posted' || status === 'paid' || status === 'unpaid' || !status;
-      createdDoc = {
+    await runWithRequestContext({ businessId }, () =>
+      memoryStore.runAtomic(async (client) => {
+        const resolvedPartyId = await resolvePartyForBusiness(client);
+        const shouldPost = status === 'posted' || status === 'paid' || status === 'unpaid' || !status;
+        createdDoc = {
         id: crypto.randomUUID(),
         businessId,
         docType: type,
@@ -781,16 +790,18 @@ admin.post('/transactions', async (c) => {
         details: { docNo: createdDoc.docNo, type, amount: amountPaise },
         client,
       });
-    });
+    })
+    );
     return c.json({ success: true, transaction: createdDoc }, 201);
   }
 
   if (type === 'receipt' || type === 'payment') {
     let createdPay!: any;
-    await memoryStore.runAtomic(async (client) => {
-      const resolvedPartyId = await resolvePartyForBusiness(client);
-      const payId = crypto.randomUUID();
-      const payMode = (mode as any) || 'bank';
+    await runWithRequestContext({ businessId }, () =>
+      memoryStore.runAtomic(async (client) => {
+        const resolvedPartyId = await resolvePartyForBusiness(client);
+        const payId = crypto.randomUUID();
+        const payMode = (mode as any) || 'bank';
       const cashOrBankAcc = payMode === 'cash' ? findAccountByCode('1010') : findAccountByCode('1020') || findAccountByCode('1010');
       const arAcc = findAccountByCode('1030');
       const apAcc = findAccountByCode('2010');
@@ -852,16 +863,18 @@ admin.post('/transactions', async (c) => {
         details: { amount: amountPaise, mode: createdPay.mode, entryId: createdPay.entryId },
         client,
       });
-    });
+    })
+    );
     return c.json({ success: true, transaction: createdPay }, 201);
   }
 
   if (type === 'cheque') {
     let createdCheque!: ChequeItem;
-    await memoryStore.runAtomic(async (client) => {
-      const resolvedPartyId = await resolvePartyForBusiness(client);
-      const chqId = crypto.randomUUID();
-      const chqNo = refNo?.trim() || String(Math.floor(100000 + Math.random() * 900000));
+    await runWithRequestContext({ businessId }, () =>
+      memoryStore.runAtomic(async (client) => {
+        const resolvedPartyId = await resolvePartyForBusiness(client);
+        const chqId = crypto.randomUUID();
+        const chqNo = refNo?.trim() || String(Math.floor(100000 + Math.random() * 900000));
       const chequesInHand = findAccountByCode('1040');
       const arAcc = findAccountByCode('1030');
       let je: any = null;
@@ -909,7 +922,8 @@ admin.post('/transactions', async (c) => {
         details: { chequeNo: createdCheque.chequeNo, amount: amountPaise, entryId: je?.id || null },
         client,
       });
-    });
+    })
+    );
     return c.json({ success: true, transaction: createdCheque }, 201);
   }
 
@@ -942,33 +956,30 @@ admin.put('/transactions/:type/:id', async (c) => {
       return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${oldLock || newLock}.` } }, 403);
     }
 
-    // Void request on a posted document executes full ledger + stock reversal
+    // Void request on a posted document executes full unified domain void service (CR-02, CR-03, CR-06, CR-07)
     if (doc.status === 'posted' && body.status === 'void') {
-      const origEntryId = doc.entryId;
-      let voidRes: any;
-      await memoryStore.runAtomic(async (client) => {
-        voidRes = memoryStore.voidDocument(doc.id, currentUser.id);
-        if (client) {
-          await upsertDocumentRel(client, voidRes.doc as any);
-          if (voidRes.reversalEntry) await insertJournalEntryRel(client, voidRes.reversalEntry);
-          if (origEntryId) {
-            await client.query(`UPDATE journal_entries SET is_void = true WHERE id = $1`, [origEntryId]);
-          }
-          for (const mv of voidRes.stockReversals || []) {
-            await insertStockMovementRel(client, mv);
-          }
+      try {
+        const result = await withEntityLock(`doc_void:${doc.id}`, () =>
+          runWithRequestContext({ businessId: doc.businessId }, () =>
+            memoryStore.runIsolatedTx((client, onCommit) =>
+              voidFinancialDocumentTx({
+                client,
+                doc,
+                user: currentUser,
+                auditAction: 'SUPER_ADMIN_VOID_DOCUMENT',
+                auditReason: body.narration,
+                onCommit,
+              })
+            )
+          )
+        );
+        return c.json({ success: true, transaction: result.doc });
+      } catch (err: any) {
+        if (err?.statusCode || err?.status) {
+          return c.json({ error: { code: err.code || 'VOID_ERROR', message: err.message } }, err.statusCode || err.status);
         }
-        recordAuditLog({
-          businessId: doc.businessId,
-          userId: currentUser.id,
-          action: 'SUPER_ADMIN_VOID_DOCUMENT',
-          entity: 'documents',
-          entityId: doc.id,
-          details: { docNo: doc.docNo, reason: body.narration },
-          client,
-        });
-      });
-      return c.json({ success: true, transaction: voidRes.doc });
+        throw err;
+      }
     }
 
     if (doc.status === 'posted' && body.amount !== undefined && Math.abs(Math.round(Number(body.amount)) - doc.total) > 1) {
@@ -991,83 +1002,318 @@ admin.put('/transactions/:type/:id', async (c) => {
       );
     }
 
-    await memoryStore.runAtomic(async (client) => {
-      if (nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))) {
-        doc.docDate = String(nextDate);
+    if (doc.status === 'draft' && body.status === 'posted') {
+      try {
+        const result = await withEntityLock(`doc_post:${doc.id}`, () =>
+          runWithRequestContext({ businessId: doc.businessId }, () =>
+            memoryStore.runIsolatedTx(async (client, onCommit) => {
+              // FA-01: Build draftPatch without writing to DB before lock & status check in postFinancialDocumentTx
+              const draftPatch: {
+                docDate?: string;
+                dueDate?: string | undefined;
+                docNo?: string;
+                partyId?: string;
+                subtotal?: number;
+                total?: number;
+                lines?: any[];
+              } = {};
+              if (nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))) {
+                draftPatch.docDate = String(nextDate);
+              }
+              if (body.dueDate !== undefined) draftPatch.dueDate = body.dueDate || undefined;
+              if (nextRefNo && String(nextRefNo).trim()) draftPatch.docNo = String(nextRefNo).trim();
+              if (body.partyId && memoryStore.parties.some((p) => p.id === body.partyId && p.businessId === doc.businessId)) {
+                draftPatch.partyId = body.partyId;
+              } else if (body.partyName && String(body.partyName).trim()) {
+                const cleanParty = String(body.partyName).trim().toLowerCase();
+                const matched = memoryStore.parties.find(
+                  (p) => p.businessId === doc.businessId && p.name.toLowerCase() === cleanParty
+                );
+                if (matched) draftPatch.partyId = matched.id;
+              }
+              if (body.amount !== undefined) {
+                const newTotal = Math.max(0, Math.round(Number(body.amount)));
+                const clonedLines = Array.isArray(doc.lines) ? doc.lines.map((l: any) => ({ ...l })) : [];
+                // ERP-F05 + FINAL-08: Only reject/override when submitted amount actually differs from authoritative total
+                if (Math.abs(newTotal - Number(doc.total || 0)) > 1) {
+                  if (clonedLines.length !== 1 || (doc.taxTotal || 0) !== 0) {
+                    throw Object.assign(
+                      new Error('Cannot override header amount on a multi-line or taxable draft document during posting. Edit line items directly so subtotal, GST, and totals stay consistent.'),
+                      { status: 400, statusCode: 400, code: 'AMOUNT_RECALC_REQUIRED' }
+                    );
+                  }
+                  draftPatch.total = newTotal;
+                  draftPatch.subtotal = newTotal;
+                  clonedLines[0].rate = Math.round(newTotal / (clonedLines[0].qty || 1));
+                  clonedLines[0].lineTotal = newTotal;
+                  draftPatch.lines = clonedLines;
+                }
+              }
+              const posted = await postFinancialDocumentTx({
+                client,
+                doc,
+                user: currentUser,
+                overrideCreditLimit: true,
+                expectedVersion: body.expectedVersion !== undefined ? Number(body.expectedVersion) : undefined,
+                auditAction: 'SUPER_ADMIN_POST_DOCUMENT',
+                draftPatch,
+                onCommit,
+              });
+              onCommit(() => {
+                Object.assign(doc, posted.document);
+              });
+              return posted.document;
+            })
+          )
+        );
+        return c.json({ success: true, transaction: result });
+      } catch (err: any) {
+        if (err?.statusCode || err?.status) {
+          return c.json(
+            { error: { code: err.code || 'POST_ERROR', message: err.message } },
+            err.statusCode || err.status
+          );
+        }
+        throw err;
       }
-      if (body.dueDate !== undefined) doc.dueDate = body.dueDate || undefined;
-      if (nextRefNo && String(nextRefNo).trim()) doc.docNo = String(nextRefNo).trim();
+    }
+
+    // FA-10: Prohibit direct party reassignment on posted financial documents without void & repost
+    if (doc.status === 'posted') {
+      let requestedPartyId: string | null = null;
       if (body.partyId && memoryStore.parties.some((p) => p.id === body.partyId && p.businessId === doc.businessId)) {
-        doc.partyId = body.partyId;
+        requestedPartyId = body.partyId;
       } else if (body.partyName && String(body.partyName).trim()) {
         const cleanParty = String(body.partyName).trim().toLowerCase();
         const matched = memoryStore.parties.find(
           (p) => p.businessId === doc.businessId && p.name.toLowerCase() === cleanParty
         );
-        if (matched) doc.partyId = matched.id;
+        if (matched) requestedPartyId = matched.id;
       }
-      const wasDraft = doc.status === 'draft';
-      let postedJe: any = null;
-      if (wasDraft) {
-        if (body.amount !== undefined) {
-          const newTotal = Math.max(0, Math.round(Number(body.amount)));
-          doc.total = newTotal;
-          if (doc.lines && doc.lines.length === 1 && (doc.taxTotal || 0) === 0) {
-            doc.subtotal = newTotal;
-            doc.lines[0].rate = Math.round(newTotal / (doc.lines[0].qty || 1));
-            doc.lines[0].lineTotal = newTotal;
-          } else {
-            doc.subtotal = Math.max(0, newTotal - (doc.taxTotal || 0));
-          }
-        }
-        if (body.status === 'posted') {
-          const postedDoc = memoryStore.postDocument(doc.id, currentUser.id, { overrideCreditLimit: true });
-          postedJe = postedDoc?.entryId
-            ? memoryStore.journalEntries.find((j) => j.id === postedDoc.entryId)
-            : null;
-        } else if (body.status) {
-          doc.status = body.status;
-        }
+      if (requestedPartyId && requestedPartyId !== doc.partyId) {
+        return c.json(
+          {
+            error: {
+              code: 'PARTY_LOCKED_POSTED',
+              message: 'Cannot reassign party on a posted financial document. Void and repost the document to change the party.',
+            },
+          },
+          400
+        );
       }
-      doc.version = Number(doc.version ?? 1) + 1;
+    }
 
-      if (doc.status === 'posted' && nextDate && !wasDraft) {
-        if (doc.entryId) {
-          const je = memoryStore.journalEntries.find((j) => j.id === doc.entryId);
-          if (je) je.entryDate = doc.docDate;
-        }
-        for (const mv of memoryStore.stockMovements) {
-          if (mv.documentId === doc.id) mv.movementDate = doc.docDate;
-        }
-      }
+    try {
+      const updatedTx = await withEntityLock(`doc_edit:${doc.id}`, () =>
+        runWithRequestContext({ businessId: doc.businessId }, () =>
+          memoryStore.runIsolatedTx(async (client, onCommit) => {
+            // RA-01: Lock authoritative document row BEFORE any mutation; never overwrite payment/posting/reversal fields on posted docs
+            let authStatus = doc.status;
+            let authVersion = Number(doc.version ?? 1);
+            let authDocDate = doc.docDate;
+            let authDueDate = doc.dueDate;
+            let authDocNo = doc.docNo;
+            let authPartyId = doc.partyId;
+            let authEntryId = doc.entryId ?? null;
+            let authTotal = doc.total;
+            let authSubtotal = doc.subtotal;
+            let authTaxTotal = doc.taxTotal || 0;
+            let authPaidAmount = doc.paidAmount || 0;
 
-      if (client) {
-        await upsertDocumentRel(client, doc as any);
-        if (postedJe) {
-          await insertJournalEntryRel(client, postedJe);
-          for (const mv of memoryStore.stockMovements.filter((m) => m.documentId === doc.id)) {
-            await insertStockMovementRel(client, mv);
-          }
-        }
-        if (doc.status === 'posted' && nextDate && !wasDraft) {
-          if (doc.entryId) {
-            await client.query(`UPDATE journal_entries SET entry_date = $1 WHERE id = $2`, [doc.docDate, doc.entryId]);
-          }
-          await client.query(`UPDATE stock_movements SET movement_date = $1 WHERE document_id = $2`, [doc.docDate, doc.id]);
-        }
-      }
+            if (client) {
+              const lockRes = await client.query(
+                `SELECT status, version, doc_date, due_date, doc_no, party_id, entry_id, total, subtotal, tax_total, paid_amount
+                 FROM documents WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+                [doc.id, doc.businessId]
+              );
+              const dbRow = lockRes.rows[0];
+              if (!dbRow) {
+                throw Object.assign(new Error('Document not found in database'), { status: 404, code: 'NOT_FOUND' });
+              }
+              authStatus = dbRow.status;
+              authVersion = Number(dbRow.version || 1);
+              authDocDate = typeof dbRow.doc_date === 'string' ? dbRow.doc_date.slice(0, 10) : dbRow.doc_date?.toISOString?.().slice(0, 10) || doc.docDate;
+              authDueDate = dbRow.due_date ? (typeof dbRow.due_date === 'string' ? dbRow.due_date.slice(0, 10) : dbRow.due_date.toISOString().slice(0, 10)) : undefined;
+              authDocNo = dbRow.doc_no;
+              authPartyId = dbRow.party_id;
+              authEntryId = dbRow.entry_id ?? null;
+              authTotal = Number(dbRow.total || 0);
+              authSubtotal = Number(dbRow.subtotal || 0);
+              authTaxTotal = Number(dbRow.tax_total || 0);
+              authPaidAmount = Number(dbRow.paid_amount || 0);
+            }
 
-      recordAuditLog({
-        businessId: doc.businessId,
-        userId: currentUser.id,
-        action: 'SUPER_ADMIN_UPDATE_DOCUMENT',
-        entity: 'documents',
-        entityId: doc.id,
-        details: { id: doc.id, docNo: doc.docNo, docDate: doc.docDate, status: doc.status },
-        client,
-      });
-    });
-    return c.json({ success: true, transaction: doc });
+            const expectedVer = body.expectedVersion !== undefined ? Number(body.expectedVersion) : undefined;
+            if (expectedVer !== undefined && authVersion !== expectedVer) {
+              throw Object.assign(
+                new Error('This document was modified concurrently. Please refresh and try again.'),
+                { status: 409, code: 'CONCURRENT_MODIFICATION' }
+              );
+            }
+            if (authStatus === 'void' && body.status !== 'void') {
+              throw Object.assign(new Error('Voided documents cannot be edited.'), { status: 409, code: 'CONCURRENT_MODIFICATION' });
+            }
+            if (doc.status === 'draft' && authStatus !== 'draft') {
+              throw Object.assign(
+                new Error(`Document is already ${authStatus}. Refresh before editing.`),
+                { status: 409, code: 'CONCURRENT_MODIFICATION' }
+              );
+            }
+
+            const targetDocDate = nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate)) ? String(nextDate) : authDocDate;
+            const targetDueDate = body.dueDate !== undefined ? (body.dueDate || undefined) : authDueDate;
+            const targetDocNo = nextRefNo && String(nextRefNo).trim() ? String(nextRefNo).trim() : authDocNo;
+            const isDraftNow = authStatus === 'draft';
+            const nextVer = authVersion + 1;
+
+            let targetPartyId = authPartyId;
+            let targetSubtotal = authSubtotal;
+            let targetTotal = authTotal;
+            let targetStatus = authStatus;
+            let updatedDraftLines: any[] | null = null;
+
+            if (isDraftNow) {
+              if (body.partyId && memoryStore.parties.some((p) => p.id === body.partyId && p.businessId === doc.businessId)) {
+                targetPartyId = body.partyId;
+              } else if (body.partyName && String(body.partyName).trim()) {
+                const cleanParty = String(body.partyName).trim().toLowerCase();
+                const matched = memoryStore.parties.find(
+                  (p) => p.businessId === doc.businessId && p.name.toLowerCase() === cleanParty
+                );
+                if (matched) targetPartyId = matched.id;
+              }
+              if (body.amount !== undefined) {
+                const newTotal = Math.max(0, Math.round(Number(body.amount)));
+                const clonedLines = Array.isArray(doc.lines) ? doc.lines.map((l: any) => ({ ...l })) : [];
+                // RA-07 + FINAL-08: Only reject/override when submitted amount actually differs from authoritative total
+                if (Math.abs(newTotal - Number(authTotal || 0)) > 1) {
+                  if (clonedLines.length !== 1 || authTaxTotal !== 0) {
+                    throw Object.assign(
+                      new Error('Cannot override header amount on a multi-line or taxable draft document. Edit line items directly so subtotal, GST, and totals stay consistent.'),
+                      { status: 400, code: 'AMOUNT_RECALC_REQUIRED' }
+                    );
+                  }
+                  targetTotal = newTotal;
+                  targetSubtotal = newTotal;
+                  clonedLines[0].rate = Math.round(newTotal / (clonedLines[0].qty || 1));
+                  clonedLines[0].lineTotal = newTotal;
+                  updatedDraftLines = clonedLines;
+                }
+              }
+              if (body.status && body.status !== 'posted') {
+                targetStatus = body.status;
+              }
+            }
+
+            let updatedMvIds = new Set<string>();
+            if (client) {
+              if (isDraftNow) {
+                await client.query(
+                  `UPDATE documents
+                   SET doc_date = $1, due_date = $2, doc_no = $3, party_id = $4,
+                       subtotal = $5, total = $6, status = $7, version = $8, updated_at = now()
+                   WHERE id = $9 AND business_id = $10 AND version = $11`,
+                  [targetDocDate, targetDueDate || null, targetDocNo, targetPartyId, targetSubtotal, targetTotal, targetStatus, nextVer, doc.id, doc.businessId, authVersion]
+                );
+                if (updatedDraftLines && updatedDraftLines.length === 1) {
+                  await client.query(
+                    `UPDATE document_lines SET rate = $1, line_total = $2 WHERE id = $3 AND document_id = $4`,
+                    [updatedDraftLines[0].rate, updatedDraftLines[0].lineTotal, updatedDraftLines[0].id, doc.id]
+                  );
+                }
+              } else {
+                // RA-01: Metadata-only update for posted documents — NEVER touch paid_amount, status, entry_id, reversal_entry_id, or totals
+                const updRes = await client.query(
+                  `UPDATE documents
+                   SET doc_date = $1, due_date = $2, doc_no = $3, version = $4, updated_at = now()
+                   WHERE id = $5 AND business_id = $6 AND version = $7`,
+                  [targetDocDate, targetDueDate || null, targetDocNo, nextVer, doc.id, doc.businessId, authVersion]
+                );
+                if (updRes.rowCount === 0) {
+                  throw Object.assign(new Error('Document was modified concurrently.'), { status: 409, code: 'CONCURRENT_MODIFICATION' });
+                }
+                if (nextDate && targetDocDate !== authDocDate) {
+                  if (authEntryId) {
+                    await client.query(`UPDATE journal_entries SET entry_date = $1 WHERE id = $2`, [targetDocDate, authEntryId]);
+                  }
+                  // ERP-S05: Identify exact active-generation movements (after latest void_reversal, if any) by ID
+                  const lastRevRes = await client.query(
+                    `SELECT MAX(created_at) AS last_rev FROM stock_movements WHERE document_id = $1 AND movement_type = 'void_reversal'`,
+                    [doc.id]
+                  );
+                  const lastRevAt = lastRevRes.rows[0]?.last_rev || null;
+                  const mvUpd = lastRevAt
+                    ? await client.query(
+                        `UPDATE stock_movements SET movement_date = $1
+                         WHERE document_id = $2 AND movement_type <> 'void_reversal' AND created_at > $3
+                         RETURNING id`,
+                        [targetDocDate, doc.id, lastRevAt]
+                      )
+                    : await client.query(
+                        `UPDATE stock_movements SET movement_date = $1
+                         WHERE document_id = $2 AND movement_type <> 'void_reversal'
+                         RETURNING id`,
+                        [targetDocDate, doc.id]
+                      );
+                  updatedMvIds = new Set(mvUpd.rows.map((r: any) => String(r.id)));
+                }
+              }
+            }
+
+            recordAuditLog({
+              businessId: doc.businessId,
+              userId: currentUser.id,
+              action: 'SUPER_ADMIN_UPDATE_DOCUMENT',
+              entity: 'documents',
+              entityId: doc.id,
+              details: { id: doc.id, docNo: targetDocNo, docDate: targetDocDate, status: targetStatus, version: nextVer },
+              client,
+            });
+
+            const nextMemDoc: any = {
+              ...doc,
+              docDate: targetDocDate,
+              dueDate: targetDueDate,
+              docNo: targetDocNo,
+              partyId: targetPartyId,
+              subtotal: targetSubtotal,
+              total: targetTotal,
+              status: targetStatus,
+              paidAmount: authPaidAmount,
+              entryId: authEntryId,
+              version: nextVer,
+              ...(updatedDraftLines ? { lines: updatedDraftLines } : {}),
+            };
+
+            onCommit(() => {
+              Object.assign(doc, nextMemDoc);
+              if (doc.status === 'posted' && nextDate && !isDraftNow) {
+                if (authEntryId) {
+                  const je = memoryStore.journalEntries.find((j) => j.id === authEntryId);
+                  if (je) je.entryDate = doc.docDate;
+                }
+                for (const mv of memoryStore.stockMovements) {
+                  if (
+                    client
+                      ? updatedMvIds.has(mv.id)
+                      : mv.documentId === doc.id && mv.movementType !== 'void_reversal' && mv.movementDate === authDocDate
+                  ) {
+                    mv.movementDate = doc.docDate;
+                  }
+                }
+              }
+            });
+            return nextMemDoc;
+          })
+        )
+      );
+      return c.json({ success: true, transaction: updatedTx });
+    } catch (err: any) {
+      if (err?.statusCode || err?.status) {
+        return c.json({ error: { code: err.code || 'UPDATE_ERROR', message: err.message } }, err.statusCode || err.status);
+      }
+      throw err;
+    }
   }
 
   if (type === 'receipt' || type === 'payment') {
@@ -1086,56 +1332,78 @@ admin.put('/transactions/:type/:id', async (c) => {
       return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${oldLock || newLock}.` } }, 403);
     }
 
-    // Handle Super-Admin payment void via full contra-reversal & allocation restoration
+    // Handle Super-Admin payment void via FK-safe contra-reversal & allocation restoration
     if (body.status === 'void') {
-      await memoryStore.runAtomic(async (client) => {
-        const origJe = pay.entryId ? memoryStore.journalEntries.find((j) => j.id === pay.entryId) : null;
-        if (origJe && !origJe.isVoid && !origJe.isReversed) {
-          const revJe = memoryStore.createJournalEntry({
-            businessId: pay.businessId,
-            entryDate: new Date().toISOString().split('T')[0],
-            narration: `REVERSAL (Voided ${pay.kind} ${pay.reference || pay.id}): ${origJe.narration}`,
-            sourceType: 'payment',
-            sourceId: pay.id,
-            createdBy: currentUser.id,
-            lines: origJe.lines.map((l) => ({
-              accountId: l.accountId,
-              partyId: l.partyId,
-              debit: l.credit,
-              credit: l.debit,
-            })),
-          });
-          revJe.reversalOf = origJe.id;
-          origJe.isReversed = true;
-          origJe.reversedByEntryId = revJe.id;
+      await withEntityLock(`payment_void:${pay.id}`, () =>
+        runWithRequestContext({ businessId: pay.businessId }, () =>
+          memoryStore.runIsolatedTx(async (client, onCommit) => {
           if (client) {
-            await client.query(`UPDATE journal_entries SET is_reversed = true, reversed_by_entry_id = $1 WHERE id = $2`, [revJe.id, origJe.id]);
-            await insertJournalEntryRel(client, revJe);
+            const pLock = await client.query(`SELECT status FROM payments_received_paid WHERE id = $1 AND business_id = $2 FOR UPDATE`, [pay.id, pay.businessId]);
+            if (pLock.rows[0]?.status === 'void') {
+              throw Object.assign(new Error('Payment is already voided.'), { statusCode: 409, code: 'ALREADY_VOID' });
+            }
           }
-        }
-        for (const alloc of pay.allocations || []) {
-          const doc = memoryStore.documents.find((d) => d.id === alloc.documentId && d.businessId === pay.businessId);
-          if (doc) {
-            const docVer = Number(doc.version || 1);
-            doc.paidAmount = Math.max(0, Number(doc.paidAmount || 0) - Number(alloc.amount || 0));
-            doc.version = docVer + 1;
-            if (client) await updateDocumentPaidAmountRel(client, doc.id, doc.paidAmount, docVer);
+          const origJe = pay.entryId ? memoryStore.journalEntries.find((j) => j.id === pay.entryId) : null;
+          let revJe: any = null;
+          if (origJe && !origJe.isVoid && !origJe.isReversed) {
+            revJe = await createAndPersistJournalReversalTx({
+              client,
+              origJe,
+              reversalDate: new Date().toISOString().split('T')[0],
+              narration: `REVERSAL (Voided ${pay.kind} ${pay.reference || pay.id}): ${origJe.narration}`,
+              sourceType: 'payment',
+              sourceId: pay.id,
+              userId: currentUser.id,
+              onCommit,
+            });
           }
-        }
-        pay.status = 'void';
-        pay.voidedAt = new Date().toISOString();
-        pay.version = Number(pay.version || 1) + 1;
-        if (client) await insertPaymentRel(client, pay);
-        recordAuditLog({
-          businessId: pay.businessId,
-          userId: currentUser.id,
-          action: 'SUPER_ADMIN_VOID_PAYMENT',
-          entity: 'payments',
-          entityId: pay.id,
-          details: { id: pay.id, kind: pay.kind },
-          client,
-        });
-      });
+          const docUpdates: Array<{ doc: any; nextPaid: number; nextVer: number }> = [];
+          for (const alloc of pay.allocations || []) {
+            const doc = memoryStore.documents.find((d) => d.id === alloc.documentId && d.businessId === pay.businessId);
+            if (doc) {
+              let curPaid = Number(doc.paidAmount || 0);
+              let curVer = Number(doc.version || 1);
+              if (client) {
+                const dLock = await client.query(`SELECT paid_amount, version FROM documents WHERE id = $1 AND business_id = $2 FOR UPDATE`, [doc.id, pay.businessId]);
+                if (dLock.rows[0]) {
+                  curPaid = Number(dLock.rows[0].paid_amount || 0);
+                  curVer = Number(dLock.rows[0].version || 1);
+                }
+              }
+              const nextPaid = Math.max(0, curPaid - Number(alloc.amount || 0));
+              const persistedVer = client ? await updateDocumentPaidAmountRel(client, doc.id, nextPaid, curVer) : curVer + 1;
+              docUpdates.push({ doc, nextPaid, nextVer: persistedVer });
+            }
+          }
+          const voidedAtIso = new Date().toISOString();
+          const nextVer = Number(pay.version || 1) + 1;
+          const nextPay = {
+            ...pay,
+            status: 'void' as const,
+            voidedAt: voidedAtIso,
+            reversalEntryId: revJe?.id || pay.reversalEntryId,
+            version: nextVer,
+          };
+          if (client) await insertPaymentRel(client, nextPay);
+          recordAuditLog({
+            businessId: pay.businessId,
+            userId: currentUser.id,
+            action: 'SUPER_ADMIN_VOID_PAYMENT',
+            entity: 'payments',
+            entityId: pay.id,
+            details: { id: pay.id, kind: pay.kind, reversalEntryId: revJe?.id || null },
+            client,
+          });
+          onCommit(() => {
+            for (const d of docUpdates) {
+              d.doc.paidAmount = d.nextPaid;
+              d.doc.version = d.nextVer;
+            }
+            Object.assign(pay, nextPay);
+          });
+        })
+        )
+      );
       return c.json({ success: true, transaction: pay });
     }
 
@@ -1152,33 +1420,62 @@ admin.put('/transactions/:type/:id', async (c) => {
       );
     }
 
-    await memoryStore.runAtomic(async (client) => {
-      if (nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))) pay.payDate = String(nextDate);
-      if (nextRefNo !== undefined) pay.reference = String(nextRefNo).trim();
-      if (body.mode) pay.mode = body.mode;
-      pay.version = Number(pay.version || 1) + 1;
-      if (client) {
-        await insertPaymentRel(client, pay);
-        if (nextDate && pay.entryId) {
-          await client.query(`UPDATE journal_entries SET entry_date = $1 WHERE id = $2`, [pay.payDate, pay.entryId]);
-        }
-      }
-      if (nextDate && pay.entryId) {
-        const je = memoryStore.journalEntries.find((j) => j.id === pay.entryId);
-        if (je) je.entryDate = pay.payDate;
-      }
+    try {
+      const updatedPay = await withEntityLock(`pay_edit:${pay.id}`, () =>
+        runWithRequestContext({ businessId: pay.businessId }, () =>
+          memoryStore.runIsolatedTx(async (client, onCommit) => {
+            // ERP-F02 + ERP-F10: Dedicated metadata-only payment update under FOR UPDATE lock; never overwrites allocations or void status
+            let nextPayDate = nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate)) ? String(nextDate) : pay.payDate;
+            let nextRef = nextRefNo !== undefined ? String(nextRefNo).trim() : pay.reference;
+            let nextMode = body.mode || pay.mode;
+            let nextVer = Number(pay.version || 1) + 1;
+            let entryId = pay.entryId || null;
 
-      recordAuditLog({
-        businessId: pay.businessId,
-        userId: currentUser.id,
-        action: 'SUPER_ADMIN_UPDATE_PAYMENT',
-        entity: 'payments',
-        entityId: pay.id,
-        details: { id: pay.id, payDate: pay.payDate, updates: body },
-        client,
-      });
-    });
-    return c.json({ success: true, transaction: pay });
+            if (client) {
+              const dbRes = await updatePaymentMetadataRel(client, {
+                id: pay.id,
+                businessId: pay.businessId,
+                payDate: nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate)) ? String(nextDate) : undefined,
+                reference: nextRefNo !== undefined ? String(nextRefNo).trim() : undefined,
+                mode: body.mode || undefined,
+                expectedVersion: body.expectedVersion !== undefined ? Number(body.expectedVersion) : undefined,
+              });
+              nextPayDate = dbRes.payDate;
+              nextRef = dbRes.reference || '';
+              nextMode = dbRes.mode as any;
+              nextVer = dbRes.version;
+              entryId = dbRes.entryId;
+            }
+
+            recordAuditLog({
+              businessId: pay.businessId,
+              userId: currentUser.id,
+              action: 'SUPER_ADMIN_UPDATE_PAYMENT',
+              entity: 'payments',
+              entityId: pay.id,
+              details: { id: pay.id, payDate: nextPayDate, reference: nextRef, mode: nextMode, version: nextVer },
+              client,
+            });
+
+            const nextMemPay = { ...pay, payDate: nextPayDate, reference: nextRef, mode: nextMode, version: nextVer };
+            onCommit(() => {
+              Object.assign(pay, nextMemPay);
+              if (nextDate && entryId) {
+                const je = memoryStore.journalEntries.find((j) => j.id === entryId);
+                if (je) je.entryDate = nextPayDate;
+              }
+            });
+            return nextMemPay;
+          })
+        )
+      );
+      return c.json({ success: true, transaction: updatedPay });
+    } catch (err: any) {
+      if (err?.statusCode || err?.status) {
+        return c.json({ error: { code: err.code || 'UPDATE_ERROR', message: err.message } }, err.statusCode || err.status);
+      }
+      throw err;
+    }
   }
 
   if (type === 'cheque') {
@@ -1206,27 +1503,70 @@ admin.put('/transactions/:type/:id', async (c) => {
       );
     }
 
-    await memoryStore.runAtomic(async (client) => {
-      if (nextRefNo && String(nextRefNo).trim()) ch.chequeNo = String(nextRefNo).trim();
-      if (nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))) ch.chequeDate = String(nextDate);
-      if (body.bankName) ch.bankName = body.bankName;
-      if (body.notes !== undefined) ch.remarks = body.notes;
-      if (body.remarks !== undefined) ch.remarks = body.remarks;
-      if (body.narration !== undefined && body.remarks === undefined && body.notes === undefined) ch.remarks = body.narration;
-      ch.version = Number(ch.version ?? 1) + 1;
-      if (client) await upsertChequeRel(client, ch);
+    try {
+      const updatedChq = await withEntityLock(`cheque_edit:${ch.id}`, () =>
+        runWithRequestContext({ businessId: ch.businessId }, () =>
+          memoryStore.runIsolatedTx(async (client, onCommit) => {
+            // ERP-F11 + ERP-F10: Dedicated metadata-only cheque update persisting cheque_no, cheque_date, bank_name, remarks
+            const nextNo = nextRefNo && String(nextRefNo).trim() ? String(nextRefNo).trim() : undefined;
+            const nextChqDate = nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate)) ? String(nextDate) : undefined;
+            const nextRemarks =
+              body.remarks !== undefined
+                ? body.remarks
+                : body.notes !== undefined
+                ? body.notes
+                : body.narration !== undefined
+                ? body.narration
+                : undefined;
 
-      recordAuditLog({
-        businessId: ch.businessId,
-        userId: currentUser.id,
-        action: 'SUPER_ADMIN_UPDATE_CHEQUE',
-        entity: 'cheques',
-        entityId: ch.id,
-        details: { id: ch.id, chequeDate: ch.chequeDate, status: ch.status },
-        client,
-      });
-    });
-    return c.json({ success: true, transaction: ch });
+            let dbNo = nextNo || ch.chequeNo;
+            let dbDate = nextChqDate || ch.chequeDate;
+            let dbBank = body.bankName !== undefined ? body.bankName : ch.bankName;
+            let dbRemarks = nextRemarks !== undefined ? nextRemarks : ch.remarks;
+            let dbVer = Number(ch.version ?? 1) + 1;
+
+            if (client) {
+              const dbRes = await updateChequeMetadataRel(client, {
+                id: ch.id,
+                businessId: ch.businessId,
+                chequeNo: nextNo,
+                chequeDate: nextChqDate,
+                bankName: body.bankName !== undefined ? body.bankName : undefined,
+                remarks: nextRemarks,
+                expectedVersion: body.expectedVersion !== undefined ? Number(body.expectedVersion) : undefined,
+              });
+              dbNo = dbRes.chequeNo;
+              dbDate = dbRes.chequeDate;
+              dbBank = dbRes.bankName || undefined;
+              dbRemarks = dbRes.remarks || undefined;
+              dbVer = dbRes.version;
+            }
+
+            recordAuditLog({
+              businessId: ch.businessId,
+              userId: currentUser.id,
+              action: 'SUPER_ADMIN_UPDATE_CHEQUE',
+              entity: 'cheques',
+              entityId: ch.id,
+              details: { id: ch.id, chequeNo: dbNo, chequeDate: dbDate, bankName: dbBank, version: dbVer },
+              client,
+            });
+
+            const nextMemChq = { ...ch, chequeNo: dbNo, chequeDate: dbDate, bankName: dbBank, remarks: dbRemarks, version: dbVer };
+            onCommit(() => {
+              Object.assign(ch, nextMemChq);
+            });
+            return nextMemChq;
+          })
+        )
+      );
+      return c.json({ success: true, transaction: updatedChq });
+    } catch (err: any) {
+      if (err?.statusCode || err?.status) {
+        return c.json({ error: { code: err.code || 'UPDATE_ERROR', message: err.message } }, err.statusCode || err.status);
+      }
+      throw err;
+    }
   }
 
   if (type === 'journal') {
@@ -1245,25 +1585,74 @@ admin.put('/transactions/:type/:id', async (c) => {
         403
       );
     }
-    await memoryStore.runAtomic(async (client) => {
-      if (nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate))) j.entryDate = String(nextDate);
-      if (body.narration !== undefined) j.narration = String(body.narration).trim();
-      if (client) {
-        await client.query(
-          `UPDATE journal_entries SET entry_date = $1, narration = $2 WHERE id = $3`,
-          [j.entryDate, j.narration || null, j.id]
-        );
-      }
-      recordAuditLog({
-        businessId: j.businessId,
-        userId: currentUser.id,
-        action: 'SUPER_ADMIN_UPDATE_JOURNAL',
-        entity: 'journal_entries',
-        entityId: j.id,
-        details: { entryNo: j.entryNo, entryDate: j.entryDate },
-        client,
-      });
-    });
+    // FINAL-02: Prevent independent accounting-date edits on system-generated journals
+    if (j.sourceType && j.sourceType !== 'manual' && nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate)) && String(nextDate) !== j.entryDate) {
+      return c.json(
+        {
+          error: {
+            code: 'SYSTEM_JOURNAL_DATE_LOCKED',
+            message: `System-generated journal (${j.sourceType}) date cannot be changed independently. Update the date on the originating transaction instead.`,
+          },
+        },
+        400
+      );
+    }
+    await runWithRequestContext({ businessId: j.businessId }, () =>
+      memoryStore.runAtomic(async (client) => {
+        // RC-06: Lock journal row and perform narration-only UPDATE on system-generated journals (never overwrite entry_date!)
+        let authEntryDate = j.entryDate;
+        let authSourceType = j.sourceType || 'manual';
+        if (client) {
+          const jLock = await client.query(
+            `SELECT entry_date, source_type FROM journal_entries WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+            [j.id, j.businessId]
+          );
+          if (!jLock.rows[0]) {
+            throw Object.assign(new Error('Journal entry not found'), { status: 404, statusCode: 404, code: 'NOT_FOUND' });
+          }
+          const dbD = jLock.rows[0].entry_date;
+          authEntryDate = typeof dbD === 'string' ? dbD.slice(0, 10) : dbD.toISOString().slice(0, 10);
+          authSourceType = jLock.rows[0].source_type || 'manual';
+        }
+        const isManual = !authSourceType || authSourceType === 'manual';
+        const hasDateChange = Boolean(nextDate && /^\d{4}-\d{2}-\d{2}$/.test(String(nextDate)) && String(nextDate) !== authEntryDate);
+        if (!isManual && hasDateChange) {
+          throw Object.assign(
+            new Error(`System-generated journal (${authSourceType}) date cannot be changed independently.`),
+            { status: 400, statusCode: 400, code: 'SYSTEM_JOURNAL_DATE_LOCKED' }
+          );
+        }
+        const nextNarration = body.narration !== undefined ? String(body.narration).trim() : j.narration;
+        if (client) {
+          if (isManual && hasDateChange) {
+            await client.query(
+              `UPDATE journal_entries SET entry_date = $1, narration = $2 WHERE id = $3 AND business_id = $4`,
+              [String(nextDate), nextNarration || null, j.id, j.businessId]
+            );
+            j.entryDate = String(nextDate);
+          } else {
+            // Narration-only update preserves concurrent entry_date changes
+            await client.query(
+              `UPDATE journal_entries SET narration = $1 WHERE id = $2 AND business_id = $3`,
+              [nextNarration || null, j.id, j.businessId]
+            );
+            j.entryDate = authEntryDate;
+          }
+        } else if (isManual && hasDateChange) {
+          j.entryDate = String(nextDate);
+        }
+        j.narration = nextNarration;
+        recordAuditLog({
+          businessId: j.businessId,
+          userId: currentUser.id,
+          action: 'SUPER_ADMIN_UPDATE_JOURNAL',
+          entity: 'journal_entries',
+          entityId: j.id,
+          details: { entryNo: j.entryNo, entryDate: j.entryDate, narrationOnly: !isManual || !hasDateChange },
+          client,
+        });
+      })
+    );
     return c.json({ success: true, transaction: j });
   }
 
@@ -1284,123 +1673,75 @@ admin.delete('/transactions/:type/:id', async (c) => {
       if (idx === -1) return c.json({ error: { code: 'NOT_FOUND', message: 'Document not found' } }, 404);
       const doc = memoryStore.documents[idx];
 
-      if (doc.status === 'posted') {
-        const lockedUntil =
-          memoryStore.isDateLocked(doc.businessId, doc.docDate) ||
-          memoryStore.isDateLocked(doc.businessId, todayStr);
-        if (lockedUntil) {
-          return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
-        }
-
-        const linkedPayments = memoryStore.payments.filter(
-          (p) =>
-            p.businessId === doc.businessId &&
-            p.status !== 'void' &&
-            Array.isArray(p.allocations) &&
-            p.allocations.some((a) => a.documentId === doc.id)
-        );
-        if (((doc.paidAmount || 0) > 0 || linkedPayments.length > 0) && !unallocate) {
-          return c.json(
-            {
-              error: {
-                code: 'ACTIVE_ALLOCATIONS',
-                message: `Document #${doc.docNo} has linked payment/receipt allocations. Void those payments first or confirm unallocation to void & reverse this transaction.`,
-              },
-            },
-            409
-          );
-        }
-
-        let reversalEntry: any = null;
-        await memoryStore.runAtomic(async (client) => {
-          if (client) {
-            await lockDocPostDependenciesRel(client, doc);
-          }
-          if (linkedPayments.length > 0 && unallocate) {
-            for (const p of linkedPayments) {
-              p.allocations = (p.allocations || []).filter((a) => a.documentId !== doc.id);
-              p.version = Number(p.version ?? 1) + 1;
-              if (client) await insertPaymentRel(client, p);
-            }
-            doc.paidAmount = 0;
-          }
-
-          const voidRes = memoryStore.voidDocument(doc.id, currentUser.id);
-          reversalEntry = voidRes.reversalEntry;
-
-          if (client) {
-            if (reversalEntry) await insertJournalEntryRel(client, reversalEntry);
-            if (doc.entryId) {
-              const origJe = memoryStore.journalEntries.find((e) => e.id === doc.entryId);
-              if (origJe) await insertJournalEntryRel(client, origJe);
-            }
-            await upsertDocumentRel(client, doc as any);
-            for (const it of voidRes.updatedItems) await upsertItemRel(client, it);
-            for (const mv of voidRes.stockReversals) {
-              await insertStockMovementRel(client, mv);
-              if (mv.warehouseId) {
-                const iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === mv.itemId && s.warehouseId === mv.warehouseId);
-                if (iws) await upsertItemWarehouseStockRel(client, iws);
+      // ERP-F01 + ERP-F10: Lock authoritative document row BEFORE deciding void vs permanent delete
+      try {
+        const delOutcome = await runWithRequestContext({ businessId: doc.businessId }, () =>
+          memoryStore.runIsolatedTx(async (client, onCommit) => {
+            let authStatus = doc.status;
+            if (client) {
+              const dLock = await client.query(
+                `SELECT status, doc_no FROM documents WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+                [doc.id, doc.businessId]
+              );
+              if (!dLock.rows[0]) {
+                throw Object.assign(new Error('Document not found'), { status: 404, statusCode: 404, code: 'NOT_FOUND' });
               }
+              authStatus = dLock.rows[0].status;
+              doc.status = authStatus as any;
+              doc.docNo = dLock.rows[0].doc_no || doc.docNo;
             }
-          }
-
-          if (doc.docType === 'sales_invoice' && doc.sourceDocId) {
-            const srcOrder = memoryStore.enterprise.salesDocuments.find(
-              (s) => s.id === doc.sourceDocId && s.businessId === doc.businessId
-            );
-            if (srcOrder) {
-              for (const invLine of doc.lines || []) {
-                const ordLine = srcOrder.lines.find(
-                  (ol) => ol.id === invLine.sourceLineId || (invLine.itemId && ol.itemId === invLine.itemId)
+            if (authStatus === 'posted') {
+              const result = await voidFinancialDocumentTx({
+                client,
+                doc,
+                user: currentUser,
+                unallocateAction: unallocate ? 'unallocate' : undefined,
+                auditAction: 'SUPER_ADMIN_VOID_DOCUMENT',
+                onCommit,
+              });
+              return {
+                success: true,
+                voided: true,
+                reversalEntryId: result.reversalEntry?.id || null,
+                message: `Document #${doc.docNo} voided and ledger/stock entries reversed`,
+              };
+            }
+            if (client) {
+              // Verify status <> 'posted' atomically and check RETURNING id BEFORE deleting child rows
+              const delRes = await client.query(
+                `DELETE FROM documents WHERE id = $1 AND business_id = $2 AND status <> 'posted' RETURNING id`,
+                [doc.id, doc.businessId]
+              );
+              if (delRes.rowCount !== 1) {
+                throw Object.assign(
+                  new Error('Document status changed concurrently and cannot be permanently deleted.'),
+                  { status: 409, statusCode: 409, code: 'CONCURRENT_MODIFICATION' }
                 );
-                if (ordLine) {
-                  ordLine.fulfilledQty = Math.max(0, Number(((ordLine.fulfilledQty || 0) - Number(invLine.qty || 0)).toFixed(4)));
-                }
               }
-              const anyFulfilled = srcOrder.lines.some((ol) => (ol.fulfilledQty || 0) > 0);
-              srcOrder.status = anyFulfilled ? 'partially_converted' : 'open';
-              srcOrder.version += 1;
-              if (client) await upsertSalesDocRel(client, srcOrder);
             }
-          }
-
-          recordAuditLog({
-            businessId: doc.businessId,
-            userId: currentUser.id,
-            action: 'SUPER_ADMIN_VOID_DOCUMENT',
-            entity: 'documents',
-            entityId: doc.id,
-            details: { docNo: doc.docNo, type: doc.docType, unallocated: unallocate, reversalEntryId: reversalEntry?.id || null },
-            client,
-          });
-        });
-
-        return c.json({
-          success: true,
-          voided: true,
-          message: `Document #${doc.docNo} voided and ledger/stock entries reversed`,
-        });
-      }
-
-      await memoryStore.runAtomic(async (client) => {
-        if (client) {
-          await client.query(`DELETE FROM payment_allocations WHERE document_id = $1`, [doc.id]);
-          await client.query(`DELETE FROM document_lines WHERE document_id = $1`, [doc.id]);
-          await client.query(`DELETE FROM documents WHERE id = $1`, [doc.id]);
+            recordAuditLog({
+              businessId: doc.businessId,
+              userId: currentUser.id,
+              action: 'SUPER_ADMIN_DELETE_DOCUMENT',
+              entity: 'documents',
+              entityId: doc.id,
+              details: { id: doc.id, docNo: doc.docNo, type: doc.docType },
+              client,
+            });
+            onCommit(() => {
+              const curIdx = memoryStore.documents.findIndex((d) => d.id === doc.id);
+              if (curIdx !== -1) memoryStore.documents.splice(curIdx, 1);
+            });
+            return { success: true, message: `Document #${doc.docNo} deleted permanently` };
+          })
+        );
+        return c.json(delOutcome);
+      } catch (err: any) {
+        if (err?.statusCode || err?.status) {
+          return c.json({ error: { code: err.code || 'DELETE_ERROR', message: err.message } }, err.statusCode || err.status);
         }
-        const removed = memoryStore.documents.splice(idx, 1)[0];
-        recordAuditLog({
-          businessId: removed.businessId,
-          userId: currentUser.id,
-          action: 'SUPER_ADMIN_DELETE_DOCUMENT',
-          entity: 'documents',
-          entityId: removed.id,
-          details: { id: removed.id, docNo: removed.docNo, type: removed.docType },
-          client,
-        });
-      });
-      return c.json({ success: true, message: `Document #${doc.docNo} deleted permanently` });
+        throw err;
+      }
     });
   }
 
@@ -1418,58 +1759,62 @@ admin.delete('/transactions/:type/:id', async (c) => {
           return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
         }
 
-        let reversalEntry: any = null;
-        await memoryStore.runAtomic(async (client) => {
-          const touchedDocs: any[] = [];
-          pay.status = 'void';
-          pay.voidedAt = new Date().toISOString();
-          pay.version = Number(pay.version ?? 1) + 1;
+        await runWithRequestContext({ businessId: pay.businessId }, () =>
+          memoryStore.runIsolatedTx(async (client, onCommit) => {
+          if (client) {
+            const pLock = await client.query(`SELECT status FROM payments_received_paid WHERE id = $1 AND business_id = $2 FOR UPDATE`, [pay.id, pay.businessId]);
+            if (pLock.rows[0]?.status === 'void') {
+              throw Object.assign(new Error('Payment is already voided.'), { statusCode: 409, code: 'ALREADY_VOID' });
+            }
+          }
+          const voidedAtIso = new Date().toISOString();
+          const docUpdates: Array<{ doc: any; nextPaid: number; nextVer: number }> = [];
 
           if (pay.allocations && pay.allocations.length > 0) {
             for (const alloc of pay.allocations) {
               const doc = memoryStore.documents.find((d) => d.id === alloc.documentId && d.businessId === pay.businessId);
               if (doc) {
-                doc.paidAmount = Math.max(0, (doc.paidAmount || 0) - alloc.amount);
-                doc.version = Number(doc.version ?? 1) + 1;
-                touchedDocs.push(doc);
+                let curPaid = Number(doc.paidAmount || 0);
+                let curVer = Number(doc.version || 1);
+                if (client) {
+                  const dLock = await client.query(`SELECT paid_amount, version FROM documents WHERE id = $1 AND business_id = $2 FOR UPDATE`, [doc.id, pay.businessId]);
+                  if (dLock.rows[0]) {
+                    curPaid = Number(dLock.rows[0].paid_amount || 0);
+                    curVer = Number(dLock.rows[0].version || 1);
+                  }
+                }
+                const nextPaid = Math.max(0, curPaid - Number(alloc.amount || 0));
+                const persistedVer = client ? await updateDocumentPaidAmountRel(client, doc.id, nextPaid, curVer) : curVer + 1;
+                docUpdates.push({ doc, nextPaid, nextVer: persistedVer });
               }
             }
           }
 
+          let reversalEntry: any = null;
           if (pay.entryId) {
             const origEntry = memoryStore.journalEntries.find((e) => e.id === pay.entryId);
-            if (origEntry && !origEntry.isReversed) {
-              reversalEntry = memoryStore.createJournalEntry({
-                businessId: pay.businessId,
-                entryDate: todayStr,
+            if (origEntry && !origEntry.isReversed && !origEntry.isVoid) {
+              reversalEntry = await createAndPersistJournalReversalTx({
+                client,
+                origJe: origEntry,
+                reversalDate: todayStr,
                 narration: `Super-Admin Reversal of ${pay.kind} #${pay.reference || pay.id.slice(0, 8)}`,
                 sourceType: pay.kind,
                 sourceId: pay.id,
-                createdBy: currentUser.id,
-                lines: origEntry.lines.map((l) => ({
-                  accountId: l.accountId,
-                  partyId: l.partyId,
-                  debit: l.credit,
-                  credit: l.debit,
-                })),
+                userId: currentUser.id,
+                onCommit,
               });
-              reversalEntry.reversalOf = origEntry.id;
-              origEntry.isReversed = true;
-              origEntry.reversedByEntryId = reversalEntry.id;
-              origEntry.voidedAt = pay.voidedAt;
-              pay.reversalEntryId = reversalEntry.id;
             }
           }
 
-          if (client) {
-            if (reversalEntry) await insertJournalEntryRel(client, reversalEntry);
-            if (pay.entryId) {
-              const orig = memoryStore.journalEntries.find((e) => e.id === pay.entryId);
-              if (orig) await insertJournalEntryRel(client, orig);
-            }
-            await insertPaymentRel(client, pay);
-            for (const d of touchedDocs) await upsertDocumentRel(client, d);
-          }
+          const nextPay = {
+            ...pay,
+            status: 'void' as const,
+            voidedAt: voidedAtIso,
+            reversalEntryId: reversalEntry?.id || pay.reversalEntryId,
+            version: Number(pay.version ?? 1) + 1,
+          };
+          if (client) await insertPaymentRel(client, nextPay);
 
           recordAuditLog({
             businessId: pay.businessId,
@@ -1477,80 +1822,186 @@ admin.delete('/transactions/:type/:id', async (c) => {
             action: `SUPER_ADMIN_VOID_${pay.kind.toUpperCase()}`,
             entity: 'payments',
             entityId: pay.id,
-            details: { amount: pay.amount, restoredDocsCount: touchedDocs.length, reversalEntryId: reversalEntry?.id || null },
+            details: { amount: pay.amount, restoredDocsCount: docUpdates.length, reversalEntryId: reversalEntry?.id || null },
             client,
           });
-        });
+
+          onCommit(() => {
+            for (const d of docUpdates) {
+              d.doc.paidAmount = d.nextPaid;
+              d.doc.version = d.nextVer;
+            }
+            Object.assign(pay, nextPay);
+          });
+        })
+        );
 
         return c.json({ success: true, voided: true, message: `${pay.kind} record voided and ledger reversed` });
       }
 
-      await memoryStore.runAtomic(async (client) => {
-        if (client) {
-          await client.query(`DELETE FROM payment_allocations WHERE payment_id = $1`, [pay.id]);
-          await client.query(`DELETE FROM payments_received_paid WHERE id = $1`, [pay.id]);
-        }
-        const removed = memoryStore.payments.splice(idx, 1)[0];
-        recordAuditLog({
-          businessId: removed.businessId,
-          userId: currentUser.id,
-          action: 'SUPER_ADMIN_DELETE_PAYMENT',
-          entity: 'payments',
-          entityId: removed.id,
-          details: { id: removed.id, kind: removed.kind, amount: removed.amount },
-          client,
-        });
-      });
+      await runWithRequestContext({ businessId: pay.businessId }, () =>
+        memoryStore.runAtomic(async (client) => {
+          if (client) {
+            await client.query(`DELETE FROM payment_allocations WHERE payment_id = $1`, [pay.id]);
+            await client.query(`DELETE FROM payments_received_paid WHERE id = $1`, [pay.id]);
+          }
+          const removed = memoryStore.payments.splice(idx, 1)[0];
+          recordAuditLog({
+            businessId: removed.businessId,
+            userId: currentUser.id,
+            action: 'SUPER_ADMIN_DELETE_PAYMENT',
+            entity: 'payments',
+            entityId: removed.id,
+            details: { id: removed.id, kind: removed.kind, amount: removed.amount },
+            client,
+          });
+        })
+      );
       return c.json({ success: true, message: `${pay.kind} record deleted permanently` });
     });
   }
 
   if (type === 'cheque') {
-    const idx = memoryStore.cheques.findIndex((ch) => ch.id === id);
-    if (idx === -1) return c.json({ error: { code: 'NOT_FOUND', message: 'Cheque not found' } }, 404);
-    const ch = memoryStore.cheques[idx];
-    await memoryStore.runAtomic(async (client) => {
-      const activeJes = memoryStore.journalEntries.filter(
-        (e) => e.businessId === ch.businessId && e.sourceId === ch.id && !e.isVoid && !e.isReversed
-      );
-      for (const origJe of activeJes) {
-        const rev = memoryStore.createJournalEntry({
-          businessId: ch.businessId,
-          entryDate: todayStr,
-          narration: `Reversal for deleted cheque #${ch.chequeNo}`,
-          sourceType: 'cheque',
-          sourceId: ch.id,
-          createdBy: currentUser.id,
-          lines: origJe.lines.map((l) => ({
-            accountId: l.accountId,
-            partyId: l.partyId,
-            debit: l.credit,
-            credit: l.debit,
-          })),
-        });
-        rev.reversalOf = origJe.id;
-        origJe.isReversed = true;
-        origJe.reversedByEntryId = rev.id;
-        origJe.voidedAt = new Date().toISOString();
+    const ch = memoryStore.cheques.find((item) => item.id === id);
+    if (!ch) return c.json({ error: { code: 'NOT_FOUND', message: 'Cheque not found' } }, 404);
+    const lockCheckDate = ch.txnDate || ch.chequeDate || todayStr;
+    const chLock = memoryStore.isDateLocked(ch.businessId, lockCheckDate) || memoryStore.isDateLocked(ch.businessId, todayStr);
+    if (chLock) {
+      return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${chLock}.` } }, 403);
+    }
+
+    await withEntityLock(`cheque:${ch.id}`, () =>
+      runWithRequestContext({ businessId: ch.businessId }, () =>
+        memoryStore.runIsolatedTx(async (client, onCommit) => {
+          let dbChqStatus = ch.status;
         if (client) {
-          await insertJournalEntryRel(client, rev);
-          await insertJournalEntryRel(client, origJe);
+          const cLock = await client.query(`SELECT status FROM cheques WHERE id = $1 AND business_id = $2 FOR UPDATE`, [ch.id, ch.businessId]);
+          if (!cLock.rows[0]) {
+            throw Object.assign(new Error('Cheque not found'), { statusCode: 404, code: 'NOT_FOUND' });
+          }
+          dbChqStatus = cLock.rows[0].status;
         }
-      }
-      if (client) {
-        await client.query(`DELETE FROM cheques WHERE id = $1`, [ch.id]);
-      }
-      const removed = memoryStore.cheques.splice(idx, 1)[0];
-      recordAuditLog({
-        businessId: removed.businessId,
-        userId: currentUser.id,
-        action: 'SUPER_ADMIN_DELETE_CHEQUE',
-        entity: 'cheques',
-        entityId: removed.id,
-        details: { id: removed.id, chequeNo: removed.chequeNo },
-        client,
-      });
-    });
+
+        const activeJes = memoryStore.journalEntries.filter(
+          (e) => e.businessId === ch.businessId && e.sourceType === 'cheque' && e.sourceId === ch.id && !e.isVoid && !e.isReversed && !e.reversalOf
+        );
+        for (const origJe of activeJes) {
+          await createAndPersistJournalReversalTx({
+            client,
+            origJe,
+            reversalDate: todayStr,
+            narration: `Reversal for deleted cheque #${ch.chequeNo}`,
+            sourceType: 'cheque',
+            sourceId: ch.id,
+            userId: currentUser.id,
+            onCommit,
+          });
+        }
+
+        const docPaidUpdates: Array<{ doc: any; nextPaid: number; nextVer: number }> = [];
+        const payUpdates: Array<{ lp: any; nextVer: number }> = [];
+        const reversedLinkedDocIds = new Set<string>();
+        const linkedPays = memoryStore.payments.filter(
+          (p) => p.businessId === ch.businessId && p.chequeId === ch.id && p.status !== 'void'
+        );
+        for (const lp of linkedPays) {
+          const nextVer = (lp.version || 1) + 1;
+          const nextPay = { ...lp, status: 'void' as const, voidedAt: new Date().toISOString(), version: nextVer };
+          for (const alloc of lp.allocations || []) {
+            reversedLinkedDocIds.add(alloc.documentId);
+            const doc = memoryStore.documents.find((d) => d.id === alloc.documentId && d.businessId === ch.businessId);
+            if (doc) {
+              let curPaid = Number(doc.paidAmount || 0);
+              let curVer = Number(doc.version || 1);
+              if (client) {
+                const dLock = await client.query(`SELECT paid_amount, version FROM documents WHERE id = $1 AND business_id = $2 FOR UPDATE`, [doc.id, ch.businessId]);
+                if (dLock.rows[0]) {
+                  curPaid = Number(dLock.rows[0].paid_amount || 0);
+                  curVer = Number(dLock.rows[0].version || 1);
+                }
+              }
+              const nextPaid = Math.max(0, curPaid - Number(alloc.amount || 0));
+              const persistedVer = client ? await updateDocumentPaidAmountRel(client, doc.id, nextPaid, curVer) : curVer + 1;
+              docPaidUpdates.push({ doc, nextPaid, nextVer: persistedVer });
+            }
+          }
+          if (client) await insertPaymentRel(client, nextPay);
+          payUpdates.push({ lp, nextVer });
+        }
+
+        const linkedDel = memoryStore.enterprise.deliveries.find(
+          (d) => d.businessId === ch.businessId && d.chequeId === ch.id
+        );
+        let linkedDocId: string | null = linkedDel?.documentId || null;
+        let linkedDocAmt = Number(ch.amount || 0);
+        if (client && !linkedDocId) {
+          const cdCheck = await client.query(`SELECT to_regclass('public.cheque_documents') IS NOT NULL AS exists`);
+          if (cdCheck.rows[0]?.exists) {
+            const cdRow = await client.query(
+              `SELECT document_id, amount FROM cheque_documents WHERE cheque_id = $1 AND business_id = $2 LIMIT 1 FOR UPDATE`,
+              [ch.id, ch.businessId]
+            );
+            if (cdRow.rows[0]) {
+              linkedDocId = cdRow.rows[0].document_id;
+              linkedDocAmt = Number(cdRow.rows[0].amount || ch.amount);
+            }
+          }
+        }
+        if (linkedDocId && dbChqStatus === 'cleared' && !reversedLinkedDocIds.has(linkedDocId) && (!linkedDel || linkedDel.settlementStatus === 'settled')) {
+          const doc = memoryStore.documents.find((d) => d.id === linkedDocId && d.businessId === ch.businessId);
+          if (doc) {
+            let curPaid = Number(doc.paidAmount || 0);
+            let curVer = Number(doc.version || 1);
+            if (client) {
+              const dLock = await client.query(`SELECT paid_amount, version FROM documents WHERE id = $1 AND business_id = $2 FOR UPDATE`, [doc.id, ch.businessId]);
+              if (dLock.rows[0]) {
+                curPaid = Number(dLock.rows[0].paid_amount || 0);
+                curVer = Number(dLock.rows[0].version || 1);
+              }
+            }
+            const nextPaid = Math.max(0, curPaid - linkedDocAmt);
+            const persistedVer = client ? await updateDocumentPaidAmountRel(client, doc.id, nextPaid, curVer) : curVer + 1;
+            docPaidUpdates.push({ doc, nextPaid, nextVer: persistedVer });
+          }
+        }
+        if (linkedDel && client) {
+          await upsertDeliveryRel(client, { ...linkedDel, settlementStatus: 'cancelled', chequeId: null });
+        }
+
+        if (client) {
+          await client.query(`DELETE FROM cheques WHERE id = $1 AND business_id = $2`, [ch.id, ch.businessId]);
+        }
+
+        recordAuditLog({
+          businessId: ch.businessId,
+          userId: currentUser.id,
+          action: 'SUPER_ADMIN_DELETE_CHEQUE',
+          entity: 'cheques',
+          entityId: ch.id,
+          details: { id: ch.id, chequeNo: ch.chequeNo },
+          client,
+        });
+
+        onCommit(() => {
+          for (const d of docPaidUpdates) {
+            d.doc.paidAmount = d.nextPaid;
+            d.doc.version = d.nextVer;
+          }
+          for (const p of payUpdates) {
+            p.lp.status = 'void';
+            p.lp.voidedAt = new Date().toISOString();
+            p.lp.version = p.nextVer;
+          }
+          if (linkedDel) {
+            linkedDel.settlementStatus = 'cancelled';
+            linkedDel.chequeId = null;
+          }
+          const curIdx = memoryStore.cheques.findIndex((item) => item.id === ch.id);
+          if (curIdx !== -1) memoryStore.cheques.splice(curIdx, 1);
+        });
+      })
+      )
+    );
     return c.json({ success: true, message: `Cheque #${ch.chequeNo} deleted successfully` });
   }
 
@@ -1578,39 +2029,31 @@ admin.delete('/transactions/:type/:id', async (c) => {
       return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
     }
 
-    await memoryStore.runAtomic(async (client) => {
-      const rev = memoryStore.createJournalEntry({
-        businessId: j.businessId,
-        entryDate: todayStr,
-        narration: `Super-Admin Reversal of entry ${j.entryNo}: ${j.narration || ''}`,
-        sourceType: 'manual',
-        sourceId: j.id,
-        createdBy: currentUser.id,
-        lines: j.lines.map((l) => ({
-          accountId: l.accountId,
-          partyId: l.partyId,
-          debit: l.credit,
-          credit: l.debit,
-        })),
-      });
-      rev.reversalOf = j.id;
-      j.isReversed = true;
-      j.reversedByEntryId = rev.id;
-      j.voidedAt = new Date().toISOString();
-      if (client) {
-        await insertJournalEntryRel(client, rev);
-        await insertJournalEntryRel(client, j);
-      }
-      recordAuditLog({
-        businessId: j.businessId,
-        userId: currentUser.id,
-        action: 'SUPER_ADMIN_VOID_JOURNAL',
-        entity: 'journal_entries',
-        entityId: j.id,
-        details: { entryNo: j.entryNo, reversalEntryNo: rev.entryNo },
-        client,
-      });
-    });
+    await withEntityLock(`journal_void:${j.id}`, () =>
+      runWithRequestContext({ businessId: j.businessId }, () =>
+        memoryStore.runIsolatedTx(async (client, onCommit) => {
+          const rev = await createAndPersistJournalReversalTx({
+            client,
+            origJe: j,
+            reversalDate: todayStr,
+            narration: `Super-Admin Reversal of entry ${j.entryNo}: ${j.narration || ''}`,
+            sourceType: 'manual',
+            sourceId: j.id,
+            userId: currentUser.id,
+            onCommit,
+          });
+          recordAuditLog({
+            businessId: j.businessId,
+            userId: currentUser.id,
+            action: 'SUPER_ADMIN_VOID_JOURNAL',
+            entity: 'journal_entries',
+            entityId: j.id,
+            details: { entryNo: j.entryNo, reversalEntryNo: rev?.entryNo || null },
+            client,
+          });
+        })
+      )
+    );
 
     return c.json({ success: true, voided: true, message: `Journal #${j.entryNo} reversed cleanly` });
   }

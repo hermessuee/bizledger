@@ -1,4 +1,5 @@
 import { Pool, PoolClient } from '@neondatabase/serverless';
+import { getActiveRequestContext } from './request-context';
 import {
   Account,
   BankStatementLine,
@@ -15,6 +16,8 @@ import {
   Warehouse,
 } from '@bizledger/shared';
 
+const UUID_CTX_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export class ConcurrencyError extends Error {
   status = 409;
   code = 'CONCURRENT_MODIFICATION';
@@ -23,28 +26,108 @@ export class ConcurrencyError extends Error {
   }
 }
 
-export async function withTransaction<T>(
+export async function withTransactionWithRev<T>(
   pool: Pool,
   fn: (client: PoolClient) => Promise<T>
-): Promise<T> {
+): Promise<{ result: T; revision: number }> {
   const client = await pool.connect();
+  const reqCtx = getActiveRequestContext();
   try {
     await client.query('BEGIN');
+    // CA-09 + FA-08: Coordinate ALL resolved target business writes (including super-admin) with backup restoration barrier
+    if (!reqCtx?.isBackupRestore) {
+      const barrierIds = new Set<string>();
+      if (reqCtx?.businessId && UUID_CTX_RE.test(reqCtx.businessId)) barrierIds.add(reqCtx.businessId);
+      if (Array.isArray(reqCtx?.targetBusinessIds)) {
+        for (const id of reqCtx.targetBusinessIds) {
+          if (id && UUID_CTX_RE.test(id)) barrierIds.add(id);
+        }
+      }
+      const sortedBarrierIds = Array.from(barrierIds).sort();
+      for (const bId of sortedBarrierIds) {
+        await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext('hermes_restore_' || $1))`, [bId]);
+        const maintRes = await client.query(
+          `SELECT status, COALESCE(maintenance_mode, false) AS maintenance_mode FROM businesses WHERE id = $1`,
+          [bId]
+        );
+        const bRow = maintRes.rows[0];
+        if (bRow?.maintenance_mode) {
+          const err: any = new Error('Company backup restoration is currently in progress. Retry shortly.');
+          err.status = 503;
+          err.code = 'MAINTENANCE_IN_PROGRESS';
+          throw err;
+        }
+        if (bRow?.status === 'suspended') {
+          const err: any = new Error('Distributor account is suspended.');
+          err.status = 403;
+          err.code = 'BUSINESS_SUSPENDED';
+          throw err;
+        }
+      }
+    }
+    // RA-04: Lock & verify idempotency reservation ownership BEFORE executing business mutations
+    if (reqCtx?.idempotencyRef) {
+      const ikLock = await client.query(
+        `SELECT owner_token, status, COALESCE(tx_committed, false) AS tx_committed
+         FROM idempotency_keys
+         WHERE business_id = $1 AND idempotency_key = $2
+         FOR UPDATE`,
+        [reqCtx.idempotencyRef.scopeBiz, reqCtx.idempotencyRef.dbKey]
+      );
+      const ikRow = ikLock.rows[0];
+      const expectedOwner = reqCtx.idempotencyRef.ownerToken || null;
+      if (
+        !ikRow ||
+        ikRow.status !== 'processing' ||
+        ikRow.tx_committed ||
+        (expectedOwner && ikRow.owner_token !== expectedOwner)
+      ) {
+        const err: any = new Error('Idempotency reservation ownership was lost or already committed; transaction aborted.');
+        err.status = 409;
+        err.code = 'IDEMPOTENCY_OWNERSHIP_LOST';
+        throw err;
+      }
+    }
     const result = await fn(client);
-    await client.query(`
+    // CA-10 + RA-04: Atomically mark idempotency reservation committed and REQUIRE rowCount === 1
+    if (reqCtx?.idempotencyRef) {
+      const ikUpd = await client.query(
+        `UPDATE idempotency_keys
+         SET tx_committed = true, updated_at = now()
+         WHERE business_id = $1 AND idempotency_key = $2
+           AND ($3::uuid IS NULL OR owner_token = $3::uuid)`,
+        [reqCtx.idempotencyRef.scopeBiz, reqCtx.idempotencyRef.dbKey, reqCtx.idempotencyRef.ownerToken || null]
+      );
+      if (ikUpd.rowCount !== 1) {
+        const err: any = new Error('Idempotency reservation ownership lost before commit; rolling back.');
+        err.status = 409;
+        err.code = 'IDEMPOTENCY_OWNERSHIP_LOST';
+        throw err;
+      }
+    }
+    const revRes = await client.query(`
       INSERT INTO store_sync_state (key, revision, updated_at)
       VALUES ('main', 1, now())
       ON CONFLICT (key) DO UPDATE
       SET revision = store_sync_state.revision + 1, updated_at = now()
+      RETURNING revision
     `);
     await client.query('COMMIT');
-    return result;
+    return { result, revision: Number(revRes.rows[0]?.revision || 1) };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     throw err;
   } finally {
     client.release();
   }
+}
+
+export async function withTransaction<T>(
+  pool: Pool,
+  fn: (client: PoolClient) => Promise<T>
+): Promise<T> {
+  const { result } = await withTransactionWithRev(pool, fn);
+  return result;
 }
 
 export async function ensureSyncTable(poolOrClient: Pool | PoolClient): Promise<void> {
@@ -74,10 +157,17 @@ export async function getDbRevision(pool: Pool): Promise<number> {
   }
 }
 
-export async function loadRelationalSnapshot(pool: Pool) {
-  const client = await pool.connect();
+export async function loadRelationalSnapshot(
+  pool: Pool,
+  externalClient?: PoolClient,
+  options?: { uncapped?: boolean }
+) {
+  const client = externalClient || (await pool.connect());
+  const ownsTx = !externalClient;
   try {
-    await ensureSyncTable(client);
+    if (ownsTx) {
+      await ensureSyncTable(client);
+    }
 
     // Check if relational schema 002 columns are present
     const colCheck = await client.query(`
@@ -91,13 +181,15 @@ export async function loadRelationalSnapshot(pool: Pool) {
     const whCheck = await client.query(`SELECT to_regclass('public.warehouses') IS NOT NULL AS exists`);
     const hasPhase2 = Boolean(whCheck.rows[0]?.exists);
 
-    // ERP-008: Read all tables under one consistent REPEATABLE READ snapshot
-    await client.query(`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`);
+    // ERP-008 / CR-06: Read all tables under one consistent REPEATABLE READ snapshot
+    if (ownsTx) {
+      await client.query(`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`);
+    }
     try {
       const revRes = await client.query(`SELECT revision FROM store_sync_state WHERE key = 'main'`);
       const bizRes = await client.query(`SELECT * FROM businesses ORDER BY created_at ASC`);
       if (bizRes.rows.length === 0) {
-        await client.query(`COMMIT`);
+        if (ownsTx) await client.query(`COMMIT`);
         return null;
       }
 
@@ -106,19 +198,32 @@ export async function loadRelationalSnapshot(pool: Pool) {
       const partyRes = await client.query(`SELECT * FROM parties ORDER BY name ASC`);
       const itemRes = await client.query(`SELECT * FROM items ORDER BY name ASC`);
       const jeRes = await client.query(`SELECT * FROM journal_entries ORDER BY created_at ASC`);
+      // Allocation close journals reference their allocation rather than the bill.
+      if (jeRes.rows.some((j: any) => j.source_type === 'purchase_allocation_close')) {
+        const closures = await client.query(`SELECT p.id, d.branch_id FROM purchase_cost_allocations p
+          JOIN documents d ON d.id = p.purchase_doc_id AND d.business_id = p.business_id
+          WHERE p.restored_at IS NOT NULL`);
+        const branchByAllocation = new Map(closures.rows.map((r: any) => [r.id, r.branch_id]));
+        for (const j of jeRes.rows) {
+          if (j.source_type === 'purchase_allocation_close') j.branch_id = branchByAllocation.get(j.source_id);
+        }
+      }
       const jlRes = await client.query(`SELECT * FROM journal_lines`);
       const docRes = await client.query(`SELECT * FROM documents ORDER BY doc_date ASC, doc_no ASC`);
       const dlRes = await client.query(`SELECT * FROM document_lines`);
       const chqRes = await client.query(`SELECT * FROM cheques ORDER BY created_at ASC`);
       const payRes = await client.query(`SELECT * FROM payments_received_paid ORDER BY pay_date ASC`);
       const allocRes = await client.query(`SELECT * FROM payment_allocations`);
-      const stockRes = await client.query(`SELECT * FROM stock_movements ORDER BY created_at DESC LIMIT 5000`);
-      const bankStmtRes = await client.query(`SELECT * FROM bank_statement_lines ORDER BY txn_date DESC, created_at DESC LIMIT 5000`);
+      const stockLimit = options?.uncapped ? '' : ' LIMIT 5000';
+      const bankLimit = options?.uncapped ? '' : ' LIMIT 5000';
+      const auditLimit = options?.uncapped ? '' : ' LIMIT 5000';
+      const stockRes = await client.query(`SELECT * FROM stock_movements ORDER BY created_at DESC${stockLimit}`);
+      const bankStmtRes = await client.query(`SELECT * FROM bank_statement_lines ORDER BY txn_date DESC, created_at DESC${bankLimit}`);
       const counterRes = await client.query(`SELECT * FROM doc_counters`);
-      const auditRes = await client.query(`SELECT * FROM audit_log ORDER BY id DESC LIMIT 5000`);
+      const auditRes = await client.query(`SELECT * FROM audit_log ORDER BY id DESC${auditLimit}`);
       const whRes = hasPhase2 ? await client.query(`SELECT * FROM warehouses ORDER BY is_default DESC, name ASC`) : { rows: [] as any[] };
       const iwsRes = hasPhase2 ? await client.query(`SELECT * FROM item_warehouse_stock`) : { rows: [] as any[] };
-      await client.query(`COMMIT`);
+      if (ownsTx) await client.query(`COMMIT`);
 
       return buildRelationalSnapshot({
         revRes, bizRes, userRes, acctRes, partyRes, itemRes, jeRes, jlRes,
@@ -126,11 +231,11 @@ export async function loadRelationalSnapshot(pool: Pool) {
         counterRes, auditRes, whRes, iwsRes,
       });
     } catch (snapErr) {
-      await client.query(`ROLLBACK`).catch(() => {});
+      if (ownsTx) await client.query(`ROLLBACK`).catch(() => {});
       throw snapErr;
     }
   } finally {
-    client.release();
+    if (!externalClient) client.release();
   }
 }
 
@@ -295,6 +400,7 @@ function buildRelationalSnapshot(resMap: Record<string, { rows: any[] }>) {
     entryNo: r.entry_no,
     entryDate: formatDateCol(r.entry_date),
     narration: r.narration,
+    ...(r.branch_id ? { branchId: r.branch_id } : {}),
     sourceType: r.source_type,
     sourceId: r.source_id,
     isVoid: Boolean(r.is_void),
@@ -413,6 +519,8 @@ function buildRelationalSnapshot(resMap: Record<string, { rows: any[] }>) {
     movementType: r.movement_type,
     qtyDelta: Number(r.qty_delta || 0),
     unitCost: Number(r.unit_cost || 0),
+    totalCost: r.total_cost !== null && r.total_cost !== undefined ? Number(r.total_cost) : null,
+    batchId: r.batch_id || null,
     balanceAfter: Number(r.balance_after || 0),
     movementDate: formatDateCol(r.movement_date),
     reference: r.reference,
@@ -575,11 +683,13 @@ export async function upsertBusinessRel(client: PoolClient, b: Business, expecte
 
 export async function upsertUserRel(client: PoolClient, u: any) {
   const bizId = u.businessId && u.businessId !== 'all' ? u.businessId : null;
+  const branchId = u.branchId !== undefined ? (u.branchId || null) : null;
   await client.query(
-    `INSERT INTO users (id, business_id, name, email, username, password_hash, role, is_active, must_change_password, failed_attempts, locked_until, last_login_at, permissions, created_at, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,COALESCE($14::timestamptz, now()),now())
+    `INSERT INTO users (id, business_id, branch_id, name, email, username, password_hash, role, is_active, must_change_password, failed_attempts, locked_until, last_login_at, permissions, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,COALESCE($15::timestamptz, now()),now())
      ON CONFLICT (id) DO UPDATE SET
        business_id = EXCLUDED.business_id,
+       branch_id = COALESCE(EXCLUDED.branch_id, users.branch_id),
        name = EXCLUDED.name,
        email = EXCLUDED.email,
        username = EXCLUDED.username,
@@ -595,6 +705,7 @@ export async function upsertUserRel(client: PoolClient, u: any) {
     [
       u.id,
       bizId,
+      branchId,
       u.name,
       u.email,
       u.username,
@@ -812,6 +923,25 @@ export async function upsertItemRel(client: PoolClient, it: Item, expectedVersio
   it.version = Number(res.rows[0]?.version || 1);
 }
 
+/**
+ * CA-03: Valuation-only update (avg_cost) preventing concurrent inventory quantity overwrites.
+ */
+export async function updateItemAvgCostOnlyRel(
+  client: PoolClient,
+  itemId: string,
+  businessId: string,
+  avgCost: number
+): Promise<number> {
+  const res = await client.query(
+    `UPDATE items SET avg_cost = $3, version = version + 1, updated_at = now()
+     WHERE id = $1 AND business_id = $2
+     RETURNING version`,
+    [itemId, businessId, Math.max(0, Math.round(Number(avgCost || 0)))]
+  );
+  if (res.rowCount === 0) throw new ConcurrencyError('Item not found for valuation update.');
+  return Number(res.rows[0].version || 1);
+}
+
 export async function allocateNextJournalNoRel(
   client: PoolClient,
   businessId: string,
@@ -1010,6 +1140,132 @@ export async function upsertDocumentRel(client: PoolClient, doc: any, expectedVe
   }
 }
 
+/**
+ * ERP-F02: Dedicated metadata-only payment update under FOR UPDATE lock.
+ * Updates pay_date/reference/mode (rejecting mode change across cash/bank GL types) without touching allocations or status.
+ */
+export async function updatePaymentMetadataRel(
+  client: PoolClient,
+  params: {
+    id: string;
+    businessId: string;
+    payDate?: string;
+    reference?: string;
+    mode?: string;
+    expectedVersion?: number;
+  }
+): Promise<{ payDate: string; reference: string | null; mode: string; version: number; entryId: string | null; status: string }> {
+  const lockRes = await client.query(
+    `SELECT id, pay_date, reference, mode, status, entry_id, version
+     FROM payments_received_paid WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+    [params.id, params.businessId]
+  );
+  const row = lockRes.rows[0];
+  if (!row) {
+    throw Object.assign(new Error('Payment record not found'), { status: 404, statusCode: 404, code: 'NOT_FOUND' });
+  }
+  if (row.status === 'void') {
+    throw Object.assign(new Error('Voided payment cannot be edited.'), { status: 409, statusCode: 409, code: 'CONCURRENT_MODIFICATION' });
+  }
+  const curVer = Number(row.version || 1);
+  if (params.expectedVersion !== undefined && curVer !== params.expectedVersion) {
+    throw new ConcurrencyError('Payment was modified concurrently. Please refresh and try again.');
+  }
+  if (params.mode && params.mode !== row.mode) {
+    const isCashOld = row.mode === 'cash';
+    const isCashNew = params.mode === 'cash';
+    if (isCashOld !== isCashNew) {
+      throw Object.assign(
+        new Error('Changing payment mode between cash and bank requires voiding and re-recording the payment.'),
+        { status: 400, statusCode: 400, code: 'MODE_CHANGE_REQUIRES_VOID' }
+      );
+    }
+  }
+  const nextDate =
+    params.payDate && /^\d{4}-\d{2}-\d{2}$/.test(params.payDate)
+      ? params.payDate
+      : (typeof row.pay_date === 'string' ? row.pay_date.slice(0, 10) : row.pay_date.toISOString().slice(0, 10));
+  const nextRef = params.reference !== undefined ? params.reference : row.reference;
+  const nextMode = params.mode || row.mode;
+  const updRes = await client.query(
+    `UPDATE payments_received_paid
+     SET pay_date = $1, reference = $2, mode = $3, version = version + 1, updated_at = now()
+     WHERE id = $4 AND business_id = $5 AND version = $6
+     RETURNING version`,
+    [nextDate, nextRef || null, nextMode, params.id, params.businessId, curVer]
+  );
+  if (updRes.rowCount !== 1) throw new ConcurrencyError('Payment was modified concurrently.');
+  if (row.entry_id && params.payDate) {
+    await client.query(`UPDATE journal_entries SET entry_date = $1 WHERE id = $2 AND business_id = $3`, [
+      nextDate,
+      row.entry_id,
+      params.businessId,
+    ]);
+  }
+  return {
+    payDate: nextDate,
+    reference: nextRef || null,
+    mode: nextMode,
+    version: Number(updRes.rows[0].version),
+    entryId: row.entry_id || null,
+    status: row.status,
+  };
+}
+
+/**
+ * ERP-F11: Dedicated metadata-only cheque update under FOR UPDATE lock.
+ * Persists cheque_no, cheque_date, bank_name, remarks without overwriting lifecycle status/bounce/charges.
+ */
+export async function updateChequeMetadataRel(
+  client: PoolClient,
+  params: {
+    id: string;
+    businessId: string;
+    chequeNo?: string;
+    chequeDate?: string;
+    bankName?: string;
+    remarks?: string | null;
+    expectedVersion?: number;
+  }
+): Promise<{ chequeNo: string; chequeDate: string; bankName: string | null; remarks: string | null; version: number; status: string }> {
+  const lockRes = await client.query(
+    `SELECT id, cheque_no, cheque_date, bank_name, remarks, status, version
+     FROM cheques WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+    [params.id, params.businessId]
+  );
+  const row = lockRes.rows[0];
+  if (!row) {
+    throw Object.assign(new Error('Cheque record not found'), { status: 404, statusCode: 404, code: 'NOT_FOUND' });
+  }
+  const curVer = Number(row.version || 1);
+  if (params.expectedVersion !== undefined && curVer !== params.expectedVersion) {
+    throw new ConcurrencyError('Cheque was modified concurrently. Please refresh and try again.');
+  }
+  const nextNo = params.chequeNo && params.chequeNo.trim() ? params.chequeNo.trim() : row.cheque_no;
+  const nextDate =
+    params.chequeDate && /^\d{4}-\d{2}-\d{2}$/.test(params.chequeDate)
+      ? params.chequeDate
+      : (typeof row.cheque_date === 'string' ? row.cheque_date.slice(0, 10) : row.cheque_date.toISOString().slice(0, 10));
+  const nextBank = params.bankName !== undefined ? (params.bankName || null) : row.bank_name;
+  const nextRemarks = params.remarks !== undefined ? params.remarks : row.remarks;
+  const updRes = await client.query(
+    `UPDATE cheques
+     SET cheque_no = $1, cheque_date = $2, bank_name = $3, remarks = $4, version = version + 1, updated_at = now()
+     WHERE id = $5 AND business_id = $6 AND version = $7
+     RETURNING version`,
+    [nextNo, nextDate, nextBank, nextRemarks, params.id, params.businessId, curVer]
+  );
+  if (updRes.rowCount !== 1) throw new ConcurrencyError('Cheque was modified concurrently.');
+  return {
+    chequeNo: nextNo,
+    chequeDate: nextDate,
+    bankName: nextBank,
+    remarks: nextRemarks,
+    version: Number(updRes.rows[0].version),
+    status: row.status,
+  };
+}
+
 export async function insertPaymentRel(client: PoolClient, pay: any) {
   await client.query(
     `INSERT INTO payments_received_paid (id, business_id, kind, party_id, pay_date, mode, bank_account_id, cheque_id, amount, reference, entry_id, status, reversal_entry_id, voided_at, created_by, version)
@@ -1105,10 +1361,40 @@ export async function upsertChequeRel(client: PoolClient, ch: ChequeItem, expect
   ch.version = Number(res.rows[0]?.version || 1);
 }
 
-export async function insertStockMovementRel(client: PoolClient, mv: StockMovement) {
+export async function insertStockMovementRel(client: PoolClient, mv: StockMovement & { batchId?: string | null; totalCost?: number | null }) {
+  const totalCostVal =
+    mv.totalCost !== undefined && mv.totalCost !== null
+      ? Math.round(Number(mv.totalCost))
+      : Math.round(Math.abs(Number(mv.qtyDelta || 0)) * Number(mv.unitCost || 0));
+  if (mv.batchId) {
+    await client.query(
+      `INSERT INTO stock_movements (id, business_id, item_id, warehouse_id, document_id, document_line_id, movement_type, qty_delta, unit_cost, total_cost, balance_after, movement_date, reference, created_by, batch_id, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,COALESCE($16::timestamptz, now()))
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        mv.id,
+        mv.businessId,
+        mv.itemId,
+        mv.warehouseId || null,
+        mv.documentId || null,
+        mv.documentLineId || null,
+        mv.movementType,
+        Number(mv.qtyDelta),
+        Math.round(Number(mv.unitCost || 0)),
+        totalCostVal,
+        Number(mv.balanceAfter || 0),
+        mv.movementDate,
+        mv.reference || null,
+        mv.createdBy || null,
+        mv.batchId,
+        mv.createdAt || null,
+      ]
+    );
+    return;
+  }
   await client.query(
-    `INSERT INTO stock_movements (id, business_id, item_id, warehouse_id, document_id, document_line_id, movement_type, qty_delta, unit_cost, balance_after, movement_date, reference, created_by, created_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14::timestamptz, now()))
+    `INSERT INTO stock_movements (id, business_id, item_id, warehouse_id, document_id, document_line_id, movement_type, qty_delta, unit_cost, total_cost, balance_after, movement_date, reference, created_by, created_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15::timestamptz, now()))
      ON CONFLICT (id) DO NOTHING`,
     [
       mv.id,
@@ -1120,11 +1406,84 @@ export async function insertStockMovementRel(client: PoolClient, mv: StockMoveme
       mv.movementType,
       Number(mv.qtyDelta),
       Math.round(Number(mv.unitCost || 0)),
+      totalCostVal,
       Number(mv.balanceAfter || 0),
       mv.movementDate,
       mv.reference || null,
       mv.createdBy || null,
       mv.createdAt || null,
+    ]
+  );
+}
+
+/**
+ * FA-02: Persist authoritative GRN-to-bill price variance valuation adjustment.
+ */
+export async function insertPurchasePriceAdjustmentRel(
+  client: PoolClient,
+  adj: {
+    id?: string;
+    businessId: string;
+    documentId: string;
+    grnId?: string | null;
+    grnLineId?: string | null;
+    itemId: string;
+    origValue: number;
+    billedValue: number;
+    invVariance: number;
+    expenseVariance: number;
+    qtyAtBilling: number;
+    billedQty: number;
+    journalId?: string | null;
+  }
+) {
+  await client.query(
+    `INSERT INTO purchase_price_adjustments
+       (id, business_id, document_id, grn_id, grn_line_id, item_id, orig_value, billed_value, inv_variance, expense_variance, qty_at_billing, billed_qty, journal_id)
+     VALUES (COALESCE($1::uuid, gen_random_uuid()),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+    [
+      adj.id || null,
+      adj.businessId,
+      adj.documentId,
+      adj.grnId || null,
+      adj.grnLineId || null,
+      adj.itemId,
+      Math.round(Number(adj.origValue || 0)),
+      Math.round(Number(adj.billedValue || 0)),
+      Math.round(Number(adj.invVariance || 0)),
+      Math.round(Number(adj.expenseVariance || 0)),
+      Number(adj.qtyAtBilling || 0),
+      Number(adj.billedQty || 0),
+      adj.journalId || null,
+    ]
+  );
+}
+
+export async function insertDocumentBatchAllocationRel(
+  client: PoolClient,
+  alloc: {
+    id?: string;
+    businessId: string;
+    documentId: string;
+    documentLineId?: string | null;
+    itemId: string;
+    warehouseId?: string | null;
+    batchId: string;
+    qty: number;
+  }
+) {
+  await client.query(
+    `INSERT INTO document_batch_allocations (id, business_id, document_id, document_line_id, item_id, warehouse_id, batch_id, qty)
+     VALUES (COALESCE($1::uuid, gen_random_uuid()),$2,$3,$4,$5,$6,$7,$8)`,
+    [
+      alloc.id || null,
+      alloc.businessId,
+      alloc.documentId,
+      alloc.documentLineId || null,
+      alloc.itemId,
+      alloc.warehouseId || null,
+      alloc.batchId,
+      Number(alloc.qty),
     ]
   );
 }
@@ -1177,6 +1536,54 @@ export async function insertBankStatementLinesRel(client: PoolClient, lines: Ban
         l.reconciledAt || null,
         l.createdAt || null,
       ]
+    );
+  }
+}
+
+export async function upsertChequeDocumentRel(
+  client: PoolClient,
+  rec: {
+    chequeId: string;
+    documentId: string;
+    businessId: string;
+    amount: number;
+    status: 'pending' | 'settled' | 'bounced' | 'cancelled';
+    deliveryId?: string | null;
+    settledAt?: string | null;
+    reversedAt?: string | null;
+  }
+) {
+  // Backward-compatible with both base 001 schema and extended 013 schema
+  const hasExtended = await client.query(
+    `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'cheque_documents' AND column_name = 'status'`
+  );
+  if (hasExtended.rows.length > 0) {
+    await client.query(
+      `INSERT INTO cheque_documents (cheque_id, document_id, business_id, amount, status, delivery_id, settled_at, reversed_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+       ON CONFLICT (cheque_id, document_id) DO UPDATE SET
+         amount = EXCLUDED.amount,
+         status = EXCLUDED.status,
+         delivery_id = COALESCE(EXCLUDED.delivery_id, cheque_documents.delivery_id),
+         settled_at = COALESCE(EXCLUDED.settled_at, cheque_documents.settled_at),
+         reversed_at = COALESCE(EXCLUDED.reversed_at, cheque_documents.reversed_at)`,
+      [
+        rec.chequeId,
+        rec.documentId,
+        rec.businessId,
+        Math.round(Number(rec.amount || 0)),
+        rec.status,
+        rec.deliveryId || null,
+        rec.settledAt || null,
+        rec.reversedAt || null,
+      ]
+    );
+  } else {
+    await client.query(
+      `INSERT INTO cheque_documents (cheque_id, document_id, amount)
+       VALUES ($1,$2,$3)
+       ON CONFLICT (cheque_id, document_id) DO UPDATE SET amount = EXCLUDED.amount`,
+      [rec.chequeId, rec.documentId, Math.round(Number(rec.amount || 0))]
     );
   }
 }

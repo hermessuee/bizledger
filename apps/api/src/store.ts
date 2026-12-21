@@ -22,6 +22,8 @@ import {
   loadRelationalSnapshot,
   getDbRevision,
   withTransaction,
+  withTransactionWithRev,
+  ensureSyncTable,
   insertJournalEntryRel,
   upsertDocumentRel,
   upsertItemRel,
@@ -36,6 +38,16 @@ import {
   loadEnterpriseSnapshot,
 } from './db-enterprise';
 
+export interface TxDocStage {
+  docsById?: Map<string, any>;
+  itemsById: Map<string, Item>;
+  iwsByKey: Map<string, ItemWarehouseStock>;
+  movements: StockMovement[];
+  entries: any[];
+  partyOutstanding: Map<string, number>;
+  partyHasOverdue: Map<string, boolean>;
+}
+
 // In-memory data store backed by relational Neon PostgreSQL persistence
 export class MemoryStore {
   private dbPool: Pool | null = null;
@@ -43,6 +55,7 @@ export class MemoryStore {
   public isHydrated = false;
   public lastHydratedAt = 0;
   public lastRevision = 0;
+  private hydratingPromise: Promise<boolean> | null = null;
   private isPersisting = false;
   private pendingPersist = false;
 
@@ -244,6 +257,11 @@ export class MemoryStore {
 
   stockMovements: StockMovement[] = [];
   bankStatementLines: BankStatementLine[] = [];
+  // In-memory ledger for the test store. Relational exports read the same rows from PostgreSQL.
+  depreciationRuns: Array<{ id: string; businessId: string; periodYm: string; totalAmount: number;
+    processedCount: number; journalId: string; createdBy: string; createdAt: string }> = [];
+  depreciationRecords: Array<{ id: string; businessId: string; periodYm: string; assetId: string;
+    amount: number; journalId: string; createdBy: string; createdAt: string }> = [];
   warehouses: Warehouse[] = [];
   itemWarehouseStock: ItemWarehouseStock[] = [];
   enterprise: EnterpriseSnapshot = createEmptyEnterpriseState();
@@ -606,7 +624,7 @@ export class MemoryStore {
       debit: number;
       credit: number;
     }>;
-  }) {
+  }, stageOnly = false) {
     const totalDebit = entry.lines.reduce((s, l) => s + l.debit, 0);
     const totalCredit = entry.lines.reduce((s, l) => s + l.credit, 0);
 
@@ -649,7 +667,9 @@ export class MemoryStore {
       })),
     };
 
-    this.journalEntries.push(created);
+    if (!stageOnly) {
+      this.journalEntries.push(created);
+    }
     return created;
   }
 
@@ -717,13 +737,44 @@ export class MemoryStore {
   applyDocumentStockMovements(
     doc: any,
     userId?: string | null,
-    options?: { allowNegativeStock?: boolean }
+    options?: { allowNegativeStock?: boolean; stage?: TxDocStage }
   ): { movements: StockMovement[]; updatedItems: Item[]; totalCogs: number; trackedSubtotal: number } {
     const movements: StockMovement[] = [];
     const updatedItems: Item[] = [];
     let totalCogs = 0;
     let trackedSubtotal = 0;
     if (!doc || !Array.isArray(doc.lines)) return { movements, updatedItems, totalCogs, trackedSubtotal };
+
+    const stage = options?.stage;
+    const findStagedItem = (id: string) => {
+      if (stage) {
+        let hit = stage.itemsById.get(id);
+        if (!hit) {
+          const orig = this.items.find((i) => i.id === id && i.businessId === doc.businessId);
+          if (orig) {
+            hit = { ...orig };
+            stage.itemsById.set(id, hit);
+          }
+        }
+        return hit;
+      }
+      return this.items.find((i) => i.id === id && i.businessId === doc.businessId);
+    };
+    const findStagedIws = (itemId: string, whId: string) => {
+      if (stage) {
+        const k = `${itemId}::${whId}`;
+        let hit = stage.iwsByKey.get(k);
+        if (!hit) {
+          const orig = this.itemWarehouseStock.find((s) => s.itemId === itemId && s.warehouseId === whId);
+          if (orig) {
+            hit = { ...orig };
+            stage.iwsByKey.set(k, hit);
+          }
+        }
+        return hit;
+      }
+      return this.itemWarehouseStock.find((s) => s.itemId === itemId && s.warehouseId === whId);
+    };
 
     const signMap: Record<string, { sign: number; type: StockMovement['movementType'] }> = {
       sales_invoice: { sign: -1, type: 'sale' },
@@ -749,31 +800,27 @@ export class MemoryStore {
       targetWhId = defWh.id;
     }
 
-    // Aggregate per-item outbound demand first so two lines for the same item cannot bypass negative stock check
+    // CA-12: Only explicit, validated itemId lines mutate physical inventory; description-only lines are treated strictly as service lines.
+    // Aggregate per-item outbound demand first so two lines for the same item cannot bypass negative stock check.
     if (cfg.sign < 0 && !options?.allowNegativeStock) {
       const demandByItem = new Map<string, number>();
       for (const line of doc.lines) {
         const qty = Number(line.qty) || 0;
-        if (qty <= 0) continue;
-        let item = line.itemId
-          ? this.items.find((i) => i.id === line.itemId && i.businessId === doc.businessId)
-          : undefined;
-        if (!item && line.description) {
-          const descLower = String(line.description).trim().toLowerCase();
-          item = this.items.find(
-            (i) =>
-              i.businessId === doc.businessId &&
-              ((i.name && i.name.trim().toLowerCase() === descLower) ||
-                (i.skuName && i.skuName.trim().toLowerCase() === descLower))
-          );
+        if (qty <= 0 || !line.itemId) continue;
+        const item = findStagedItem(line.itemId);
+        if (!item) {
+          const err: any = new Error(`Referenced item (${line.itemId}) does not belong to this business.`);
+          err.status = 400;
+          err.code = 'INVALID_ITEM';
+          throw err;
         }
-        if (item && item.trackStock) {
+        if (item.trackStock) {
           demandByItem.set(item.id, (demandByItem.get(item.id) || 0) + qty);
         }
       }
       for (const [itemId, needed] of demandByItem.entries()) {
-        const item = this.items.find((i) => i.id === itemId && i.businessId === doc.businessId)!;
-        const iws = this.itemWarehouseStock.find((s) => s.itemId === itemId && s.warehouseId === targetWhId);
+        const item = findStagedItem(itemId)!;
+        const iws = findStagedIws(itemId, targetWhId);
         const whAvail = iws ? Number(iws.qty || 0) : (targetWhId === defWh.id ? Number(item.stockQty || 0) : 0);
         if (Number(item.stockQty || 0) < needed || whAvail < needed) {
           const err: any = new Error(`Insufficient stock for ${item.name}: available ${Math.min(Number(item.stockQty || 0), whAvail)}, requested ${needed}`);
@@ -788,22 +835,21 @@ export class MemoryStore {
       const qty = Number(line.qty) || 0;
       if (qty <= 0) continue;
 
-      let item = line.itemId
-        ? this.items.find((i) => i.id === line.itemId && i.businessId === doc.businessId)
-        : undefined;
-      if (!item && line.description) {
-        const descLower = String(line.description).trim().toLowerCase();
-        item = this.items.find(
-          (i) =>
-            i.businessId === doc.businessId &&
-            ((i.name && i.name.trim().toLowerCase() === descLower) ||
-              (i.skuName && i.skuName.trim().toLowerCase() === descLower))
-        );
+      if (!line.itemId) continue;
+      const item = findStagedItem(line.itemId);
+      if (!item) {
+        const err: any = new Error(`Referenced item (${line.itemId}) does not belong to this business.`);
+        err.status = 400;
+        err.code = 'INVALID_ITEM';
+        throw err;
       }
 
-      if (!item) continue;
-
-      const lineTaxable = Math.max(0, Math.round(Number(line.rate || 0) * qty - Number(line.discount || 0)));
+      // RA-10: Prefer exact persisted taxable value (lineTotal - taxes) when available so non-divisible integer rates never drift by 1 paisa
+      const lineTax = Number(line.cgst || 0) + Number(line.sgst || 0) + Number(line.igst || 0);
+      const lineTaxable =
+        doc.docType === 'purchase_bill' && line.lineTotal !== undefined && line.lineTotal !== null && Number(line.lineTotal) > 0
+          ? Math.max(0, Math.round(Number(line.lineTotal) - lineTax))
+          : Math.max(0, Math.round(Number(line.rate || 0) * qty - Number(line.discount || 0)));
       const prevQty = Number(item.stockQty) || 0;
       const prevAvg = Number(item.avgCost ?? item.purchasePrice ?? 0);
 
@@ -835,9 +881,25 @@ export class MemoryStore {
       if (!updatedItems.some((u) => u.id === item!.id)) {
         updatedItems.push(item);
       }
-      this.adjustWarehouseStock(doc.businessId, item.id, targetWhId, delta, prevQty);
 
-      const mv: StockMovement = {
+      if (stage) {
+        const k = `${item.id}::${targetWhId}`;
+        let row = findStagedIws(item.id, targetWhId);
+        if (!row) {
+          row = {
+            businessId: doc.businessId,
+            itemId: item.id,
+            warehouseId: targetWhId,
+            qty: targetWhId === defWh.id ? prevQty : 0,
+          };
+        }
+        row.qty = Number((Number(row.qty || 0) + delta).toFixed(3));
+        stage.iwsByKey.set(k, row);
+      } else {
+        this.adjustWarehouseStock(doc.businessId, item.id, targetWhId, delta, prevQty);
+      }
+
+      const mv: StockMovement & { totalCost?: number | null } = {
         id: crypto.randomUUID(),
         businessId: doc.businessId,
         itemId: item.id,
@@ -848,13 +910,19 @@ export class MemoryStore {
         movementType: cfg.type,
         qtyDelta: delta,
         unitCost,
+        // RA-10: Preserve exact taxable monetary value for purchase bills so reversal avoids rounded unit_cost drift
+        totalCost: doc.docType === 'purchase_bill' ? lineTaxable : Math.round(qty * unitCost),
         balanceAfter: newBal,
         movementDate: doc.docDate,
         reference: doc.docNo,
         createdBy: userId || null,
         createdAt: new Date().toISOString(),
       };
-      this.stockMovements.unshift(mv);
+      if (stage) {
+        stage.movements.push(mv);
+      } else {
+        this.stockMovements.unshift(mv);
+      }
       movements.push(mv);
     }
 
@@ -972,8 +1040,9 @@ export class MemoryStore {
   }
 
   // Post document and generate double-entry ledger journal entries + inventory movements + COGS
-  postDocument(docId: string, userId?: string, options?: { overrideCreditLimit?: boolean; allowNegativeStock?: boolean }) {
-    const doc = this.documents.find((d) => d.id === docId);
+  postDocument(docId: string, userId?: string, options?: { overrideCreditLimit?: boolean; allowNegativeStock?: boolean; stage?: TxDocStage }) {
+    const stage = options?.stage;
+    const doc = stage?.docsById?.get(docId) || this.documents.find((d) => d.id === docId);
     if (!doc || doc.status === 'posted') return doc;
 
     const lockedUntil = this.isDateLocked(doc.businessId, doc.docDate);
@@ -989,7 +1058,8 @@ export class MemoryStore {
       const customer = this.parties.find((p) => p.id === doc.partyId && p.businessId === doc.businessId);
       if (customer) {
         if (customer.creditLimit && customer.creditLimit > 0) {
-          const dbOut = (customer as any)._dbOutstanding;
+          const stagedOut = stage?.partyOutstanding.get(customer.id);
+          const dbOut = typeof stagedOut === 'number' ? stagedOut : (customer as any)._dbOutstanding;
           const currentOutstanding = typeof dbOut === 'number'
             ? dbOut
             : this.getPartyOutstanding(doc.businessId, customer.id);
@@ -1001,9 +1071,13 @@ export class MemoryStore {
             err.code = 'CREDIT_LIMIT_EXCEEDED';
             throw err;
           }
+          if (stage) {
+            stage.partyOutstanding.set(customer.id, currentOutstanding + doc.total);
+          }
         }
         if (customer.blockOnCreditLimit) {
-          const dbOverdue = (customer as any)._dbHasOverdue;
+          const stagedOverdue = stage?.partyHasOverdue.get(customer.id);
+          const dbOverdue = typeof stagedOverdue === 'boolean' ? stagedOverdue : (customer as any)._dbHasOverdue;
           const hasOverdue = typeof dbOverdue === 'boolean'
             ? dbOverdue
             : this.documents.some(
@@ -1025,8 +1099,10 @@ export class MemoryStore {
             throw err;
           }
         }
-        delete (customer as any)._dbOutstanding;
-        delete (customer as any)._dbHasOverdue;
+        if (!stage) {
+          delete (customer as any)._dbOutstanding;
+          delete (customer as any)._dbHasOverdue;
+        }
       }
     }
 
@@ -1067,7 +1143,7 @@ export class MemoryStore {
     const reRoundOffAccount = findAccountByCode('5050');
 
     // Apply stock movements & compute COGS/tracked amounts before building journal entry
-    const stockOutcome = this.applyDocumentStockMovements(doc, userId, { allowNegativeStock: options?.allowNegativeStock });
+    const stockOutcome = this.applyDocumentStockMovements(doc, userId, { allowNegativeStock: options?.allowNegativeStock, stage });
 
     const lines: Array<{ accountId: string; partyId?: string | null; debit: number; credit: number }> = [];
     let totalCgst = 0;
@@ -1155,7 +1231,10 @@ export class MemoryStore {
       sourceId: doc.id,
       createdBy: userId || null,
       lines,
-    });
+    }, Boolean(stage));
+    if (stage) {
+      stage.entries.push(journalEntry);
+    }
 
     doc.status = 'posted';
     doc.entryId = journalEntry.id;
@@ -1326,10 +1405,6 @@ export class MemoryStore {
     };
     this.users.push(ownerUser);
 
-    this.persistToDatabase().catch((e) =>
-      console.error('[MemoryStore] Failed to persist after createBusiness:', e)
-    );
-
     return { business: newBusiness, user: ownerUser };
   }
 
@@ -1360,7 +1435,34 @@ export class MemoryStore {
     return this.dbPool;
   }
 
+  public async runIsolatedTx<T>(
+    fn: (client: PoolClient | null, onCommit: (cb: () => void) => void) => Promise<T>
+  ): Promise<T> {
+    const callbacks: Array<() => void> = [];
+    const registerCommit = (cb: () => void) => {
+      callbacks.push(cb);
+    };
+    const { value, rehydrated } = await this.runAtomicInternal(
+      async (client) => fn(client, registerCommit),
+      { skipCatchRehydrate: true }
+    );
+    if (!rehydrated) {
+      for (const cb of callbacks) {
+        cb();
+      }
+    }
+    return value;
+  }
+
   public async runAtomic<T>(fn: (client: PoolClient | null) => Promise<T>): Promise<T> {
+    const { value } = await this.runAtomicInternal(fn, { skipCatchRehydrate: false });
+    return value;
+  }
+
+  private async runAtomicInternal<T>(
+    fn: (client: PoolClient | null) => Promise<T>,
+    opts: { skipCatchRehydrate: boolean }
+  ): Promise<{ value: T; rehydrated: boolean }> {
     const configuredDbUrl = this.databaseUrl || (typeof process !== 'undefined' ? process.env?.DATABASE_URL : null);
     const isTestEnv =
       (typeof process !== 'undefined' &&
@@ -1374,7 +1476,7 @@ export class MemoryStore {
         err.code = 'DATABASE_UNAVAILABLE';
         throw err;
       }
-      return await fn(null);
+      return { value: await fn(null), rehydrated: false };
     }
     if (configuredDbUrl && !this.isHydrated && !isTestEnv) {
       const err: any = new Error('Database store is not hydrated yet. Write rejected to prevent split-brain state.');
@@ -1383,12 +1485,23 @@ export class MemoryStore {
       throw err;
     }
     try {
-      const result = await withTransaction(pool, fn);
-      this.lastRevision = await getDbRevision(pool);
-      return result;
-    } catch (err) {
-      // Revert any partial in-memory mutations made before SQL failure/rollback
+      const { result, revision } = await withTransactionWithRev(pool, fn);
+      let rehydrated = false;
       if (this.isHydrated) {
+        // CR-06: Advance local revision when strictly contiguous with current state; rehydrate cleanly on external gap
+        if (this.lastRevision > 0 && revision === this.lastRevision + 1) {
+          this.lastRevision = revision;
+        } else {
+          rehydrated = await this.hydrateFromDatabase().catch((rehydrateErr) => {
+            console.error('[MemoryStore] Failed to sync concurrent DB revision after commit:', rehydrateErr);
+            return false;
+          });
+        }
+      }
+      return { value: result, rehydrated };
+    } catch (err) {
+      // Revert any partial in-memory mutations made before SQL failure/rollback (unless runIsolatedTx kept memory untouched)
+      if (this.isHydrated && !opts.skipCatchRehydrate) {
         await this.hydrateFromDatabase().catch((rehydrateErr) => {
           console.error('[MemoryStore] Failed to rehydrate after rolled-back transaction:', rehydrateErr);
         });
@@ -1401,75 +1514,112 @@ export class MemoryStore {
     if (url) this.setDatabaseUrl(url);
     const pool = this.getPool();
     if (!pool) return false;
+    if (this.hydratingPromise && !url) {
+      return await this.hydratingPromise;
+    }
 
-    try {
-      // 1. Primary path: Load directly from normalized relational PostgreSQL tables
-      const rel = await loadRelationalSnapshot(pool);
-      if (rel) {
-        this.lastRevision = rel.revision;
-        this.businesses = rel.businesses;
-        this.users = rel.users;
-        this.accounts = rel.accounts;
-        this.parties = rel.parties;
-        this.items = rel.items;
-        this.journalEntries = rel.journalEntries;
-        this.documents = rel.documents;
-        this.cheques = rel.cheques;
-        this.payments = rel.payments;
-        this.stockMovements = rel.stockMovements;
-        this.bankStatementLines = rel.bankStatementLines;
-        this.warehouses = rel.warehouses || [];
-        this.itemWarehouseStock = rel.itemWarehouseStock || [];
-        this.docCounters = rel.docCounters;
-        this.auditLogs = rel.auditLogs;
-        const ent = await loadEnterpriseSnapshot(pool);
-        if (ent) {
-          this.enterprise = ent;
+    const doHydrate = async (): Promise<boolean> => {
+      let snapClient: PoolClient | null = null;
+      try {
+        // CR-06: Load both relational AND enterprise snapshots under ONE REPEATABLE READ MVCC snapshot
+        snapClient = await pool.connect();
+        await ensureSyncTable(snapClient);
+        await snapClient.query(`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`);
+        try {
+          const rel = await loadRelationalSnapshot(pool, snapClient);
+          const ent = rel ? await loadEnterpriseSnapshot(pool, snapClient) : null;
+          await snapClient.query(`COMMIT`);
+          if (rel) {
+            this.lastRevision = rel.revision;
+            this.businesses = rel.businesses;
+            this.users = rel.users;
+            this.accounts = rel.accounts;
+            this.parties = rel.parties;
+            this.items = rel.items;
+            this.journalEntries = rel.journalEntries;
+            this.documents = rel.documents;
+            this.cheques = rel.cheques;
+            this.payments = rel.payments;
+            this.stockMovements = rel.stockMovements;
+            this.bankStatementLines = rel.bankStatementLines;
+            this.warehouses = rel.warehouses || [];
+            this.itemWarehouseStock = rel.itemWarehouseStock || [];
+            this.docCounters = rel.docCounters;
+            this.auditLogs = rel.auditLogs;
+            if (ent) {
+              this.enterprise = ent;
+            }
+            this.isHydrated = true;
+            this.lastHydratedAt = Date.now();
+            console.log(
+              `[MemoryStore] Hydrated from relational PostgreSQL (rev ${this.lastRevision}): ${this.businesses.length} businesses, ${this.parties.length} parties, ${this.items.length} items, ${this.documents.length} documents.`
+            );
+            return true;
+          }
+        } catch (innerErr) {
+          await snapClient.query(`ROLLBACK`).catch(() => {});
+          throw innerErr;
+        }
+        return false;
+      } catch (err) {
+        console.error('[MemoryStore] Failed to hydrate from database:', err);
+        return false;
+      } finally {
+        if (snapClient) snapClient.release();
+      }
+    };
+
+    const runPromise = (async () => {
+      const ok = await doHydrate();
+      if (ok) return true;
+
+      // 2. Legacy fallback: hydrate from snapshot only if relational schema 002 hasn't been applied yet
+      try {
+        const snapCheck = await pool.query(
+          `SELECT to_regclass('public.system_store_snapshot') IS NOT NULL AS exists`
+        );
+        if (snapCheck.rows[0]?.exists) {
+          const res = await pool.query(
+            `SELECT data, updated_at FROM system_store_snapshot WHERE key = $1`,
+            ['app_state']
+          );
+          if (res.rows && res.rows.length > 0 && res.rows[0].data) {
+            const snapshot = res.rows[0].data;
+            if (res.rows[0].updated_at) {
+              this.lastHydratedAt = new Date(res.rows[0].updated_at).getTime();
+            }
+            if (Array.isArray(snapshot.businesses) && snapshot.businesses.length > 0) this.businesses = snapshot.businesses;
+            if (Array.isArray(snapshot.users) && snapshot.users.length > 0) this.users = snapshot.users;
+            if (Array.isArray(snapshot.parties)) this.parties = snapshot.parties;
+            if (Array.isArray(snapshot.items)) this.items = snapshot.items;
+            if (Array.isArray(snapshot.accounts)) this.accounts = snapshot.accounts;
+            if (Array.isArray(snapshot.documents)) this.documents = snapshot.documents;
+            if (Array.isArray(snapshot.cheques)) this.cheques = snapshot.cheques;
+            if (Array.isArray(snapshot.payments)) this.payments = snapshot.payments;
+            if (Array.isArray(snapshot.journalEntries)) this.journalEntries = snapshot.journalEntries;
+            if (Array.isArray(snapshot.auditLogs)) this.auditLogs = snapshot.auditLogs;
+            if (snapshot.docCounters && typeof snapshot.docCounters === 'object') {
+              this.docCounters = snapshot.docCounters;
+            }
+            this.isHydrated = true;
+            return true;
+          }
         }
         this.isHydrated = true;
-        console.log(
-          `[MemoryStore] Hydrated from relational PostgreSQL (rev ${this.lastRevision}): ${this.businesses.length} businesses, ${this.parties.length} parties, ${this.items.length} items, ${this.documents.length} documents.`
-        );
         return true;
+      } catch (err) {
+        console.error('[MemoryStore] Legacy snapshot hydration failed:', err);
+        return false;
       }
+    })();
 
-      // 2. Legacy fallback: hydrate from snapshot if relational schema 002 hasn't been applied yet
-      const snapCheck = await pool.query(
-        `SELECT to_regclass('public.system_store_snapshot') IS NOT NULL AS exists`
-      );
-      if (snapCheck.rows[0]?.exists) {
-        const res = await pool.query(
-          `SELECT data, updated_at FROM system_store_snapshot WHERE key = $1`,
-          ['app_state']
-        );
-        if (res.rows && res.rows.length > 0 && res.rows[0].data) {
-          const snapshot = res.rows[0].data;
-          if (res.rows[0].updated_at) {
-            this.lastHydratedAt = new Date(res.rows[0].updated_at).getTime();
-          }
-          if (Array.isArray(snapshot.businesses) && snapshot.businesses.length > 0) this.businesses = snapshot.businesses;
-          if (Array.isArray(snapshot.users) && snapshot.users.length > 0) this.users = snapshot.users;
-          if (Array.isArray(snapshot.parties)) this.parties = snapshot.parties;
-          if (Array.isArray(snapshot.items)) this.items = snapshot.items;
-          if (Array.isArray(snapshot.accounts)) this.accounts = snapshot.accounts;
-          if (Array.isArray(snapshot.documents)) this.documents = snapshot.documents;
-          if (Array.isArray(snapshot.cheques)) this.cheques = snapshot.cheques;
-          if (Array.isArray(snapshot.payments)) this.payments = snapshot.payments;
-          if (Array.isArray(snapshot.journalEntries)) this.journalEntries = snapshot.journalEntries;
-          if (Array.isArray(snapshot.auditLogs)) this.auditLogs = snapshot.auditLogs;
-          if (snapshot.docCounters && typeof snapshot.docCounters === 'object') {
-            this.docCounters = snapshot.docCounters;
-          }
-          this.isHydrated = true;
-          return true;
-        }
+    this.hydratingPromise = runPromise;
+    try {
+      return await runPromise;
+    } finally {
+      if (this.hydratingPromise === runPromise) {
+        this.hydratingPromise = null;
       }
-
-      this.isHydrated = true;
-      return true;
-    } catch (err) {
-      console.error('[MemoryStore] Failed to hydrate from database:', err);
-      return false;
     }
   }
 

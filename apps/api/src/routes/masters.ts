@@ -675,8 +675,8 @@ itemsRoute.post('/:id/adjust-stock', requirePermission('items', 'edit'), async (
   }
 
   const notes = (body.notes || 'Manual stock adjustment').trim();
-  const unitCost = Number(item.avgCost ?? item.purchasePrice ?? 0);
-  const adjValuePaise = item.trackStock !== false && unitCost > 0 ? Math.round(Math.abs(delta) * unitCost) : 0;
+  let unitCost = Number(item.avgCost ?? item.purchasePrice ?? 0);
+  let adjValuePaise = item.trackStock !== false && unitCost > 0 ? Math.round(Math.abs(delta) * unitCost) : 0;
 
   let mv!: StockMovement;
   let adjustmentJournal: any = null;
@@ -684,24 +684,47 @@ itemsRoute.post('/:id/adjust-stock', requirePermission('items', 'edit'), async (
   await memoryStore.runAtomic(async (client) => {
     let lockedItemVersion = expectedVersion;
     if (client) {
-      const lockRes = await client.query(`SELECT stock_qty, version FROM items WHERE id = $1 FOR UPDATE`, [item.id]);
+      // ERP-U03: Lock & reload authoritative stock_qty, avg_cost, purchase_price, track_stock, AND warehouse qty
+      const lockRes = await client.query(
+        `SELECT stock_qty, avg_cost, purchase_price, track_stock, version FROM items WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+        [item.id, item.businessId]
+      );
       if (lockRes.rows[0]) {
         const freshQty = Number(lockRes.rows[0].stock_qty || 0);
         const freshVer = Number(lockRes.rows[0].version || 1);
+        const freshAvg = lockRes.rows[0].avg_cost !== null && lockRes.rows[0].avg_cost !== undefined ? Number(lockRes.rows[0].avg_cost) : null;
+        const freshPur = Number(lockRes.rows[0].purchase_price || 0);
+        const freshTrack = lockRes.rows[0].track_stock !== false;
         if (expectedVersion !== undefined && freshVer !== expectedVersion) {
           const err: any = new Error('Item stock was modified concurrently.');
           err.status = 409;
           err.code = 'CONFLICT';
           throw err;
         }
-        if (!allowNegative && freshQty + delta < 0) {
+        const whLockRes = await client.query(
+          `SELECT qty FROM item_warehouse_stock WHERE business_id = $1 AND item_id = $2 AND warehouse_id = $3 FOR UPDATE`,
+          [item.businessId, item.id, targetWh.id]
+        );
+        // ERP-V04: Missing secondary warehouse stock row MUST default to 0 (never company-wide freshQty)
+        const freshWhQty = whLockRes.rows[0]
+          ? Number(whLockRes.rows[0].qty || 0)
+          : targetWh.isDefault
+          ? freshQty
+          : 0;
+        if (!allowNegative && (freshQty + delta < 0 || freshWhQty + delta < 0)) {
           const err: any = new Error('Insufficient stock for atomic adjustment.');
           err.status = 400;
           err.code = 'INSUFFICIENT_STOCK';
           throw err;
         }
         item.stockQty = freshQty;
+        item.avgCost = freshAvg ?? freshPur;
+        item.trackStock = freshTrack;
+        const memIws = memoryStore.itemWarehouseStock.find((s) => s.itemId === item.id && s.warehouseId === targetWh.id);
+        if (memIws) memIws.qty = freshWhQty;
         lockedItemVersion = freshVer;
+        unitCost = Number(freshAvg ?? freshPur ?? 0);
+        adjValuePaise = freshTrack && unitCost > 0 ? Math.round(Math.abs(delta) * unitCost) : 0;
       }
     }
 
@@ -716,15 +739,17 @@ itemsRoute.post('/:id/adjust-stock', requirePermission('items', 'edit'), async (
       movementType: 'adjustment',
       qtyDelta: delta,
       unitCost,
+      totalCost: adjValuePaise,
       balanceAfter: nextQty,
       reference: notes,
       createdBy: user.id,
       createdAt: new Date().toISOString(),
-    };
+    } as any;
 
+    // ERP-V04: Update warehouse stock BEFORE mutating item.stockQty so missing default warehouse initializes from pre-adjustment qty
+    const iws = memoryStore.adjustWarehouseStock(item.businessId, item.id, targetWh.id, delta);
     item.stockQty = nextQty;
     item.version = Number(item.version ?? 1) + 1;
-    const iws = memoryStore.adjustWarehouseStock(item.businessId, item.id, targetWh.id, delta);
 
     if (adjValuePaise > 0) {
       let invAcct = memoryStore.accounts.find((a) => a.businessId === item.businessId && a.code === '1060');

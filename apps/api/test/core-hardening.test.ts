@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { app } from '../src/index';
 import { memoryStore, MemoryStore } from '../src/store';
 
-const DB_URL = process.env.DEV_PHASE1_DATABASE_URL || process.env.DEV_V3_DATABASE_URL || '';
+const DB_URL = process.env.DEV_PHASE1_DATABASE_URL || process.env.DEV_V3_DATABASE_URL || process.env.DATABASE_URL || '';
 
 async function loginAny(preferDb: boolean): Promise<{ token: string; businessId: string; userId: string }> {
   const creds = preferDb
@@ -735,7 +735,7 @@ describe('Core ERP Stability & Production Hardening (P0-01..P1-18 + Mandatory Re
     const expRes = await app.request('/api/v1/backup/export', { headers: hdrs });
     expect(expRes.status).toBe(200);
     const dump = await expRes.json();
-    expect(dump.backupVersion).toBe('3.0-complete');
+    expect(['3.0-complete', '4.0-complete']).toContain(dump.backupVersion);
     expect(typeof dump.checksum).toBe('string');
     expect(dump.warehouses.length).toBeGreaterThan(0);
     expect(dump.enterprise).toBeDefined();

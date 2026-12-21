@@ -117,33 +117,40 @@ export function createEmptyEnterpriseState(): EnterpriseSnapshot {
   };
 }
 
-export async function loadEnterpriseSnapshot(pool: Pool): Promise<EnterpriseSnapshot | null> {
-  const client = await pool.connect();
+export async function loadEnterpriseSnapshot(
+  pool: Pool,
+  externalClient?: PoolClient,
+  options?: { uncapped?: boolean }
+): Promise<EnterpriseSnapshot | null> {
+  const client = externalClient || (await pool.connect());
   try {
     const check = await client.query(`SELECT to_regclass('public.branches') IS NOT NULL AS ok`);
     if (!check.rows[0]?.ok) return null;
 
+    const lim2k = options?.uncapped ? '' : ' LIMIT 2000';
+    const lim1k = options?.uncapped ? '' : ' LIMIT 1000';
+    const lim100 = options?.uncapped ? '' : ' LIMIT 100';
     const q = async (sql: string) => (await client.query(sql)).rows;
     const br = await q(`SELECT * FROM branches ORDER BY is_head_office DESC, name ASC`);
-    const sd = await q(`SELECT * FROM sales_documents ORDER BY doc_date DESC, created_at DESC LIMIT 2000`);
-    const sr = await q(`SELECT * FROM stock_reservations ORDER BY created_at DESC LIMIT 2000`);
+    const sd = await q(`SELECT * FROM sales_documents ORDER BY doc_date DESC, created_at DESC${lim2k}`);
+    const sr = await q(`SELECT * FROM stock_reservations ORDER BY created_at DESC${lim2k}`);
     const pl = await q(`SELECT * FROM price_lists ORDER BY created_at DESC`);
     const ps = await q(`SELECT * FROM promo_schemes ORDER BY created_at DESC`);
-    const pd = await q(`SELECT * FROM purchase_documents ORDER BY doc_date DESC, created_at DESC LIMIT 2000`);
+    const pd = await q(`SELECT * FROM purchase_documents ORDER BY doc_date DESC, created_at DESC${lim2k}`);
     const ib = await q(`SELECT * FROM item_batches ORDER BY expiry_date ASC NULLS LAST, received_date ASC`);
     const uc = await q(`SELECT * FROM uom_conversions`);
     const sc = await q(`SELECT * FROM stock_counts ORDER BY count_date DESC, created_at DESC`);
-    const ql = await q(`SELECT * FROM quarantine_logs ORDER BY created_at DESC LIMIT 1000`);
+    const ql = await q(`SELECT * FROM quarantine_logs ORDER BY created_at DESC${lim1k}`);
     const cc = await q(`SELECT * FROM cost_centres ORDER BY code ASC`);
     const fa = await q(`SELECT * FROM fixed_assets ORDER BY code ASC`);
     const bg = await q(`SELECT * FROM budgets ORDER BY period_ym DESC`);
     const rt = await q(`SELECT * FROM recurring_templates ORDER BY next_run_date ASC`);
     const ec = await q(`SELECT * FROM expense_claims ORDER BY claim_date DESC, created_at DESC`);
-    const gcr = await q(`SELECT * FROM gst_compliance_records ORDER BY created_at DESC LIMIT 2000`);
+    const gcr = await q(`SELECT * FROM gst_compliance_records ORDER BY created_at DESC${lim2k}`);
     const hasLca = await client.query(`SELECT to_regclass('public.landed_cost_adjustments') IS NOT NULL AS ok`);
-    const lca = hasLca.rows[0]?.ok ? await q(`SELECT * FROM landed_cost_adjustments ORDER BY created_at DESC LIMIT 1000`) : [];
+    const lca = hasLca.rows[0]?.ok ? await q(`SELECT * FROM landed_cost_adjustments ORDER BY created_at DESC${lim1k}`) : [];
     const hasDrLogs = await client.query(`SELECT to_regclass('public.dr_verification_logs') IS NOT NULL AS ok`);
-    const drl = hasDrLogs.rows[0]?.ok ? await q(`SELECT * FROM dr_verification_logs ORDER BY verified_at DESC LIMIT 100`) : [];
+    const drl = hasDrLogs.rows[0]?.ok ? await q(`SELECT * FROM dr_verification_logs ORDER BY verified_at DESC${lim100}`) : [];
     const ar = await q(`SELECT * FROM approval_rules ORDER BY module, level ASC`);
     const areq = await q(`SELECT * FROM approval_requests ORDER BY created_at DESC`);
     const sp = await q(`SELECT * FROM sales_persons ORDER BY code ASC`);
@@ -159,7 +166,7 @@ export async function loadEnterpriseSnapshot(pool: Pool): Promise<EnterpriseSnap
     const pr = await q(`SELECT * FROM payroll_runs ORDER BY period_ym DESC`);
     const mb = await q(`SELECT * FROM manufacturing_boms ORDER BY created_at DESC`);
     const po = await q(`SELECT * FROM production_orders ORDER BY planned_date DESC`);
-    const hrmsData = await loadHrmsSnapshot(client);
+    const hrmsData = await loadHrmsSnapshot(client, options);
 
     return {
       ...buildEnterpriseSnapshot({
@@ -168,7 +175,7 @@ export async function loadEnterpriseSnapshot(pool: Pool): Promise<EnterpriseSnap
       ...hrmsData,
     };
   } finally {
-    client.release();
+    if (!externalClient) client.release();
   }
 }
 
@@ -214,6 +221,7 @@ function buildEnterpriseSnapshot(rows: Record<string, any[]>): EnterpriseSnapsho
       id: r.id,
       businessId: r.business_id,
       orderId: r.order_id,
+      sourceLineId: r.source_line_id || null,
       itemId: r.item_id,
       warehouseId: r.warehouse_id,
       batchId: r.batch_id,
@@ -714,10 +722,10 @@ export async function upsertSalesDocRel(client: PoolClient, d: SalesDocument) {
 
 export async function upsertStockReservationRel(client: PoolClient, r: StockReservation) {
   await client.query(
-    `INSERT INTO stock_reservations (id, business_id, order_id, item_id, warehouse_id, batch_id, qty, status)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-     ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty, status = EXCLUDED.status`,
-    [r.id, r.businessId, r.orderId, r.itemId, r.warehouseId || null, r.batchId || null, r.qty, r.status]
+    `INSERT INTO stock_reservations (id, business_id, order_id, source_line_id, item_id, warehouse_id, batch_id, qty, status)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+     ON CONFLICT (id) DO UPDATE SET source_line_id = EXCLUDED.source_line_id, qty = EXCLUDED.qty, status = EXCLUDED.status`,
+    [r.id, r.businessId, r.orderId, r.sourceLineId || null, r.itemId, r.warehouseId || null, r.batchId || null, r.qty, r.status]
   );
 }
 
@@ -1007,24 +1015,36 @@ export async function upsertDrcpPlanRel(client: PoolClient, p: DrcpPlan) {
   );
 }
 
+function assertEntTenantWriteOk(res: { rowCount: number | null }, table: string) {
+  if (!res.rowCount || res.rowCount === 0) {
+    throw Object.assign(new Error(`Tenant ownership conflict in ${table}`), {
+      status: 403,
+      code: 'TENANT_OWNERSHIP_CONFLICT',
+    });
+  }
+}
+
 export async function upsertVehicleRel(client: PoolClient, v: Vehicle) {
-  await client.query(
+  const res = await client.query(
     `INSERT INTO vehicles (id, business_id, branch_id, reg_no, driver_name, capacity_kg, is_active)
      VALUES ($1,$2,$3,$4,$5,$6,$7)
-     ON CONFLICT (id) DO UPDATE SET driver_name = EXCLUDED.driver_name, capacity_kg = EXCLUDED.capacity_kg, branch_id = EXCLUDED.branch_id, is_active = EXCLUDED.is_active`,
+     ON CONFLICT (id) DO UPDATE SET driver_name = EXCLUDED.driver_name, capacity_kg = EXCLUDED.capacity_kg, branch_id = EXCLUDED.branch_id, is_active = EXCLUDED.is_active
+     WHERE vehicles.business_id = EXCLUDED.business_id RETURNING id`,
     [v.id, v.businessId, v.branchId || null, v.regNo, v.driverName || null, v.capacityKg, v.isActive]
   );
+  assertEntTenantWriteOk(res, 'vehicles');
 }
 
 export async function upsertVanLoadRel(client: PoolClient, v: VanLoad) {
-  await client.query(
+  const res = await client.query(
     `INSERT INTO van_loads (id, business_id, branch_id, load_no, load_date, vehicle_id, route_id, dse_id, status, measured_weight_kg, settled_at, discrepancy_notes, discrepancy_approved_by, items, document_ids)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15::jsonb)
      ON CONFLICT (id) DO UPDATE SET
        status = EXCLUDED.status, measured_weight_kg = EXCLUDED.measured_weight_kg,
        settled_at = EXCLUDED.settled_at, discrepancy_notes = EXCLUDED.discrepancy_notes,
        discrepancy_approved_by = EXCLUDED.discrepancy_approved_by,
-       items = EXCLUDED.items, document_ids = EXCLUDED.document_ids`,
+       items = EXCLUDED.items, document_ids = EXCLUDED.document_ids
+     WHERE van_loads.business_id = EXCLUDED.business_id RETURNING id`,
     [
       v.id, v.businessId, v.branchId || null, v.loadNo, v.loadDate, v.vehicleId,
       v.routeId || null, v.dseId || null, v.status,
@@ -1033,10 +1053,11 @@ export async function upsertVanLoadRel(client: PoolClient, v: VanLoad) {
       JSON.stringify(v.items || []), JSON.stringify(v.documentIds || []),
     ]
   );
+  assertEntTenantWriteOk(res, 'van_loads');
 }
 
 export async function upsertDeliveryRel(client: PoolClient, d: DeliveryRecord) {
-  await client.query(
+  const res = await client.query(
     `INSERT INTO deliveries (
        id, business_id, branch_id, party_id, document_id, van_load_id, vehicle_id, status,
        collected_cash, collected_cheque, collected_upi, receipt_id, cheque_id,
@@ -1049,7 +1070,8 @@ export async function upsertDeliveryRel(client: PoolClient, d: DeliveryRecord) {
        receipt_id = EXCLUDED.receipt_id, cheque_id = EXCLUDED.cheque_id,
        settlement_status = EXCLUDED.settlement_status, delivered_at = EXCLUDED.delivered_at,
        pod_note = EXCLUDED.pod_note,
-       failure_reason = EXCLUDED.failure_reason, updated_at = now()`,
+       failure_reason = EXCLUDED.failure_reason, updated_at = now()
+     WHERE deliveries.business_id = EXCLUDED.business_id RETURNING id`,
     [
       d.id, d.businessId, d.branchId || null, d.partyId || null, d.documentId,
       d.vanLoadId || null, d.vehicleId || null, d.status,
@@ -1059,20 +1081,23 @@ export async function upsertDeliveryRel(client: PoolClient, d: DeliveryRecord) {
       d.deliveredAt || null, d.podNote || null, d.failureReason || null,
     ]
   );
+  assertEntTenantWriteOk(res, 'deliveries');
 }
 
 // Phase 7: CRM, HR & Payroll, Manufacturing
 export async function upsertCrmLeadRel(client: PoolClient, l: CrmLead) {
-  await client.query(
+  const res = await client.query(
     `INSERT INTO crm_leads (id, business_id, name, company, phone, email, stage, estimated_value, next_follow_up, notes, converted_party_id)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-     ON CONFLICT (id) DO UPDATE SET stage = EXCLUDED.stage, estimated_value = EXCLUDED.estimated_value, next_follow_up = EXCLUDED.next_follow_up, notes = EXCLUDED.notes, converted_party_id = EXCLUDED.converted_party_id`,
+     ON CONFLICT (id) DO UPDATE SET stage = EXCLUDED.stage, estimated_value = EXCLUDED.estimated_value, next_follow_up = EXCLUDED.next_follow_up, notes = EXCLUDED.notes, converted_party_id = EXCLUDED.converted_party_id
+     WHERE crm_leads.business_id = EXCLUDED.business_id RETURNING id`,
     [l.id, l.businessId, l.name, l.company || null, l.phone || null, l.email || null, l.stage, l.estimatedValue, l.nextFollowUp || null, l.notes || null, l.convertedPartyId || null]
   );
+  assertEntTenantWriteOk(res, 'crm_leads');
 }
 
 export async function upsertEmployeeRel(client: PoolClient, e: Employee) {
-  await client.query(
+  const res = await client.query(
     `INSERT INTO employees (
       id, business_id, branch_id, user_id, emp_code, name, department, department_id, designation, designation_id, grade_id, cost_centre_id, manager_id, work_location, employment_type, employment_status, dob, address, emergency_contact, phone, email, basic_salary, hra, deductions, leave_balance, is_active, joined_date, probation_end_date, confirmation_date, exit_date, exit_reason, state_code, pan_masked, uan, esic_no, bank_name, bank_ifsc, bank_account_masked, bank_account_encrypted, bank_maker_id, bank_verified_by, bank_verified_status, pf_eligible, eps_eligible, esi_eligible, esi_continuity_until, pt_eligible, shift_id, tax_regime, dependants, exit_checklist, version
     ) VALUES (
@@ -1099,7 +1124,8 @@ export async function upsertEmployeeRel(client: PoolClient, e: Employee) {
       pf_eligible = EXCLUDED.pf_eligible, eps_eligible = EXCLUDED.eps_eligible, esi_eligible = EXCLUDED.esi_eligible,
       esi_continuity_until = EXCLUDED.esi_continuity_until,
       pt_eligible = EXCLUDED.pt_eligible, shift_id = EXCLUDED.shift_id, tax_regime = EXCLUDED.tax_regime,
-      dependants = EXCLUDED.dependants, exit_checklist = EXCLUDED.exit_checklist, version = employees.version + 1`,
+      dependants = EXCLUDED.dependants, exit_checklist = EXCLUDED.exit_checklist, version = employees.version + 1
+    WHERE employees.business_id = EXCLUDED.business_id RETURNING id`,
     [
       e.id, e.businessId, e.branchId || null, e.userId || null, e.empCode, e.name,
       e.department || null, e.departmentId || null, e.designation || null, e.designationId || null,
@@ -1116,13 +1142,15 @@ export async function upsertEmployeeRel(client: PoolClient, e: Employee) {
       JSON.stringify(e.dependants || []), JSON.stringify(e.exitChecklist || []), e.version || 1,
     ]
   );
+  assertEntTenantWriteOk(res, 'employees');
 }
 
 export async function upsertAttendanceLeaveRel(client: PoolClient, a: AttendanceLeave) {
-  await client.query(
+  const res = await client.query(
     `INSERT INTO attendance_leaves (id, business_id, employee_id, record_type, leave_type_code, from_date, to_date, days, is_half_day, half_day_slot, is_unpaid, status, reason, rejection_reason, approved_by, cancelled_at, idempotency_key, current_approval_level, required_approval_levels, approval_history, is_comp_off, version)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21,$22)
-     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, approved_by = EXCLUDED.approved_by, rejection_reason = EXCLUDED.rejection_reason, cancelled_at = EXCLUDED.cancelled_at, current_approval_level = EXCLUDED.current_approval_level, approval_history = EXCLUDED.approval_history, version = attendance_leaves.version + 1`,
+     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, approved_by = EXCLUDED.approved_by, rejection_reason = EXCLUDED.rejection_reason, cancelled_at = EXCLUDED.cancelled_at, current_approval_level = EXCLUDED.current_approval_level, approval_history = EXCLUDED.approval_history, version = attendance_leaves.version + 1
+     WHERE attendance_leaves.business_id = EXCLUDED.business_id RETURNING id`,
     [
       a.id, a.businessId, a.employeeId, a.recordType, a.leaveTypeCode || 'EL', a.fromDate, a.toDate, a.days,
       Boolean(a.isHalfDay), a.halfDaySlot || null, Boolean(a.isUnpaid), a.status, a.reason || null, a.rejectionReason || null,
@@ -1131,13 +1159,15 @@ export async function upsertAttendanceLeaveRel(client: PoolClient, a: Attendance
       a.version || 1,
     ]
   );
+  assertEntTenantWriteOk(res, 'attendance_leaves');
 }
 
 export async function upsertPayrollRunRel(client: PoolClient, p: PayrollRun) {
-  await client.query(
+  const res = await client.query(
     `INSERT INTO payroll_runs (id, business_id, branch_id, run_scope, period_ym, run_date, total_gross, total_deductions, total_net, employer_cost, paid_amount, payslips, statutory_breakdown, deduction_breakdown, statutory_rule_versions, rule_snapshot, journal_id, reversal_journal_id, payment_id, approval_status, approved_by, approved_at, prepared_by, payment_state, idempotency_key, status, version)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15::jsonb,$16::jsonb,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
-     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, approval_status = EXCLUDED.approval_status, approved_by = EXCLUDED.approved_by, approved_at = EXCLUDED.approved_at, payment_state = EXCLUDED.payment_state, paid_amount = EXCLUDED.paid_amount, journal_id = EXCLUDED.journal_id, reversal_journal_id = EXCLUDED.reversal_journal_id, payment_id = EXCLUDED.payment_id, statutory_breakdown = EXCLUDED.statutory_breakdown, deduction_breakdown = EXCLUDED.deduction_breakdown, statutory_rule_versions = EXCLUDED.statutory_rule_versions, version = payroll_runs.version + 1`,
+     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, approval_status = EXCLUDED.approval_status, approved_by = EXCLUDED.approved_by, approved_at = EXCLUDED.approved_at, payment_state = EXCLUDED.payment_state, paid_amount = EXCLUDED.paid_amount, journal_id = EXCLUDED.journal_id, reversal_journal_id = EXCLUDED.reversal_journal_id, payment_id = EXCLUDED.payment_id, statutory_breakdown = EXCLUDED.statutory_breakdown, deduction_breakdown = EXCLUDED.deduction_breakdown, statutory_rule_versions = EXCLUDED.statutory_rule_versions, version = payroll_runs.version + 1
+     WHERE payroll_runs.business_id = EXCLUDED.business_id RETURNING id`,
     [
       p.id, p.businessId, p.branchId || null, p.runScope || 'company', p.periodYm, p.runDate,
       p.totalGross, p.totalDeductions, p.totalNet, p.employerCost || 0, p.paidAmount || 0,
@@ -1149,22 +1179,27 @@ export async function upsertPayrollRunRel(client: PoolClient, p: PayrollRun) {
       p.paymentState || 'unpaid', p.idempotencyKey || null, p.status, p.version || 1,
     ]
   );
+  assertEntTenantWriteOk(res, 'payroll_runs');
 }
 
 export async function upsertManufacturingBomRel(client: PoolClient, b: ManufacturingBom) {
-  await client.query(
+  const res = await client.query(
     `INSERT INTO manufacturing_boms (id, business_id, finished_item_id, version_name, output_qty, components, is_active)
      VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
-     ON CONFLICT (id) DO UPDATE SET version_name = EXCLUDED.version_name, output_qty = EXCLUDED.output_qty, components = EXCLUDED.components, is_active = EXCLUDED.is_active`,
+     ON CONFLICT (id) DO UPDATE SET version_name = EXCLUDED.version_name, output_qty = EXCLUDED.output_qty, components = EXCLUDED.components, is_active = EXCLUDED.is_active
+     WHERE manufacturing_boms.business_id = EXCLUDED.business_id RETURNING id`,
     [b.id, b.businessId, b.finishedItemId, b.versionName, b.outputQty, JSON.stringify(b.components || []), b.isActive]
   );
+  assertEntTenantWriteOk(res, 'manufacturing_boms');
 }
 
 export async function upsertProductionOrderRel(client: PoolClient, p: ProductionOrder) {
-  await client.query(
+  const res = await client.query(
     `INSERT INTO production_orders (id, business_id, order_no, bom_id, warehouse_id, planned_qty, produced_qty, planned_date, status, journal_id)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-     ON CONFLICT (id) DO UPDATE SET produced_qty = EXCLUDED.produced_qty, status = EXCLUDED.status, journal_id = EXCLUDED.journal_id`,
+     ON CONFLICT (id) DO UPDATE SET produced_qty = EXCLUDED.produced_qty, status = EXCLUDED.status, journal_id = EXCLUDED.journal_id
+     WHERE production_orders.business_id = EXCLUDED.business_id RETURNING id`,
     [p.id, p.businessId, p.orderNo, p.bomId, p.warehouseId, p.plannedQty, p.producedQty, p.plannedDate, p.status, p.journalId || null]
   );
+  assertEntTenantWriteOk(res, 'production_orders');
 }

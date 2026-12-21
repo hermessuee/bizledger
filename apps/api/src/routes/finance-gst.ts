@@ -240,8 +240,8 @@ financeGst.post('/fixed-assets/run-depreciation', requirePermission('fixed_asset
 
       for (const a of eligible) {
         if (client) {
-          const { rows } = await client.query(`SELECT accumulated_dep, last_dep_ym, status FROM fixed_assets WHERE id = $1 FOR UPDATE`, [a.id]);
-          if (rows[0]?.last_dep_ym === periodYm || rows[0]?.status !== 'active') continue;
+          const { rows } = await client.query(`SELECT accumulated_dep, last_dep_ym, status FROM fixed_assets WHERE id = $1 AND business_id = $2 FOR UPDATE`, [a.id, businessId]);
+          if ((rows[0]?.last_dep_ym && rows[0].last_dep_ym >= periodYm) || rows[0]?.status !== 'active') continue;
           if (rows[0]?.accumulated_dep !== undefined) a.accumulatedDep = Number(rows[0].accumulated_dep);
         }
         const depreciable = Math.max(0, a.cost - a.salvageValue);
@@ -295,6 +295,19 @@ financeGst.post('/fixed-assets/run-depreciation', requirePermission('fixed_asset
               journalId: je.id,
               createdBy: user.id,
             });
+          }
+        } else {
+          const base = { businessId, periodYm, journalId: je.id, createdBy: user.id, createdAt: je.createdAt };
+          const prior = memoryStore.depreciationRuns.find(r => r.businessId === businessId && r.periodYm === periodYm);
+          if (prior) {
+            prior.totalAmount += totalDep;
+            prior.processedCount += processedCount;
+            prior.journalId = je.id;
+          } else {
+            memoryStore.depreciationRuns.push({ ...base, id: runId, totalAmount: totalDep, processedCount });
+          }
+          for (const {asset, depAmt} of pendingDepRecs) {
+            memoryStore.depreciationRecords.push({ ...base, id: crypto.randomUUID(), assetId: asset.id, amount: depAmt });
           }
         }
       }
@@ -417,8 +430,8 @@ financeGst.post('/recurring/:id/run', requirePermission('fixed_assets', 'edit'),
       memoryStore.runAtomic(async (client) => {
         if (client) {
           const tplLock = await client.query(
-            `SELECT next_run_date, last_run_period, is_active FROM recurring_templates WHERE id = $1 FOR UPDATE`,
-            [tpl.id]
+            `SELECT next_run_date, last_run_period, is_active FROM recurring_templates WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+            [tpl.id, businessId]
           );
           if (tplLock.rows[0]) {
             tpl.nextRunDate = typeof tplLock.rows[0].next_run_date === 'string'
@@ -474,11 +487,16 @@ financeGst.post('/recurring/:id/run', requirePermission('fixed_assets', 'edit'),
 
         tpl.lastRunPeriod = periodKey;
         const [yr, mo, dy] = tpl.nextRunDate.split('-').map((n) => parseInt(n, 10));
-        const d = new Date(Date.UTC(yr, (mo || 1) - 1, dy || 1));
-        if (tpl.frequency === 'quarterly') d.setUTCMonth(d.getUTCMonth() + 3);
-        else if (tpl.frequency === 'yearly') d.setUTCFullYear(d.getUTCFullYear() + 1);
-        else d.setUTCMonth(d.getUTCMonth() + 1);
-        tpl.nextRunDate = d.toISOString().split('T')[0];
+        const baseYear = yr || 2026;
+        const baseMonth = (mo || 1) - 1;
+        const baseDay = dy || 1;
+        const monthOffset = tpl.frequency === 'quarterly' ? 3 : tpl.frequency === 'yearly' ? 12 : 1;
+        const targetMonthTotal = baseMonth + monthOffset;
+        const targetYear = baseYear + Math.floor(targetMonthTotal / 12);
+        const targetMonth = targetMonthTotal % 12;
+        const maxDayInTarget = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
+        const clampedDay = Math.min(baseDay, maxDayInTarget);
+        tpl.nextRunDate = new Date(Date.UTC(targetYear, targetMonth, clampedDay)).toISOString().split('T')[0];
         if (client) await upsertRecurringTemplateRel(client, tpl);
         return { template: tpl, journalEntry: je };
       })
@@ -543,8 +561,8 @@ financeGst.post('/expense-claims/:id/approve', requireAnyPermission([['fixed_ass
   if (!claim) return c.json({ error: { code: 'NOT_FOUND', message: 'Expense claim not found' } }, 404);
   assertBranchAccess(c, claim.branchId);
   const businessId = claim.businessId;
-  if (claim.status === 'paid' || claim.status === 'approved') {
-    return c.json({ error: { code: 'ALREADY_PROCESSED', message: 'Expense claim already approved/paid' } }, 400);
+  if (claim.status === 'paid' || claim.status === 'approved' || claim.status === 'rejected') {
+    return c.json({ error: { code: 'ALREADY_PROCESSED', message: `Expense claim already ${claim.status}` } }, 400);
   }
   if (claim.userId === user.id && user.role !== 'super_admin' && user.role !== 'owner') {
     return c.json({ error: { code: 'SELF_APPROVAL_BLOCKED', message: 'Cannot approve your own expense claim' } }, 403);
@@ -556,6 +574,16 @@ financeGst.post('/expense-claims/:id/approve', requireAnyPermission([['fixed_ass
   }
 
   await memoryStore.runAtomic(async (client) => {
+    if (client) {
+      const cLock = await client.query(
+        `SELECT status FROM expense_claims WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+        [claim.id, businessId]
+      );
+      const dbStatus = cLock.rows[0]?.status;
+      if (dbStatus === 'paid' || dbStatus === 'approved' || dbStatus === 'rejected') {
+        throw Object.assign(new Error(`Expense claim already ${dbStatus}`), { status: 409, statusCode: 409, code: 'ALREADY_PROCESSED' });
+      }
+    }
     const expAcc = await ensureSystemAccount(businessId, '5020', 'Operating Expense', 'expense', client);
     const bankAcc = await ensureSystemAccount(businessId, '1020', 'Primary Bank Current A/c', 'asset', client);
     const je = memoryStore.createJournalEntry({
@@ -617,7 +645,13 @@ financeGst.get('/gst/gstr-3b', requireAnyPermission([['gst_compliance', 'view'],
   }
 
   const rcmTotal = memoryStore.enterprise.gstComplianceRecords
-    .filter((r) => r.businessId === businessId && r.recordType === 'rcm')
+    .filter((r) => {
+      if (r.businessId !== businessId || r.recordType !== 'rcm' || r.status === 'cancelled') return false;
+      const rDate = String((r as any).docDate || r.createdAt || '').slice(0, 10);
+      if (fromDate && rDate && rDate < fromDate) return false;
+      if (toDate && rDate && rDate > toDate) return false;
+      return true;
+    })
     .reduce((s, r) => s + (r.taxAmount || 0), 0);
 
   return c.json({
@@ -1075,16 +1109,24 @@ financeGst.post('/gst/records/:id/cancel', requireAnyPermission([['gst_complianc
     if (!gsp.configured) {
       return c.json({ error: { code: 'GSP_PROVIDER_NOT_CONFIGURED', message: 'Cannot cancel verified GSP IRN/EWB without configured GSP credentials.' } }, 503);
     }
-    const cancelRes = await fetch(`${gsp.apiUrl}/v1/${rec.recordType}/cancel`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Client-Id': gsp.clientId,
-        'X-Client-Secret': gsp.clientSecret,
-        'X-GSP-Env': gsp.gspEnv,
-      },
-      body: JSON.stringify({ irn: rec.irn, ewbNo: rec.ewbNo, reason: 'Cancelled via BizLedger ERP' }),
-    });
+    const cancelCtrl = new AbortController();
+    const cancelTimer = setTimeout(() => cancelCtrl.abort(), 15000);
+    let cancelRes: Response;
+    try {
+      cancelRes = await fetch(`${gsp.apiUrl}/v1/${rec.recordType}/cancel`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': gsp.clientId,
+          'X-Client-Secret': gsp.clientSecret,
+          'X-GSP-Env': gsp.gspEnv,
+        },
+        body: JSON.stringify({ irn: rec.irn, ewbNo: rec.ewbNo, reason: 'Cancelled via BizLedger ERP' }),
+        signal: cancelCtrl.signal,
+      });
+    } finally {
+      clearTimeout(cancelTimer);
+    }
     if (!cancelRes.ok) {
       return c.json({ error: { code: 'GSP_CANCEL_FAILED', message: `GSP cancellation rejected (${cancelRes.status})` } }, 502);
     }

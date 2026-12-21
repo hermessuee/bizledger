@@ -311,6 +311,200 @@ export async function lockDocPostDependenciesRel(client: PoolClient | null, doc:
   }
 }
 
+export function resolveUniqueItemByDescription(businessId: string, description?: string | null) {
+  const clean = (description || '').trim().toLowerCase();
+  if (!clean) return undefined;
+  const matches = memoryStore.items.filter(
+    (i) =>
+      i.businessId === businessId &&
+      i.isActive !== false &&
+      ((i.name && i.name.trim().toLowerCase() === clean) ||
+        (i.skuName && i.skuName.trim().toLowerCase() === clean))
+  );
+  if (matches.length > 1) {
+    throw Object.assign(
+      new Error(`Ambiguous item description "${description}": multiple active items match. Specify an explicit itemId.`),
+      { status: 400, code: 'AMBIGUOUS_ITEM' }
+    );
+  }
+  return matches[0];
+}
+
+/**
+ * CR-01 / CA-12: Batch Transaction Dependency Loader & Locker.
+ * Validates explicit item ownership, locks all parties, items, and warehouse stock rows
+ * ONCE in deterministic sorted order, and returns a clean transaction-local TxDocStage.
+ */
+export async function lockBatchDependenciesRel(
+  client: PoolClient | null,
+  businessIds: string[],
+  docs: Array<{ businessId: string; partyId: string; docType: string; docDate: string; warehouseId?: string | null; lines: Array<{ itemId?: string | null; description?: string | null }> }>
+) {
+  // CA-12: Enforce that explicit itemIds belong to each document's business before locking
+  for (const d of docs) {
+    for (const l of d.lines || []) {
+      if (l.itemId) {
+        const memItem = memoryStore.items.find((i) => i.id === l.itemId);
+        if (memItem && memItem.businessId !== d.businessId) {
+          throw Object.assign(new Error(`Item ${l.itemId} does not belong to document business.`), {
+            status: 400,
+            code: 'INVALID_ITEM',
+          });
+        }
+      }
+    }
+  }
+  const stage: {
+    docsById: Map<string, any>;
+    itemsById: Map<string, any>;
+    iwsByKey: Map<string, any>;
+    movements: any[];
+    entries: any[];
+    partyOutstanding: Map<string, number>;
+    partyHasOverdue: Map<string, boolean>;
+  } = {
+    docsById: new Map(),
+    itemsById: new Map(),
+    iwsByKey: new Map(),
+    movements: [],
+    entries: [],
+    partyOutstanding: new Map(),
+    partyHasOverdue: new Map(),
+  };
+
+  const uniqueBizIds = Array.from(new Set(businessIds)).sort();
+  const uniquePartyPairs = Array.from(
+    new Map(docs.filter((d) => d.partyId).map((d) => [`${d.businessId}::${d.partyId}`, { businessId: d.businessId, partyId: d.partyId }])).values()
+  ).sort((a, b) => a.partyId.localeCompare(b.partyId));
+
+  const uniqueItemIds = Array.from(
+    new Set(docs.flatMap((d) => (d.lines || []).map((l) => l.itemId).filter((id): id is string => Boolean(id))))
+  ).sort();
+
+  const uniqueWhIds = Array.from(
+    new Set(docs.map((d) => d.warehouseId || memoryStore.getDefaultWarehouse(d.businessId).id))
+  ).sort();
+
+  if (client) {
+    if (uniquePartyPairs.length > 0) {
+      const partyIds = uniquePartyPairs.map((p) => p.partyId);
+      const pRes = await client.query(
+        `SELECT id, business_id, kind, credit_limit, block_on_credit_limit, opening_balance
+         FROM parties WHERE id = ANY($1::uuid[]) AND business_id = ANY($2::uuid[]) ORDER BY id FOR UPDATE`,
+        [partyIds, uniqueBizIds]
+      );
+      for (const row of pRes.rows) {
+        const memP = memoryStore.parties.find((p) => p.id === row.id && p.businessId === row.business_id);
+        if (memP) {
+          memP.creditLimit = Number(row.credit_limit || 0);
+          memP.blockOnCreditLimit = Boolean(row.block_on_credit_limit);
+          memP.openingBalance = Number(row.opening_balance || 0);
+        }
+        const balRes = await client.query(
+          `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS net_bal
+           FROM journal_lines jl
+           JOIN journal_entries je ON je.id = jl.entry_id
+           WHERE je.business_id = $1 AND je.is_void = false AND jl.party_id = $2`,
+          [row.business_id, row.id]
+        );
+        const netBal = Number(balRes.rows[0]?.net_bal || 0);
+        const openBal = Number(row.opening_balance || 0);
+        stage.partyOutstanding.set(row.id, row.kind === 'vendor' ? openBal - netBal : openBal + netBal);
+
+        const maxDate = docs
+          .filter((d) => d.partyId === row.id && d.businessId === row.business_id)
+          .map((d) => d.docDate)
+          .sort()
+          .pop() || new Date().toISOString().split('T')[0];
+        const ovRes = await client.query(
+          `SELECT 1 FROM documents
+           WHERE business_id = $1 AND party_id = $2 AND doc_type = 'sales_invoice'
+             AND status = 'posted' AND due_date IS NOT NULL AND due_date < $3
+             AND (total - COALESCE(paid_amount, 0)) > 0
+           LIMIT 1`,
+          [row.business_id, row.id, maxDate]
+        );
+        stage.partyHasOverdue.set(row.id, ovRes.rows.length > 0);
+      }
+    }
+
+    if (uniqueItemIds.length > 0) {
+      const itRes = await client.query(
+        `SELECT id, business_id, stock_qty, avg_cost, purchase_price, version
+         FROM items WHERE business_id = ANY($1::uuid[]) AND id = ANY($2::uuid[]) ORDER BY id FOR UPDATE`,
+        [uniqueBizIds, uniqueItemIds]
+      );
+      for (const r of itRes.rows) {
+        const orig = memoryStore.items.find((i) => i.id === r.id && i.businessId === r.business_id);
+        if (orig) {
+          stage.itemsById.set(r.id, {
+            ...orig,
+            stockQty: Number(r.stock_qty || 0),
+            avgCost: r.avg_cost != null ? Number(r.avg_cost) : orig.avgCost,
+            purchasePrice: r.purchase_price != null ? Number(r.purchase_price) : orig.purchasePrice,
+            version: Number(r.version || orig.version || 1),
+          });
+        }
+      }
+
+      if (uniqueWhIds.length > 0) {
+        const iwsRes = await client.query(
+          `SELECT business_id, item_id, warehouse_id, qty
+           FROM item_warehouse_stock
+           WHERE business_id = ANY($1::uuid[]) AND warehouse_id = ANY($2::uuid[]) AND item_id = ANY($3::uuid[])
+           ORDER BY item_id, warehouse_id FOR UPDATE`,
+          [uniqueBizIds, uniqueWhIds, uniqueItemIds]
+        );
+        for (const r of iwsRes.rows) {
+          stage.iwsByKey.set(`${r.item_id}::${r.warehouse_id}`, {
+            businessId: r.business_id,
+            itemId: r.item_id,
+            warehouseId: r.warehouse_id,
+            qty: Number(r.qty || 0),
+          });
+        }
+      }
+    }
+  } else {
+    // Pure in-memory mode: seed staged clones & party exposure once before batch loop
+    for (const pair of uniquePartyPairs) {
+      const p = memoryStore.parties.find((x) => x.id === pair.partyId && x.businessId === pair.businessId);
+      if (p) {
+        stage.partyOutstanding.set(p.id, memoryStore.getPartyOutstanding(pair.businessId, p.id));
+        const maxDate = docs
+          .filter((d) => d.partyId === p.id && d.businessId === pair.businessId)
+          .map((d) => d.docDate)
+          .sort()
+          .pop() || new Date().toISOString().split('T')[0];
+        stage.partyHasOverdue.set(
+          p.id,
+          memoryStore.documents.some(
+            (d) =>
+              d.businessId === pair.businessId &&
+              d.partyId === p.id &&
+              d.docType === 'sales_invoice' &&
+              d.status === 'posted' &&
+              d.dueDate &&
+              d.dueDate < maxDate &&
+              (d.total - (d.paidAmount || 0)) > 0
+          )
+        );
+      }
+    }
+    for (const itemId of uniqueItemIds) {
+      const orig = memoryStore.items.find((i) => i.id === itemId);
+      if (orig) stage.itemsById.set(itemId, { ...orig });
+    }
+    for (const s of memoryStore.itemWarehouseStock) {
+      if (uniqueItemIds.includes(s.itemId) && uniqueWhIds.includes(s.warehouseId)) {
+        stage.iwsByKey.set(`${s.itemId}::${s.warehouseId}`, { ...s });
+      }
+    }
+  }
+
+  return stage;
+}
+
 export async function adjustStockAndBatch(params: {
   businessId: string;
   itemId: string;
@@ -415,13 +609,21 @@ export async function adjustStockAndBatch(params: {
     }
   }
 
+  // ERP-W03: Classify movement by actual business origin (stock_count / adjustment -> 'adjustment', never 'sale')
+  const derivedMovementType =
+    refType === 'stock_count' || refType === 'adjustment' || refType === 'shrinkage'
+      ? 'adjustment'
+      : deltaQty >= 0
+      ? 'adjustment'
+      : 'sale';
+
   const mv = {
     id: crypto.randomUUID(),
     businessId,
     itemId,
     warehouseId: wh.id,
     documentId: null,
-    movementType: (deltaQty >= 0 ? 'adjustment' : 'sale') as 'adjustment' | 'sale',
+    movementType: derivedMovementType as 'adjustment' | 'sale',
     qtyDelta: deltaQty,
     unitCost: params.unitCost ?? item.purchasePrice ?? 0,
     balanceAfter: item.stockQty,
@@ -431,6 +633,7 @@ export async function adjustStockAndBatch(params: {
   };
   memoryStore.stockMovements.push(mv);
   if (client) await insertStockMovementRel(client, mv);
+  return mv.id;
 }
 
 export function resolveEffectivePrice(params: {

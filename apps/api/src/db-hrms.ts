@@ -112,7 +112,10 @@ export function createEmptyHrmsState(): HrmsSnapshotFields {
   };
 }
 
-export async function loadHrmsSnapshot(client: PoolClient): Promise<HrmsSnapshotFields> {
+export async function loadHrmsSnapshot(
+  client: PoolClient,
+  options?: { uncapped?: boolean }
+): Promise<HrmsSnapshotFields> {
   const regRes = await client.query(`
     SELECT
       to_regclass('public.hr_departments') IS NOT NULL AS has_core,
@@ -123,21 +126,26 @@ export async function loadHrmsSnapshot(client: PoolClient): Promise<HrmsSnapshot
   const flags = regRes.rows[0] || {};
   if (!flags.has_core) return createEmptyHrmsState();
 
+  const lim5k = options?.uncapped ? '' : ' LIMIT 5000';
+  const lim3k = options?.uncapped ? '' : ' LIMIT 3000';
+  const lim2k = options?.uncapped ? '' : ' LIMIT 2000';
+  const lim1k = options?.uncapped ? '' : ' LIMIT 1000';
+
   const cols: string[] = [
     `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM hr_departments ORDER BY code ASC) x) AS hd`,
     `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM hr_designations ORDER BY code ASC) x) AS hds`,
     `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM hr_grades ORDER BY level_order ASC) x) AS hg`,
-    `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM employee_events ORDER BY effective_date DESC, created_at DESC LIMIT 3000) x) AS ee`,
+    `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM employee_events ORDER BY effective_date DESC, created_at DESC${lim3k}) x) AS ee`,
     `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM leave_types ORDER BY code ASC) x) AS lt`,
-    `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM leave_ledger ORDER BY created_at ASC LIMIT 5000) x) AS ll`,
+    `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM leave_ledger ORDER BY created_at ASC${lim5k}) x) AS ll`,
     `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM shift_templates ORDER BY code ASC) x) AS st`,
     `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM holidays ORDER BY holiday_date ASC) x) AS hl`,
-    `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM attendance_punches ORDER BY punch_time DESC LIMIT 5000) x) AS ap`,
-    `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM attendance_daily ORDER BY attendance_date DESC LIMIT 5000) x) AS ad`,
+    `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM attendance_punches ORDER BY punch_time DESC${lim5k}) x) AS ap`,
+    `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM attendance_daily ORDER BY attendance_date DESC${lim5k}) x) AS ad`,
     `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM attendance_periods ORDER BY period_ym DESC) x) AS aper`,
     `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM salary_components ORDER BY sort_order ASC, code ASC) x) AS sc`,
     `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM employee_salary_assignments ORDER BY effective_from DESC) x) AS sa`,
-    `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM payroll_payment_batches ORDER BY created_at DESC LIMIT 1000) x) AS ppb`,
+    `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM payroll_payment_batches ORDER BY created_at DESC${lim1k}) x) AS ppb`,
     `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM statutory_remittances ORDER BY period_ym DESC) x) AS sr`,
     `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM employee_loans ORDER BY created_at DESC) x) AS el`,
     `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM employee_tax_declarations ORDER BY updated_at DESC) x) AS td`,
@@ -147,15 +155,15 @@ export async function loadHrmsSnapshot(client: PoolClient): Promise<HrmsSnapshot
     `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM onboarding_tasks) x) AS ot`,
     `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM incentive_awards ORDER BY period_ym DESC) x) AS ia`,
     flags.has_rules ? `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM statutory_rule_versions ORDER BY effective_from DESC) x) AS srv` : `'[]'::json AS srv`,
-    flags.has_c ? `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM employee_documents ORDER BY created_at DESC LIMIT 3000) x) AS edocs` : `'[]'::json AS edocs`,
+    flags.has_c ? `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM employee_documents ORDER BY created_at DESC${lim3k}) x) AS edocs` : `'[]'::json AS edocs`,
     flags.has_c ? `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM shift_rosters ORDER BY effective_from DESC) x) AS sros` : `'[]'::json AS sros`,
-    flags.has_c ? `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM attendance_requests ORDER BY created_at DESC LIMIT 2000) x) AS attreq` : `'[]'::json AS attreq`,
+    flags.has_c ? `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM attendance_requests ORDER BY created_at DESC${lim2k}) x) AS attreq` : `'[]'::json AS attreq`,
     flags.has_d ? `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM recruitment_interviews ORDER BY scheduled_at DESC) x) AS rint` : `'[]'::json AS rint`,
     flags.has_d ? `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM hr_kpi_configs ORDER BY code ASC) x) AS kpis` : `'[]'::json AS kpis`,
     flags.has_d ? `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM performance_cycles ORDER BY period_from DESC) x) AS pcyc` : `'[]'::json AS pcyc`,
     flags.has_d ? `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM performance_reviews ORDER BY created_at DESC) x) AS prev` : `'[]'::json AS prev`,
-    flags.has_d ? `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM ess_requests ORDER BY created_at DESC LIMIT 2000) x) AS essreq` : `'[]'::json AS essreq`,
-    flags.has_d ? `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM hr_notifications ORDER BY created_at DESC LIMIT 3000) x) AS hnotifs` : `'[]'::json AS hnotifs`,
+    flags.has_d ? `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM ess_requests ORDER BY created_at DESC${lim2k}) x) AS essreq` : `'[]'::json AS essreq`,
+    flags.has_d ? `(SELECT COALESCE(json_agg(x), '[]'::json) FROM (SELECT * FROM hr_notifications ORDER BY created_at DESC${lim3k}) x) AS hnotifs` : `'[]'::json AS hnotifs`,
   ];
 
   const row = (await client.query(`SELECT ${cols.join(', ')}`)).rows[0] || {};
@@ -318,28 +326,43 @@ export async function loadHrmsSnapshot(client: PoolClient): Promise<HrmsSnapshot
   };
 }
 
+function assertTenantWriteOk(res: { rowCount: number | null }, table: string) {
+  if (!res.rowCount || res.rowCount === 0) {
+    throw Object.assign(new Error(`Tenant ownership conflict in ${table}`), {
+      status: 403,
+      code: 'TENANT_OWNERSHIP_CONFLICT',
+    });
+  }
+}
+
 export async function upsertHrDepartmentRel(c: PoolClient, d: HrDepartment) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO hr_departments (id, business_id, branch_id, code, name, is_active) VALUES ($1,$2,$3,$4,$5,$6)
-     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, branch_id = EXCLUDED.branch_id, is_active = EXCLUDED.is_active`,
+     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, branch_id = EXCLUDED.branch_id, is_active = EXCLUDED.is_active
+     WHERE hr_departments.business_id = EXCLUDED.business_id RETURNING id`,
     [d.id, d.businessId, d.branchId || null, d.code, d.name, d.isActive]
   );
+  assertTenantWriteOk(res, 'hr_departments');
 }
 
 export async function upsertHrDesignationRel(c: PoolClient, d: HrDesignation) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO hr_designations (id, business_id, code, name, is_active) VALUES ($1,$2,$3,$4,$5)
-     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, is_active = EXCLUDED.is_active`,
+     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, is_active = EXCLUDED.is_active
+     WHERE hr_designations.business_id = EXCLUDED.business_id RETURNING id`,
     [d.id, d.businessId, d.code, d.name, d.isActive]
   );
+  assertTenantWriteOk(res, 'hr_designations');
 }
 
 export async function upsertHrGradeRel(c: PoolClient, g: HrGrade) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO hr_grades (id, business_id, code, name, level_order, is_active) VALUES ($1,$2,$3,$4,$5,$6)
-     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, level_order = EXCLUDED.level_order, is_active = EXCLUDED.is_active`,
+     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, level_order = EXCLUDED.level_order, is_active = EXCLUDED.is_active
+     WHERE hr_grades.business_id = EXCLUDED.business_id RETURNING id`,
     [g.id, g.businessId, g.code, g.name, g.levelOrder, g.isActive]
   );
+  assertTenantWriteOk(res, 'hr_grades');
 }
 
 export async function insertEmployeeEventRel(c: PoolClient, ev: EmployeeEvent) {
@@ -350,12 +373,14 @@ export async function insertEmployeeEventRel(c: PoolClient, ev: EmployeeEvent) {
 }
 
 export async function upsertLeaveTypeRel(c: PoolClient, lt: LeaveTypeConfig) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO leave_types (id, business_id, code, name, is_paid, allow_half_day, exclude_weekends, exclude_holidays, accrual_per_month, max_carry_forward, max_accumulation, probation_allowed, eligible_employment_types, allow_negative_balance, max_negative_days, encashable, approval_levels, is_active)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18)
-     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, accrual_per_month = EXCLUDED.accrual_per_month, max_carry_forward = EXCLUDED.max_carry_forward, max_accumulation = EXCLUDED.max_accumulation, probation_allowed = EXCLUDED.probation_allowed, eligible_employment_types = EXCLUDED.eligible_employment_types, allow_negative_balance = EXCLUDED.allow_negative_balance, max_negative_days = EXCLUDED.max_negative_days, encashable = EXCLUDED.encashable, approval_levels = EXCLUDED.approval_levels, is_active = EXCLUDED.is_active`,
+     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, accrual_per_month = EXCLUDED.accrual_per_month, max_carry_forward = EXCLUDED.max_carry_forward, max_accumulation = EXCLUDED.max_accumulation, probation_allowed = EXCLUDED.probation_allowed, eligible_employment_types = EXCLUDED.eligible_employment_types, allow_negative_balance = EXCLUDED.allow_negative_balance, max_negative_days = EXCLUDED.max_negative_days, encashable = EXCLUDED.encashable, approval_levels = EXCLUDED.approval_levels, is_active = EXCLUDED.is_active
+     WHERE leave_types.business_id = EXCLUDED.business_id RETURNING id`,
     [lt.id, lt.businessId, lt.code, lt.name, lt.isPaid, lt.allowHalfDay, lt.excludeWeekends, lt.excludeHolidays, lt.accrualPerMonth, lt.maxCarryForward, lt.maxAccumulation ?? 30, lt.probationAllowed, JSON.stringify(lt.eligibleEmploymentTypes || []), Boolean(lt.allowNegativeBalance), lt.maxNegativeDays ?? 0, Boolean(lt.encashable), lt.approvalLevels ?? 1, lt.isActive]
   );
+  assertTenantWriteOk(res, 'leave_types');
 }
 
 export async function insertLeaveLedgerRel(c: PoolClient, ll: LeaveLedgerEntry) {
@@ -367,19 +392,22 @@ export async function insertLeaveLedgerRel(c: PoolClient, ll: LeaveLedgerEntry) 
 }
 
 export async function upsertShiftTemplateRel(c: PoolClient, s: ShiftTemplate) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO shift_templates (id, business_id, branch_id, code, name, start_min, end_min, break_mins, grace_mins, is_overnight, weekly_offs, timezone, is_active)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13)
-     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, start_min = EXCLUDED.start_min, end_min = EXCLUDED.end_min, break_mins = EXCLUDED.break_mins, is_overnight = EXCLUDED.is_overnight, weekly_offs = EXCLUDED.weekly_offs`,
+     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, start_min = EXCLUDED.start_min, end_min = EXCLUDED.end_min, break_mins = EXCLUDED.break_mins, is_overnight = EXCLUDED.is_overnight, weekly_offs = EXCLUDED.weekly_offs
+     WHERE shift_templates.business_id = EXCLUDED.business_id RETURNING id`,
     [s.id, s.businessId, s.branchId || null, s.code, s.name, s.startMin, s.endMin, s.breakMins, s.graceMins, s.isOvernight, JSON.stringify(s.weeklyOffs || [0]), s.timezone || 'Asia/Kolkata', s.isActive]
   );
+  assertTenantWriteOk(res, 'shift_templates');
 }
 
 export async function upsertHolidayRel(c: PoolClient, h: HrHoliday) {
-  await c.query(
-    `INSERT INTO holidays (id, business_id, branch_id, holiday_date, name, is_optional) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name`,
+  const res = await c.query(
+    `INSERT INTO holidays (id, business_id, branch_id, holiday_date, name, is_optional) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name WHERE holidays.business_id = EXCLUDED.business_id RETURNING id`,
     [h.id, h.businessId, h.branchId || null, h.holidayDate, h.name, h.isOptional]
   );
+  assertTenantWriteOk(res, 'holidays');
 }
 
 export async function insertAttendancePunchRel(c: PoolClient, p: AttendancePunch) {
@@ -420,7 +448,7 @@ export async function upsertAttendancePeriodRel(c: PoolClient, ap: AttendancePer
 }
 
 export async function upsertStatutoryRuleVersionRel(c: PoolClient, r: StatutoryRuleVersion) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO statutory_rule_versions (id, business_id, rule_type, jurisdiction_code, effective_from, effective_to, source_ref, verification_status, verified_by, verified_at, created_by, config)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)
      ON CONFLICT (id) DO UPDATE SET
@@ -429,22 +457,26 @@ export async function upsertStatutoryRuleVersionRel(c: PoolClient, r: StatutoryR
        verification_status = EXCLUDED.verification_status,
        verified_by = EXCLUDED.verified_by,
        verified_at = EXCLUDED.verified_at,
-       config = EXCLUDED.config`,
+       config = EXCLUDED.config
+     WHERE statutory_rule_versions.business_id = EXCLUDED.business_id RETURNING id`,
     [
       r.id, r.businessId, r.ruleType, r.jurisdictionCode || 'IN', r.effectiveFrom, r.effectiveTo || null,
       r.sourceRef || null, r.verificationStatus || 'draft', r.verifiedBy || null, r.verifiedAt || null,
       r.createdBy || null, JSON.stringify(r.config || {}),
     ]
   );
+  assertTenantWriteOk(res, 'statutory_rule_versions');
 }
 
 export async function upsertSalaryComponentRel(c: PoolClient, sc: SalaryComponent) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO salary_components (id, business_id, code, name, category, formula, fixed_amount, is_taxable, is_pf_wage, is_esi_wage, is_prorated, account_code, sort_order, formula_version, is_active)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, formula = EXCLUDED.formula, fixed_amount = EXCLUDED.fixed_amount, account_code = EXCLUDED.account_code, formula_version = EXCLUDED.formula_version, is_active = EXCLUDED.is_active`,
+     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, formula = EXCLUDED.formula, fixed_amount = EXCLUDED.fixed_amount, account_code = EXCLUDED.account_code, formula_version = EXCLUDED.formula_version, is_active = EXCLUDED.is_active
+     WHERE salary_components.business_id = EXCLUDED.business_id RETURNING id`,
     [sc.id, sc.businessId, sc.code, sc.name, sc.category, sc.formula || null, sc.fixedAmount, sc.isTaxable, sc.isPfWage, sc.isEsiWage, sc.isProrated, sc.accountCode || null, sc.sortOrder, sc.formulaVersion || 1, sc.isActive]
   );
+  assertTenantWriteOk(res, 'salary_components');
 }
 
 export async function insertSalaryAssignmentRel(c: PoolClient, sa: EmployeeSalaryAssignment) {
@@ -456,30 +488,36 @@ export async function insertSalaryAssignmentRel(c: PoolClient, sa: EmployeeSalar
 }
 
 export async function upsertPayrollPaymentBatchRel(c: PoolClient, b: PayrollPaymentBatch) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO payroll_payment_batches (id, business_id, payroll_run_id, pay_date, bank_account_id, total_amount, status, bank_reference, export_checksum, journal_id, reversal_journal_id, idempotency_key, allocations, created_by)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14)
-     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, reversal_journal_id = EXCLUDED.reversal_journal_id`,
+     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, reversal_journal_id = EXCLUDED.reversal_journal_id
+     WHERE payroll_payment_batches.business_id = EXCLUDED.business_id RETURNING id`,
     [b.id, b.businessId, b.payrollRunId, b.payDate, b.bankAccountId, b.totalAmount, b.status, b.bankReference || null, b.exportChecksum || null, b.journalId || null, b.reversalJournalId || null, b.idempotencyKey || null, JSON.stringify(b.allocations || []), b.createdBy || null]
   );
+  assertTenantWriteOk(res, 'payroll_payment_batches');
 }
 
 export async function upsertStatutoryRemittanceRel(c: PoolClient, sr: StatutoryRemittance) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO statutory_remittances (id, business_id, period_ym, statutory_type, state_code, due_date, amount_due, amount_paid, challan_no, bank_reference, paid_date, bank_account_id, journal_id, reversal_journal_id, status, payment_batches)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb)
-     ON CONFLICT (id) DO UPDATE SET amount_paid = EXCLUDED.amount_paid, challan_no = EXCLUDED.challan_no, bank_reference = EXCLUDED.bank_reference, paid_date = EXCLUDED.paid_date, bank_account_id = EXCLUDED.bank_account_id, journal_id = EXCLUDED.journal_id, reversal_journal_id = EXCLUDED.reversal_journal_id, status = EXCLUDED.status, payment_batches = EXCLUDED.payment_batches`,
+     ON CONFLICT (id) DO UPDATE SET amount_paid = EXCLUDED.amount_paid, challan_no = EXCLUDED.challan_no, bank_reference = EXCLUDED.bank_reference, paid_date = EXCLUDED.paid_date, bank_account_id = EXCLUDED.bank_account_id, journal_id = EXCLUDED.journal_id, reversal_journal_id = EXCLUDED.reversal_journal_id, status = EXCLUDED.status, payment_batches = EXCLUDED.payment_batches
+     WHERE statutory_remittances.business_id = EXCLUDED.business_id RETURNING id`,
     [sr.id, sr.businessId, sr.periodYm, sr.statutoryType, sr.stateCode || null, sr.dueDate, sr.amountDue, sr.amountPaid, sr.challanNo || null, sr.bankReference || null, sr.paidDate || null, sr.bankAccountId || null, sr.journalId || null, sr.reversalJournalId || null, sr.status, JSON.stringify(sr.payments || [])]
   );
+  assertTenantWriteOk(res, 'statutory_remittances');
 }
 
 export async function upsertEmployeeLoanRel(c: PoolClient, l: EmployeeLoan) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO employee_loans (id, business_id, employee_id, loan_type, principal_amount, emi_amount, recovered_amount, disburse_date, journal_id, installment_schedule, status)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)
-     ON CONFLICT (id) DO UPDATE SET recovered_amount = EXCLUDED.recovered_amount, installment_schedule = EXCLUDED.installment_schedule, status = EXCLUDED.status`,
+     ON CONFLICT (id) DO UPDATE SET recovered_amount = EXCLUDED.recovered_amount, installment_schedule = EXCLUDED.installment_schedule, status = EXCLUDED.status
+     WHERE employee_loans.business_id = EXCLUDED.business_id RETURNING id`,
     [l.id, l.businessId, l.employeeId, l.loanType, l.principalAmount, l.emiAmount, l.recoveredAmount, l.disburseDate, l.journalId || null, JSON.stringify(l.installmentSchedule || []), l.status]
   );
+  assertTenantWriteOk(res, 'employee_loans');
 }
 
 export async function upsertTaxDeclarationRel(c: PoolClient, t: EmployeeTaxDeclaration) {
@@ -492,12 +530,14 @@ export async function upsertTaxDeclarationRel(c: PoolClient, t: EmployeeTaxDecla
 }
 
 export async function upsertFinalSettlementRel(c: PoolClient, fs: FinalSettlement) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO final_settlements (id, business_id, employee_id, exit_date, salary_due, leave_encashment, gratuity_bonus, loan_recovery, notice_adjustment, other_deductions, net_payable, status, approved_by, approved_at, notes, journal_id, payment_journal_id, created_by)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, approved_by = EXCLUDED.approved_by, approved_at = EXCLUDED.approved_at, notes = EXCLUDED.notes, journal_id = EXCLUDED.journal_id, payment_journal_id = EXCLUDED.payment_journal_id`,
+     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, approved_by = EXCLUDED.approved_by, approved_at = EXCLUDED.approved_at, notes = EXCLUDED.notes, journal_id = EXCLUDED.journal_id, payment_journal_id = EXCLUDED.payment_journal_id
+     WHERE final_settlements.business_id = EXCLUDED.business_id RETURNING id`,
     [fs.id, fs.businessId, fs.employeeId, fs.exitDate, fs.salaryDue, fs.leaveEncashment, fs.gratuityBonus, fs.loanRecovery, fs.noticeAdjustment, fs.otherDeductions || 0, fs.netPayable, fs.status, fs.approvedBy || null, fs.approvedAt || null, fs.notes || null, fs.journalId || null, fs.paymentJournalId || null, fs.createdBy || null]
   );
+  assertTenantWriteOk(res, 'final_settlements');
 }
 
 export async function insertEmployeeDocumentRel(c: PoolClient, d: EmployeeDocument) {
@@ -517,48 +557,58 @@ export async function insertShiftRosterRel(c: PoolClient, sr: ShiftRoster) {
 }
 
 export async function upsertAttendanceRequestRel(c: PoolClient, ar: AttendanceRequest) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO attendance_requests (id, business_id, employee_id, request_type, attendance_date, requested_status, overtime_minutes, comp_off_days, reason, status, approved_by, rejection_reason, created_by)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, approved_by = EXCLUDED.approved_by, rejection_reason = EXCLUDED.rejection_reason`,
+     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, approved_by = EXCLUDED.approved_by, rejection_reason = EXCLUDED.rejection_reason
+     WHERE attendance_requests.business_id = EXCLUDED.business_id RETURNING id`,
     [ar.id, ar.businessId, ar.employeeId, ar.requestType, ar.attendanceDate, ar.requestedStatus || null, ar.overtimeMinutes || 0, ar.compOffDays || 0, ar.reason, ar.status, ar.approvedBy || null, ar.rejectionReason || null, ar.createdBy || null]
   );
+  assertTenantWriteOk(res, 'attendance_requests');
 }
 
 export async function upsertRecruitmentReqRel(c: PoolClient, r: RecruitmentRequisition) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO recruitment_requisitions (id, business_id, branch_id, title, department_id, vacancies, min_salary, max_salary, description, status, approved_by, approved_at, created_by)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, vacancies = EXCLUDED.vacancies, approved_by = EXCLUDED.approved_by, approved_at = EXCLUDED.approved_at`,
+     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, vacancies = EXCLUDED.vacancies, approved_by = EXCLUDED.approved_by, approved_at = EXCLUDED.approved_at
+     WHERE recruitment_requisitions.business_id = EXCLUDED.business_id RETURNING id`,
     [r.id, r.businessId, r.branchId || null, r.title, r.departmentId || null, r.vacancies, r.minSalary ?? null, r.maxSalary ?? null, r.description || null, r.status, r.approvedBy || null, r.approvedAt || null, r.createdBy || null]
   );
+  assertTenantWriteOk(res, 'recruitment_requisitions');
 }
 
 export async function upsertCandidateRel(c: PoolClient, cd: HrCandidate) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO hr_candidates (id, business_id, requisition_id, name, email, phone, stage, offered_basic, offered_hra, offer_status, offer_letter_no, offer_date, expected_joining_date, offer_response_at, rejection_reason, converted_employee_id, retention_until, notes)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-     ON CONFLICT (id) DO UPDATE SET stage = EXCLUDED.stage, offered_basic = EXCLUDED.offered_basic, offered_hra = EXCLUDED.offered_hra, offer_status = EXCLUDED.offer_status, offer_letter_no = EXCLUDED.offer_letter_no, offer_date = EXCLUDED.offer_date, expected_joining_date = EXCLUDED.expected_joining_date, offer_response_at = EXCLUDED.offer_response_at, rejection_reason = EXCLUDED.rejection_reason, converted_employee_id = EXCLUDED.converted_employee_id, retention_until = EXCLUDED.retention_until, notes = EXCLUDED.notes`,
+     ON CONFLICT (id) DO UPDATE SET stage = EXCLUDED.stage, offered_basic = EXCLUDED.offered_basic, offered_hra = EXCLUDED.offered_hra, offer_status = EXCLUDED.offer_status, offer_letter_no = EXCLUDED.offer_letter_no, offer_date = EXCLUDED.offer_date, expected_joining_date = EXCLUDED.expected_joining_date, offer_response_at = EXCLUDED.offer_response_at, rejection_reason = EXCLUDED.rejection_reason, converted_employee_id = EXCLUDED.converted_employee_id, retention_until = EXCLUDED.retention_until, notes = EXCLUDED.notes
+     WHERE hr_candidates.business_id = EXCLUDED.business_id RETURNING id`,
     [cd.id, cd.businessId, cd.requisitionId || null, cd.name, cd.email || null, cd.phone || null, cd.stage, cd.offeredBasic, cd.offeredHra, cd.offerStatus || 'none', cd.offerLetterNo || null, cd.offerDate || null, cd.expectedJoiningDate || null, cd.offerResponseAt || null, cd.rejectionReason || null, cd.convertedEmployeeId || null, cd.retentionUntil || null, cd.notes || null]
   );
+  assertTenantWriteOk(res, 'hr_candidates');
 }
 
 export async function upsertInterviewRel(c: PoolClient, iv: RecruitmentInterview) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO recruitment_interviews (id, business_id, candidate_id, round_name, scheduled_at, interviewer_id, interviewer_name, status, scorecards, overall_rating, recommendation, feedback)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12)
-     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, scorecards = EXCLUDED.scorecards, overall_rating = EXCLUDED.overall_rating, recommendation = EXCLUDED.recommendation, feedback = EXCLUDED.feedback`,
+     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, scorecards = EXCLUDED.scorecards, overall_rating = EXCLUDED.overall_rating, recommendation = EXCLUDED.recommendation, feedback = EXCLUDED.feedback
+     WHERE recruitment_interviews.business_id = EXCLUDED.business_id RETURNING id`,
     [iv.id, iv.businessId, iv.candidateId, iv.roundName, iv.scheduledAt, iv.interviewerId || null, iv.interviewerName || null, iv.status, JSON.stringify(iv.scorecards || []), iv.overallRating ?? null, iv.recommendation || null, iv.feedback || null]
   );
+  assertTenantWriteOk(res, 'recruitment_interviews');
 }
 
 export async function upsertOnboardingTaskRel(c: PoolClient, t: OnboardingTask) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO onboarding_tasks (id, business_id, employee_id, title, category, verified, verified_by, due_date, notes, completed, completed_at)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-     ON CONFLICT (id) DO UPDATE SET completed = EXCLUDED.completed, completed_at = EXCLUDED.completed_at, verified = EXCLUDED.verified, verified_by = EXCLUDED.verified_by, notes = EXCLUDED.notes`,
+     ON CONFLICT (id) DO UPDATE SET completed = EXCLUDED.completed, completed_at = EXCLUDED.completed_at, verified = EXCLUDED.verified, verified_by = EXCLUDED.verified_by, notes = EXCLUDED.notes
+     WHERE onboarding_tasks.business_id = EXCLUDED.business_id RETURNING id`,
     [t.id, t.businessId, t.employeeId, t.title, t.category || 'general', Boolean(t.verified), t.verifiedBy || null, t.dueDate || null, t.notes || null, t.completed, t.completedAt || null]
   );
+  assertTenantWriteOk(res, 'onboarding_tasks');
 }
 
 export async function upsertIncentiveAwardRel(c: PoolClient, ia: IncentiveAward) {
@@ -580,12 +630,14 @@ export async function upsertKpiConfigRel(c: PoolClient, k: HrKpiConfig) {
 }
 
 export async function upsertPerformanceCycleRel(c: PoolClient, cy: PerformanceCycle) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO performance_cycles (id, business_id, name, period_from, period_to, status, created_by)
      VALUES ($1,$2,$3,$4,$5,$6,$7)
-     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status`,
+     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status
+     WHERE performance_cycles.business_id = EXCLUDED.business_id RETURNING id`,
     [cy.id, cy.businessId, cy.name, cy.periodFrom, cy.periodTo, cy.status, cy.createdBy || null]
   );
+  assertTenantWriteOk(res, 'performance_cycles');
 }
 
 export async function upsertPerformanceReviewRel(c: PoolClient, pr: PerformanceReview) {
@@ -598,19 +650,23 @@ export async function upsertPerformanceReviewRel(c: PoolClient, pr: PerformanceR
 }
 
 export async function upsertEssRequestRel(c: PoolClient, er: EssRequest) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO ess_requests (id, business_id, employee_id, request_category, title, request_date, amount, payload, status, approved_by, reviewed_at, rejection_reason, journal_id)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13)
-     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, approved_by = EXCLUDED.approved_by, reviewed_at = EXCLUDED.reviewed_at, rejection_reason = EXCLUDED.rejection_reason, journal_id = EXCLUDED.journal_id`,
+     ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, approved_by = EXCLUDED.approved_by, reviewed_at = EXCLUDED.reviewed_at, rejection_reason = EXCLUDED.rejection_reason, journal_id = EXCLUDED.journal_id
+     WHERE ess_requests.business_id = EXCLUDED.business_id RETURNING id`,
     [er.id, er.businessId, er.employeeId, er.requestCategory, er.title, er.requestDate, er.amount || 0, JSON.stringify(er.payload || {}), er.status, er.approvedBy || null, er.reviewedAt || null, er.rejectionReason || null, er.journalId || null]
   );
+  assertTenantWriteOk(res, 'ess_requests');
 }
 
 export async function insertHrNotificationRel(c: PoolClient, n: HrNotification) {
-  await c.query(
+  const res = await c.query(
     `INSERT INTO hr_notifications (id, business_id, employee_id, user_id, title, message, category, ref_id, is_read)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-     ON CONFLICT (id) DO UPDATE SET is_read = EXCLUDED.is_read`,
+     ON CONFLICT (id) DO UPDATE SET is_read = EXCLUDED.is_read
+     WHERE hr_notifications.business_id = EXCLUDED.business_id RETURNING id`,
     [n.id, n.businessId, n.employeeId || null, n.userId || null, n.title, n.message, n.category, n.refId || null, Boolean(n.isRead)]
   );
+  assertTenantWriteOk(res, 'hr_notifications');
 }

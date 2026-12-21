@@ -635,13 +635,18 @@ describe('API Integration & Phase 1 Hardening Workflows', () => {
       });
       expect(cDelRes.status).toBe(200);
     }
-    for (const doc of [...memoryStore.documents]) {
+    const docsToReverse = [...memoryStore.documents].sort((a, b) => {
+      const rank = (t: string) => (t === 'sales_invoice' || t === 'debit_note' ? 0 : 1);
+      return rank(a.docType) - rank(b.docType);
+    });
+    for (const doc of docsToReverse) {
       if (doc.status === 'posted') {
         const vDocRes = await app.request(`/api/v1/documents/${doc.id}/void`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${saToken}` },
         });
-        expect(vDocRes.status).toBe(200);
+        const vDocJson = await vDocRes.clone().json().catch(() => ({}));
+        expect(vDocRes.status, `${doc.docType} #${doc.docNo}: ${JSON.stringify(vDocJson)}`).toBe(200);
       } else if (doc.status === 'draft') {
         const dRes = await app.request(`/api/v1/documents/${doc.id}`, {
           method: 'DELETE',

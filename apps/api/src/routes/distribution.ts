@@ -28,6 +28,8 @@ import {
   insertPaymentRel,
   upsertDocumentRel,
   upsertChequeRel,
+  upsertChequeDocumentRel,
+  updateDocumentPaidAmountRel,
   upsertBusinessRel,
 } from '../db-relational';
 import {
@@ -601,196 +603,277 @@ distribution.post('/deliveries', requirePermission('distribution', 'create'), as
     return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period locked through ${memoryStore.businesses.find((b) => b.id === businessId)?.lockedUntilDate}` } }, 403);
   }
 
-  const { delivery, postedReceipts, createdCheque, idempotentReplay } = await withEntityLock(`invoice_payment:${doc.id}`, () =>
-    memoryStore.runAtomic(async (client) => {
-      if (client) {
-        const dbDup = await client.query(
-          `SELECT id FROM deliveries WHERE business_id = $1 AND idempotency_key = $2`,
-          [businessId, idemKey]
-        );
-        if (dbDup.rowCount && dbDup.rows[0]) {
-          const existingMem = memoryStore.enterprise.deliveries.find((d) => d.id === dbDup.rows[0].id);
-          if (existingMem) return { delivery: existingMem, postedReceipts: [], createdCheque: null, idempotentReplay: true };
-        }
-      }
-      const dup = memoryStore.enterprise.deliveries.find((d) => d.businessId === businessId && d.idempotencyKey === idemKey);
-      if (dup) return { delivery: dup, postedReceipts: [], createdCheque: null, idempotentReplay: true };
-
-      // Row-lock the invoice and reload current total / paidAmount inside transaction (BL-V4-001)
-      if (client) {
-        const invLock = await client.query(
-          `SELECT total, paid_amount, status, version FROM documents WHERE id = $1 FOR UPDATE`,
-          [doc.id]
-        );
-        if (!invLock.rowCount || !invLock.rows[0]) {
-          throw Object.assign(new Error('Invoice not found inside transaction'), { status: 404, code: 'DOCUMENT_NOT_FOUND' });
-        }
-        const row = invLock.rows[0];
-        if (row.status !== 'posted') {
-          throw Object.assign(new Error('Invoice is no longer posted'), { status: 400, code: 'POSTED_INVOICE_REQUIRED' });
-        }
-        doc.total = Number(row.total || doc.total);
-        doc.paidAmount = Number(row.paid_amount || 0);
-        doc.version = Number(row.version || doc.version);
-      }
-
-      // Calculate pending uncleared cheque exposure linked to this invoice
-      const linkedDeliveryChequeIds = new Set(
-        memoryStore.enterprise.deliveries
-          .filter((d) => d.businessId === businessId && d.documentId === doc.id && d.chequeId)
-          .map((d) => d.chequeId!)
-      );
-      const pendingChequeExposure = memoryStore.cheques
-        .filter((ch) => linkedDeliveryChequeIds.has(ch.id) && (ch.status === 'pending' || ch.status === 'deposited'))
-        .reduce((s, ch) => s + Number(ch.amount || 0), 0);
-
-      const remainingUnpaid = Math.max(0, Number(doc.total || 0) - Number(doc.paidAmount || 0));
-      const cashUpiTotal = collectedCash + collectedUpi;
-      if (cashUpiTotal > remainingUnpaid) {
-        throw Object.assign(
-          new Error(`Cash+UPI collection (${cashUpiTotal}) exceeds remaining unpaid invoice balance (${remainingUnpaid})`),
-          { status: 400, code: 'OVERPAYMENT_BLOCKED' }
-        );
-      }
-      if (cashUpiTotal + collectedCheque + pendingChequeExposure > remainingUnpaid) {
-        throw Object.assign(
-          new Error(
-            `Combined collection (${cashUpiTotal + collectedCheque}) plus pending cheques (${pendingChequeExposure}) exceeds remaining unpaid balance (${remainingUnpaid})`
-          ),
-          { status: 400, code: 'OVERPAYMENT_WITH_PENDING_CHEQUES' }
-        );
-      }
-
-      const arAcc = await ensureSystemAccount(businessId, '1030', 'Accounts Receivable (Sundry Debtors)', 'asset', client);
-      const cashAcc = await ensureSystemAccount(businessId, '1010', 'Cash in Hand', 'asset', client);
-      const bankAcc = await ensureSystemAccount(businessId, '1020', 'Primary Bank Current A/c', 'asset', client);
-
-      const receipts: any[] = [];
-      const postReceipt = async (mode: 'cash' | 'upi', amt: number, accId: string) => {
-        if (amt <= 0) return;
-        const payId = crypto.randomUUID();
-        const je = memoryStore.createJournalEntry({
-          businessId,
-          entryDate: collectionDate,
-          narration: `Delivery Receipt (${mode.toUpperCase()}) for ${doc.docNo}`,
-          sourceType: 'receipt',
-          sourceId: payId,
-          createdBy: user.id,
-          lines: [
-            { accountId: accId, debit: amt, credit: 0 },
-            { accountId: arAcc.id, partyId: doc.partyId, debit: 0, credit: amt },
-          ],
-        });
-        const payment = {
-          id: payId,
-          businessId,
-          kind: 'receipt' as const,
-          partyId: doc.partyId,
-          payDate: collectionDate,
-          mode,
-          bankAccountId: accId,
-          chequeId: null,
-          amount: amt,
-          reference: body.podNote || `DEL-${doc.docNo}`,
-          entryId: je.id,
-          status: 'posted' as const,
-          allocations: [{ documentId: doc.id, amount: amt }],
-        };
-        memoryStore.payments.push(payment);
-        receipts.push(payment);
+  let result: { delivery: any; postedReceipts: any[]; createdCheque: any; idempotentReplay: boolean };
+  try {
+    result = await withEntityLock(`invoice_payment:${doc.id}`, () =>
+      memoryStore.runIsolatedTx(async (client, onCommit) => {
         if (client) {
-          await insertJournalEntryRel(client, je);
-          await insertPaymentRel(client, payment);
+          const dbDup = await client.query(
+            `SELECT id FROM deliveries WHERE business_id = $1 AND idempotency_key = $2`,
+            [businessId, idemKey]
+          );
+          if (dbDup.rowCount && dbDup.rows[0]) {
+            const existingMem = memoryStore.enterprise.deliveries.find((d) => d.id === dbDup.rows[0].id);
+            if (existingMem) return { delivery: existingMem, postedReceipts: [], createdCheque: null, idempotentReplay: true };
+          }
         }
-      };
+        const dup = memoryStore.enterprise.deliveries.find((d) => d.businessId === businessId && d.idempotencyKey === idemKey);
+        if (dup) return { delivery: dup, postedReceipts: [], createdCheque: null, idempotentReplay: true };
 
-      await postReceipt('cash', collectedCash, cashAcc.id);
-      await postReceipt('upi', collectedUpi, bankAcc.id);
+        // Row-lock the invoice and reload authoritative total / paidAmount inside transaction (BL-V4-001 & CR-07)
+        let authTotal = Number(doc.total || 0);
+        let authPaid = Number(doc.paidAmount || 0);
+        let authVer = Number(doc.version || 1);
+        if (client) {
+          const invLock = await client.query(
+            `SELECT total, paid_amount, status, version FROM documents WHERE id = $1 FOR UPDATE`,
+            [doc.id]
+          );
+          if (!invLock.rowCount || !invLock.rows[0]) {
+            throw Object.assign(new Error('Invoice not found inside transaction'), { statusCode: 404, code: 'DOCUMENT_NOT_FOUND' });
+          }
+          const row = invLock.rows[0];
+          if (row.status !== 'posted') {
+            throw Object.assign(new Error('Invoice is no longer posted'), { statusCode: 400, code: 'POSTED_INVOICE_REQUIRED' });
+          }
+          authTotal = Number(row.total || doc.total);
+          authPaid = Number(row.paid_amount || 0);
+          authVer = Number(row.version || doc.version);
+        }
 
-      if (cashUpiTotal > 0) {
-        doc.paidAmount = Number(doc.paidAmount || 0) + cashUpiTotal;
-        doc.version = Number(doc.version || 1) + 1;
-        if (client) await upsertDocumentRel(client, doc);
-      }
+        // CR-07: Calculate authoritative pending uncleared cheque exposure from PostgreSQL (cheque_documents + deliveries)
+        let pendingChequeExposure = 0;
+        if (client) {
+          const pendingByCheque = new Map<string, number>();
+          const cdCheck = await client.query(`SELECT to_regclass('public.cheque_documents') IS NOT NULL AS exists`);
+          if (cdCheck.rows[0]?.exists) {
+            const cdRes = await client.query(
+              `SELECT cd.cheque_id, COALESCE(cd.amount, c.amount) AS amt
+               FROM cheque_documents cd
+               JOIN cheques c ON c.id = cd.cheque_id
+               WHERE cd.document_id = $1 AND c.status IN ('pending', 'deposited')
+               FOR UPDATE OF c`,
+              [doc.id]
+            );
+            for (const r of cdRes.rows) {
+              pendingByCheque.set(r.cheque_id, Number(r.amt || 0));
+            }
+          }
+          const delChqRes = await client.query(
+            `SELECT c.id AS cheque_id, c.amount AS amt
+             FROM deliveries d
+             JOIN cheques c ON c.id = d.cheque_id
+             WHERE d.business_id = $1 AND d.document_id = $2 AND c.status IN ('pending', 'deposited')
+             FOR UPDATE OF c`,
+            [businessId, doc.id]
+          );
+          for (const r of delChqRes.rows) {
+            if (!pendingByCheque.has(r.cheque_id)) {
+              pendingByCheque.set(r.cheque_id, Number(r.amt || 0));
+            }
+          }
+          for (const amt of pendingByCheque.values()) pendingChequeExposure += amt;
+        } else {
+          const linkedDeliveryChequeIds = new Set(
+            memoryStore.enterprise.deliveries
+              .filter((d) => d.businessId === businessId && d.documentId === doc.id && d.chequeId)
+              .map((d) => d.chequeId!)
+          );
+          pendingChequeExposure = memoryStore.cheques
+            .filter((ch) => linkedDeliveryChequeIds.has(ch.id) && (ch.status === 'pending' || ch.status === 'deposited'))
+            .reduce((s, ch) => s + Number(ch.amount || 0), 0);
+        }
 
-      let chqRecord: any = null;
-      if (collectedCheque > 0) {
-        const pdcAcc = await ensureSystemAccount(businessId, '1040', 'Cheques in Hand (PDC Received)', 'asset', client);
-        chqRecord = {
+        const remainingUnpaid = Math.max(0, authTotal - authPaid);
+        const cashUpiTotal = collectedCash + collectedUpi;
+        if (cashUpiTotal > remainingUnpaid) {
+          throw Object.assign(
+            new Error(`Cash+UPI collection (${cashUpiTotal}) exceeds remaining unpaid invoice balance (${remainingUnpaid})`),
+            { statusCode: 400, code: 'OVERPAYMENT_BLOCKED' }
+          );
+        }
+        if (cashUpiTotal + collectedCheque + pendingChequeExposure > remainingUnpaid) {
+          throw Object.assign(
+            new Error(
+              `Combined collection (${cashUpiTotal + collectedCheque}) plus pending cheques (${pendingChequeExposure}) exceeds remaining unpaid balance (${remainingUnpaid})`
+            ),
+            { statusCode: 400, code: 'OVERPAYMENT_WITH_PENDING_CHEQUES' }
+          );
+        }
+
+        const arAcc = await ensureSystemAccount(businessId, '1030', 'Accounts Receivable (Sundry Debtors)', 'asset', client);
+        const cashAcc = await ensureSystemAccount(businessId, '1010', 'Cash in Hand', 'asset', client);
+        const bankAcc = await ensureSystemAccount(businessId, '1020', 'Primary Bank Current A/c', 'asset', client);
+
+        const receipts: any[] = [];
+        const stagedJes: any[] = [];
+        const postReceipt = async (mode: 'cash' | 'upi', amt: number, accId: string) => {
+          if (amt <= 0) return;
+          const payId = crypto.randomUUID();
+          const je = memoryStore.createJournalEntry(
+            {
+              businessId,
+              entryDate: collectionDate,
+              narration: `Delivery Receipt (${mode.toUpperCase()}) for ${doc.docNo}`,
+              sourceType: 'receipt',
+              sourceId: payId,
+              createdBy: user.id,
+              lines: [
+                { accountId: accId, debit: amt, credit: 0 },
+                { accountId: arAcc.id, partyId: doc.partyId, debit: 0, credit: amt },
+              ],
+            },
+            true
+          );
+          const payment = {
+            id: payId,
+            businessId,
+            kind: 'receipt' as const,
+            partyId: doc.partyId,
+            payDate: collectionDate,
+            mode,
+            bankAccountId: accId,
+            chequeId: null,
+            amount: amt,
+            reference: body.podNote || `DEL-${doc.docNo}`,
+            entryId: je.id,
+            status: 'posted' as const,
+            allocations: [{ documentId: doc.id, amount: amt }],
+          };
+          stagedJes.push(je);
+          receipts.push(payment);
+          if (client) {
+            await insertJournalEntryRel(client, je);
+            await insertPaymentRel(client, payment);
+          }
+        };
+
+        await postReceipt('cash', collectedCash, cashAcc.id);
+        await postReceipt('upi', collectedUpi, bankAcc.id);
+
+        let nextPaidAmount = authPaid;
+        let nextDocVersion = authVer;
+        if (cashUpiTotal > 0) {
+          nextPaidAmount = authPaid + cashUpiTotal;
+          if (client) {
+            nextDocVersion = await updateDocumentPaidAmountRel(client, doc.id, nextPaidAmount, authVer);
+          } else {
+            nextDocVersion = authVer + 1;
+          }
+        }
+
+        let chqRecord: any = null;
+        let chqJe: any = null;
+        if (collectedCheque > 0) {
+          const pdcAcc = await ensureSystemAccount(businessId, '1040', 'Cheques in Hand (PDC Received)', 'asset', client);
+          chqRecord = {
+            id: crypto.randomUUID(),
+            businessId,
+            direction: 'received' as const,
+            partyId: doc.partyId,
+            chequeNo: String(body.chequeNo || `DEL-${doc.docNo.slice(-4)}`),
+            bankName: String(body.bankName || 'Customer Bank'),
+            branch: body.bankBranch || null,
+            bankAccountId: bankAcc.id,
+            amount: collectedCheque,
+            chequeDate: body.chequeDate || collectionDate,
+            txnDate: collectionDate,
+            status: 'pending' as const,
+            bounceReason: null,
+            bankCharges: 0,
+            snoozedUntil: null,
+            remarks: `Collected on delivery of ${doc.docNo}`,
+            version: 1,
+            createdAt: new Date().toISOString(),
+          };
+          chqJe = memoryStore.createJournalEntry(
+            {
+              businessId,
+              entryDate: collectionDate,
+              narration: `Delivery PDC #${chqRecord.chequeNo} for ${doc.docNo}`,
+              sourceType: 'cheque',
+              sourceId: chqRecord.id,
+              createdBy: user.id,
+              lines: [
+                { accountId: pdcAcc.id, debit: collectedCheque, credit: 0 },
+                { accountId: arAcc.id, partyId: doc.partyId, debit: 0, credit: collectedCheque },
+              ],
+            },
+            true
+          );
+          stagedJes.push(chqJe);
+          if (client) {
+            await insertJournalEntryRel(client, chqJe);
+            await upsertChequeRel(client, chqRecord);
+          }
+        }
+
+        const del: DeliveryRecord = {
           id: crypto.randomUUID(),
           businessId,
-          direction: 'received' as const,
+          branchId: doc.branchId || resolveEffectiveBranchId(c, body.branchId),
           partyId: doc.partyId,
-          chequeNo: String(body.chequeNo || `DEL-${doc.docNo.slice(-4)}`),
-          bankName: String(body.bankName || 'Customer Bank'),
-          branch: body.bankBranch || null,
-          bankAccountId: bankAcc.id,
-          amount: collectedCheque,
-          chequeDate: body.chequeDate || collectionDate,
-          txnDate: collectionDate,
-          status: 'pending' as const,
-          bounceReason: null,
-          bankCharges: 0,
-          snoozedUntil: null,
-          remarks: `Collected on delivery of ${doc.docNo}`,
-          version: 1,
-          createdAt: new Date().toISOString(),
+          documentId: doc.id,
+          vanLoadId: body.vanLoadId || null,
+          vehicleId: body.vehicleId || null,
+          status: body.status || 'delivered',
+          collectedCash,
+          collectedCheque,
+          collectedUpi,
+          receiptId: receipts[0]?.id || null,
+          chequeId: chqRecord?.id || null,
+          settlementStatus: collectedCheque > 0 ? 'pdc_pending' : cashUpiTotal > 0 ? 'receipt_posted' : 'settled',
+          idempotencyKey: idemKey,
+          deliveredAt,
+          podNote: body.podNote || null,
+          failureReason: body.failureReason || null,
         };
-        // ERP-005: Create standard initial cheque journal (Dr 1040 Cheques in Hand / Cr 1030 AR)
-        const chqJe = memoryStore.createJournalEntry({
-          businessId,
-          entryDate: collectionDate,
-          narration: `Delivery PDC #${chqRecord.chequeNo} for ${doc.docNo}`,
-          sourceType: 'cheque',
-          sourceId: chqRecord.id,
-          createdBy: user.id,
-          lines: [
-            { accountId: pdcAcc.id, debit: collectedCheque, credit: 0 },
-            { accountId: arAcc.id, partyId: doc.partyId, debit: 0, credit: collectedCheque },
-          ],
-        });
-        memoryStore.cheques.push(chqRecord);
         if (client) {
-          await insertJournalEntryRel(client, chqJe);
-          await upsertChequeRel(client, chqRecord);
+          await upsertDeliveryRel(client, del);
+          if (chqRecord) {
+            await upsertChequeDocumentRel(client, {
+              chequeId: chqRecord.id,
+              documentId: doc.id,
+              businessId,
+              amount: collectedCheque,
+              status: 'pending',
+              deliveryId: del.id,
+            });
+          }
         }
-      }
 
-      const del: DeliveryRecord = {
-        id: crypto.randomUUID(),
-        businessId,
-        branchId: doc.branchId || resolveEffectiveBranchId(c, body.branchId),
-        partyId: doc.partyId,
-        documentId: doc.id,
-        vanLoadId: body.vanLoadId || null,
-        vehicleId: body.vehicleId || null,
-        status: body.status || 'delivered',
-        collectedCash,
-        collectedCheque,
-        collectedUpi,
-        receiptId: receipts[0]?.id || null,
-        chequeId: chqRecord?.id || null,
-        settlementStatus: cashUpiTotal > 0 ? 'receipt_posted' : collectedCheque > 0 ? 'pdc_pending' : 'settled',
-        idempotencyKey: idemKey,
-        deliveredAt,
-        podNote: body.podNote || null,
-        failureReason: body.failureReason || null,
-      };
-      memoryStore.enterprise.deliveries.push(del);
-      if (client) await upsertDeliveryRel(client, del);
+        recordAuditLog({
+          businessId,
+          userId: user.id,
+          action: 'DELIVERY_RECORDED',
+          entity: 'deliveries',
+          entityId: del.id,
+          details: { docNo: doc.docNo, collectedCash, collectedUpi, collectedCheque, receiptIds: receipts.map((r) => r.id), chequeId: chqRecord?.id || null },
+          client,
+        });
 
-      recordAuditLog({
-        businessId,
-        userId: user.id,
-        action: 'DELIVERY_RECORDED',
-        entity: 'deliveries',
-        entityId: del.id,
-        details: { docNo: doc.docNo, collectedCash, collectedUpi, collectedCheque, receiptIds: receipts.map((r) => r.id), chequeId: chqRecord?.id || null },
-        client,
-      });
-      return { delivery: del, postedReceipts: receipts, createdCheque: chqRecord, idempotentReplay: false };
-    })
-  );
+        onCommit(() => {
+          for (const je of stagedJes) memoryStore.journalEntries.push(je);
+          for (const p of receipts) memoryStore.payments.push(p);
+          if (cashUpiTotal > 0) {
+            doc.paidAmount = nextPaidAmount;
+            doc.version = nextDocVersion;
+          }
+          if (chqRecord) memoryStore.cheques.push(chqRecord);
+          memoryStore.enterprise.deliveries.push(del);
+        });
+
+        return { delivery: del, postedReceipts: receipts, createdCheque: chqRecord, idempotentReplay: false };
+      })
+    );
+  } catch (err: any) {
+    if (err?.statusCode || err?.status) {
+      return c.json({ error: { code: err.code || 'DELIVERY_ERROR', message: err.message } }, err.statusCode || err.status);
+    }
+    throw err;
+  }
+
+  const { delivery, postedReceipts, createdCheque, idempotentReplay } = result;
 
   if (idempotentReplay) {
     return c.json({ delivery, idempotentReplay: true }, 200);

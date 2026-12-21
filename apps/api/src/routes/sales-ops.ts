@@ -28,6 +28,7 @@ import {
   upsertWarehouseRel,
   upsertItemWarehouseStockRel,
   insertStockMovementRel,
+  insertDocumentBatchAllocationRel,
   allocateNextDocNoRel,
 } from '../db-relational';
 import {
@@ -302,72 +303,278 @@ salesOps.post(
     }
 
     const whId = doc.warehouseId || getOrCreateDefaultWarehouse(businessId).id;
+    const defWhId = getOrCreateDefaultWarehouse(businessId).id;
     const createdReservations: StockReservation[] = [];
 
-    // Pre-validate available stock across warehouse + batches minus active reservations
-    for (const line of doc.lines) {
-      if (!line.itemId) continue;
-      const item = memoryStore.items.find((i) => i.id === line.itemId && i.businessId === businessId);
-      if (!item || !item.trackStock) continue;
-      const totalAlreadyReserved = memoryStore.enterprise.stockReservations
-        .filter((r) => r.businessId === businessId && r.itemId === line.itemId && r.status === 'active' && r.orderId !== doc.id)
-        .reduce((sum, r) => sum + r.qty, 0);
-      const avail = (item.stockQty || 0) - totalAlreadyReserved;
-      const needed = Math.max(0, line.qty + (line.freeQty || 0) - (line.fulfilledQty || 0));
-      if (avail < needed) {
-        return c.json({
-          error: {
-            code: 'INSUFFICIENT_AVAILABLE_STOCK',
-            message: `Insufficient free stock for ${item.name}. Available: ${avail}, Needed: ${needed}`,
-          },
-        }, 400);
+    try {
+      await withEntityLock(`sales_doc_reserve:${businessId}`, () =>
+        memoryStore.runAtomic(async (client) => {
+          // RA-05: Lock authoritative sales order row first
+          if (client) {
+            const sdLock = await client.query(
+              `SELECT status, approval_status, lines, warehouse_id FROM sales_documents WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+              [doc.id, businessId]
+            );
+            const sRow = sdLock.rows[0];
+            if (!sRow) {
+              throw Object.assign(new Error('Order not found'), { status: 404, code: 'NOT_FOUND' });
+            }
+            doc.status = sRow.status;
+            doc.approvalStatus = sRow.approval_status || doc.approvalStatus;
+            doc.lines = Array.isArray(sRow.lines) ? sRow.lines : doc.lines;
+            if (sRow.warehouse_id) doc.warehouseId = sRow.warehouse_id;
+          }
+          if (doc.approvalStatus === 'pending') {
+            throw Object.assign(new Error('Order must be approved before reserving stock'), { status: 400, code: 'APPROVAL_REQUIRED' });
+          }
+          if (doc.status === 'cancelled' || doc.status === 'converted') {
+            throw Object.assign(new Error(`Cannot reserve stock on ${doc.status} order`), { status: 400, code: 'INVALID_STATUS' });
+          }
+
+          const effWhId = doc.warehouseId || whId;
+          // RA-05: Collect & aggregate demand across ALL lines of this order (including repeated items & freeQty)
+          const itemIdsSet = new Set<string>();
+          const batchIdsSet = new Set<string>();
+          const demandByItem = new Map<string, number>();
+          const demandByItemWh = new Map<string, number>();
+          const demandByBatch = new Map<string, number>();
+          const lineSpecs: Array<{ line: any; qtyToReserve: number; lineWhId: string }> = [];
+
+          for (const line of doc.lines) {
+            // ERP-F08: Subtract both paid fulfilledQty AND cumulative freeQtyFulfilled when re-reserving
+            const paidRem = Math.max(0, Number(line.qty || 0) - Number(line.fulfilledQty || 0));
+            const freeRem = Math.max(0, Number(line.freeQty || 0) - Number((line as any).freeQtyFulfilled || 0));
+            const qtyToReserve = Number((paidRem + freeRem).toFixed(4));
+            if (!line.itemId || qtyToReserve <= 0) continue;
+            itemIdsSet.add(line.itemId);
+            const lineWhId = line.batchId
+              ? (memoryStore.enterprise.itemBatches.find((b) => b.id === line.batchId)?.warehouseId || effWhId)
+              : effWhId;
+            if (line.batchId) batchIdsSet.add(line.batchId);
+            demandByItem.set(line.itemId, Number(((demandByItem.get(line.itemId) || 0) + qtyToReserve).toFixed(4)));
+            const iwKey = `${line.itemId}::${lineWhId}`;
+            demandByItemWh.set(iwKey, Number(((demandByItemWh.get(iwKey) || 0) + qtyToReserve).toFixed(4)));
+            if (line.batchId) {
+              demandByBatch.set(line.batchId, Number(((demandByBatch.get(line.batchId) || 0) + qtyToReserve).toFixed(4)));
+            }
+            lineSpecs.push({ line, qtyToReserve, lineWhId });
+          }
+
+          const sortedItemIds = Array.from(itemIdsSet).sort();
+          const sortedBatchIds = Array.from(batchIdsSet).sort();
+
+          // Authoritative DB locks in deterministic order: items -> item_warehouse_stock -> item_batches -> stock_reservations
+          const itemAuth = new Map<string, { name: string; trackStock: boolean; stockQty: number }>();
+          const whAuth = new Map<string, number>();
+          const batchAuth = new Map<string, { batchNo: string; itemId: string; warehouseId: string; qty: number; reservedQty: number }>();
+          const otherReservedByItem = new Map<string, number>();
+          const otherReservedByItemWh = new Map<string, number>();
+          const otherReservedByBatch = new Map<string, number>();
+          const existingOrderResRows: Array<{ id: string; batchId: string | null; qty: number }> = [];
+
+          if (client && sortedItemIds.length > 0) {
+            const itLock = await client.query(
+              `SELECT id, name, track_stock, stock_qty FROM items WHERE business_id = $1 AND id = ANY($2::uuid[]) ORDER BY id FOR UPDATE`,
+              [businessId, sortedItemIds]
+            );
+            for (const r of itLock.rows) {
+              itemAuth.set(r.id, { name: r.name, trackStock: Boolean(r.track_stock), stockQty: Number(r.stock_qty || 0) });
+              const memIt = memoryStore.items.find((i) => i.id === r.id);
+              if (memIt) memIt.stockQty = Number(r.stock_qty || 0);
+            }
+
+            const iwsLock = await client.query(
+              `SELECT item_id, warehouse_id, qty FROM item_warehouse_stock
+               WHERE business_id = $1 AND item_id = ANY($2::uuid[]) ORDER BY item_id, warehouse_id FOR UPDATE`,
+              [businessId, sortedItemIds]
+            );
+            for (const r of iwsLock.rows) {
+              whAuth.set(`${r.item_id}::${r.warehouse_id}`, Number(r.qty || 0));
+            }
+
+            if (sortedBatchIds.length > 0) {
+              const bLock = await client.query(
+                `SELECT id, batch_no, item_id, warehouse_id, qty, reserved_qty FROM item_batches
+                 WHERE business_id = $1 AND id = ANY($2::uuid[]) ORDER BY id FOR UPDATE`,
+                [businessId, sortedBatchIds]
+              );
+              for (const r of bLock.rows) {
+                batchAuth.set(r.id, {
+                  batchNo: r.batch_no,
+                  itemId: r.item_id,
+                  warehouseId: r.warehouse_id,
+                  qty: Number(r.qty || 0),
+                  reservedQty: Number(r.reserved_qty || 0),
+                });
+                const memB = memoryStore.enterprise.itemBatches.find((b) => b.id === r.id);
+                if (memB) {
+                  memB.qty = Number(r.qty || 0);
+                  memB.reservedQty = Number(r.reserved_qty || 0);
+                }
+              }
+            }
+
+            const srLock = await client.query(
+              `SELECT id, order_id, item_id, warehouse_id, batch_id, qty
+               FROM stock_reservations
+               WHERE business_id = $1 AND status = 'active' AND (item_id = ANY($2::uuid[]) OR order_id = $3)
+               ORDER BY id FOR UPDATE`,
+              [businessId, sortedItemIds, doc.id]
+            );
+            for (const r of srLock.rows) {
+              const rQty = Number(r.qty || 0);
+              if (r.order_id === doc.id) {
+                existingOrderResRows.push({ id: r.id, batchId: r.batch_id || null, qty: rQty });
+              } else {
+                otherReservedByItem.set(r.item_id, Number(((otherReservedByItem.get(r.item_id) || 0) + rQty).toFixed(4)));
+                if (r.warehouse_id) {
+                  const k = `${r.item_id}::${r.warehouse_id}`;
+                  otherReservedByItemWh.set(k, Number(((otherReservedByItemWh.get(k) || 0) + rQty).toFixed(4)));
+                }
+                if (r.batch_id) {
+                  otherReservedByBatch.set(r.batch_id, Number(((otherReservedByBatch.get(r.batch_id) || 0) + rQty).toFixed(4)));
+                }
+              }
+            }
+          } else {
+            for (const itemId of sortedItemIds) {
+              const it = memoryStore.items.find((i) => i.id === itemId && i.businessId === businessId);
+              if (it) itemAuth.set(it.id, { name: it.name, trackStock: Boolean(it.trackStock), stockQty: Number(it.stockQty || 0) });
+            }
+            for (const bId of sortedBatchIds) {
+              const b = memoryStore.enterprise.itemBatches.find((bat) => bat.id === bId && bat.businessId === businessId);
+              if (b) batchAuth.set(b.id, { batchNo: b.batchNo, itemId: b.itemId, warehouseId: b.warehouseId || effWhId, qty: Number(b.qty || 0), reservedQty: Number(b.reservedQty || 0) });
+            }
+            for (const r of memoryStore.enterprise.stockReservations.filter((x) => x.businessId === businessId && x.status === 'active')) {
+              if (r.orderId === doc.id) {
+                existingOrderResRows.push({ id: r.id, batchId: r.batchId || null, qty: Number(r.qty || 0) });
+              } else {
+                otherReservedByItem.set(r.itemId, Number(((otherReservedByItem.get(r.itemId) || 0) + Number(r.qty || 0)).toFixed(4)));
+                if (r.warehouseId) {
+                  const k = `${r.itemId}::${r.warehouseId}`;
+                  otherReservedByItemWh.set(k, Number(((otherReservedByItemWh.get(k) || 0) + Number(r.qty || 0)).toFixed(4)));
+                }
+                if (r.batchId) {
+                  otherReservedByBatch.set(r.batchId, Number(((otherReservedByBatch.get(r.batchId) || 0) + Number(r.qty || 0)).toFixed(4)));
+                }
+              }
+            }
+          }
+
+          // Validate aggregate demand per item, per warehouse, and per batch
+          for (const [itemId, needed] of demandByItem.entries()) {
+            const it = itemAuth.get(itemId);
+            if (!it || !it.trackStock) continue;
+            const otherRes = otherReservedByItem.get(itemId) || 0;
+            const avail = Number((it.stockQty - otherRes).toFixed(4));
+            if (avail < needed) {
+              throw Object.assign(
+                new Error(`Insufficient free stock for ${it.name}. Available: ${avail}, Needed: ${needed}`),
+                { status: 400, code: 'INSUFFICIENT_AVAILABLE_STOCK' }
+              );
+            }
+          }
+          for (const [iwKey, needed] of demandByItemWh.entries()) {
+            const [itemId, lineWhId] = iwKey.split('::');
+            const it = itemAuth.get(itemId);
+            if (!it || !it.trackStock) continue;
+            const memIws = memoryStore.itemWarehouseStock.find((s) => s.itemId === itemId && s.warehouseId === lineWhId);
+            const rawWhQty = whAuth.has(iwKey) ? whAuth.get(iwKey)! : (memIws ? Number(memIws.qty || 0) : (lineWhId === defWhId ? it.stockQty : 0));
+            const otherWhRes = otherReservedByItemWh.get(iwKey) || 0;
+            const availWh = Number((rawWhQty - otherWhRes).toFixed(4));
+            if (availWh < needed) {
+              throw Object.assign(
+                new Error(`Insufficient warehouse free stock for ${it.name}. Available: ${availWh}, Needed: ${needed}`),
+                { status: 400, code: 'INSUFFICIENT_AVAILABLE_STOCK' }
+              );
+            }
+          }
+          for (const [batchId, needed] of demandByBatch.entries()) {
+            const b = batchAuth.get(batchId);
+            // ERP-F07 + FINAL-04: Reject missing batch records and validate EVERY source line referencing this batch
+            if (!b) {
+              throw Object.assign(new Error(`Selected batch (${batchId}) not found for this business.`), {
+                status: 400,
+                code: 'BATCH_NOT_FOUND',
+              });
+            }
+            for (const ls of lineSpecs) {
+              if (ls.line.batchId !== batchId) continue;
+              if (b.itemId !== ls.line.itemId) {
+                throw Object.assign(new Error(`Batch ${b.batchNo} does not belong to the requested item.`), {
+                  status: 400,
+                  code: 'BATCH_MISMATCH',
+                });
+              }
+              if (b.warehouseId && b.warehouseId !== ls.lineWhId) {
+                throw Object.assign(new Error(`Batch ${b.batchNo} belongs to a different warehouse.`), {
+                  status: 400,
+                  code: 'BATCH_WAREHOUSE_MISMATCH',
+                });
+              }
+            }
+            const otherBRes = otherReservedByBatch.get(batchId) || 0;
+            const availB = Number((b.qty - otherBRes).toFixed(4));
+            if (availB < needed) {
+              throw Object.assign(
+                new Error(`Insufficient batch free stock (${b.batchNo}). Available: ${availB}, Needed: ${needed}`),
+                { status: 400, code: 'INSUFFICIENT_AVAILABLE_STOCK' }
+              );
+            }
+          }
+
+          // Clear previous active reservations for this order to remain idempotent
+          for (const ex of existingOrderResRows) {
+            if (client) {
+              await client.query(`UPDATE stock_reservations SET status = 'released' WHERE id = $1 AND business_id = $2`, [ex.id, businessId]);
+            }
+            const memRes = memoryStore.enterprise.stockReservations.find((r) => r.id === ex.id);
+            if (memRes) memRes.status = 'released';
+            if (ex.batchId) {
+              const b = memoryStore.enterprise.itemBatches.find((bat) => bat.id === ex.batchId);
+              if (b) {
+                b.reservedQty = Math.max(0, Number((Number(b.reservedQty || 0) - ex.qty).toFixed(4)));
+                if (client) await upsertItemBatchRel(client, b);
+              }
+            }
+          }
+
+          for (const { line, qtyToReserve, lineWhId } of lineSpecs) {
+            const it = itemAuth.get(line.itemId);
+            if (!it || !it.trackStock) continue;
+            const res: StockReservation = {
+              id: crypto.randomUUID(),
+              businessId,
+              orderId: doc.id,
+              sourceLineId: line.id,
+              itemId: line.itemId,
+              warehouseId: lineWhId,
+              batchId: line.batchId || null,
+              qty: qtyToReserve,
+              status: 'active',
+              createdAt: new Date().toISOString(),
+            };
+            if (res.batchId) {
+              const b = memoryStore.enterprise.itemBatches.find((bat) => bat.id === res.batchId);
+              if (b) {
+                b.reservedQty = Number((Number(b.reservedQty || 0) + qtyToReserve).toFixed(4));
+                if (client) await upsertItemBatchRel(client, b);
+              }
+            }
+            memoryStore.enterprise.stockReservations.push(res);
+            createdReservations.push(res);
+            if (client) await upsertStockReservationRel(client, res);
+          }
+
+          recordAuditLog({ businessId, userId: user.id, action: 'STOCK_RESERVED', entity: 'sales_documents', entityId: doc.id, details: { docNo: doc.docNo, count: createdReservations.length }, client });
+        })
+      );
+    } catch (err: any) {
+      if (err?.status) {
+        return c.json({ error: { code: err.code || 'RESERVATION_FAILED', message: err.message } }, err.status);
       }
+      throw err;
     }
-
-    await memoryStore.runAtomic(async (client) => {
-      // Clear previous active reservations for this order to remain idempotent
-      for (const existing of memoryStore.enterprise.stockReservations.filter((r) => r.orderId === doc.id && r.status === 'active')) {
-        existing.status = 'released';
-        if (existing.batchId) {
-          const b = memoryStore.enterprise.itemBatches.find((bat) => bat.id === existing.batchId);
-          if (b) {
-            b.reservedQty = Math.max(0, b.reservedQty - existing.qty);
-            if (client) await upsertItemBatchRel(client, b);
-          }
-        }
-        if (client) await upsertStockReservationRel(client, existing);
-      }
-
-      for (const line of doc.lines) {
-        const qtyToReserve = Math.max(0, line.qty + (line.freeQty || 0) - (line.fulfilledQty || 0));
-        if (!line.itemId || qtyToReserve <= 0) continue;
-        const res: StockReservation = {
-          id: crypto.randomUUID(),
-          businessId,
-          orderId: doc.id,
-          itemId: line.itemId,
-          warehouseId: line.batchId
-            ? (memoryStore.enterprise.itemBatches.find((b) => b.id === line.batchId)?.warehouseId || whId)
-            : whId,
-          batchId: line.batchId || null,
-          qty: qtyToReserve,
-          status: 'active',
-          createdAt: new Date().toISOString(),
-        };
-        if (res.batchId) {
-          const b = memoryStore.enterprise.itemBatches.find((bat) => bat.id === res.batchId);
-          if (b) {
-            b.reservedQty += qtyToReserve;
-            if (client) await upsertItemBatchRel(client, b);
-          }
-        }
-        memoryStore.enterprise.stockReservations.push(res);
-        createdReservations.push(res);
-        if (client) await upsertStockReservationRel(client, res);
-      }
-
-      recordAuditLog({ businessId, userId: user.id, action: 'STOCK_RESERVED', entity: 'sales_documents', entityId: doc.id, details: { docNo: doc.docNo, count: createdReservations.length }, client });
-    });
 
     return c.json({ reservations: createdReservations });
   }
@@ -409,8 +616,8 @@ salesOps.post(
         const doc = initialDoc;
         if (client) {
           const lockRes = await client.query(
-            `SELECT status, approval_status, lines, version FROM sales_documents WHERE id = $1 FOR UPDATE`,
-            [doc.id]
+            `SELECT status, approval_status, lines, version FROM sales_documents WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+            [doc.id, businessId]
           );
           if (lockRes.rowCount && lockRes.rows[0]) {
             const row = lockRes.rows[0];
@@ -436,7 +643,7 @@ salesOps.post(
         const isInterstate = partyState !== bizState;
 
         const invoiceLines: any[] = [];
-        const lineAdjustments: Array<{ lineIndex: number; sourceLineId: string; itemId: string; qtyBilled: number; freeQtyAllocated: number }> = [];
+        const lineAdjustments: Array<{ lineIndex: number; sourceLineId: string; invoiceLineId: string; itemId: string; qtyBilled: number; freeQtyAllocated: number }> = [];
         const consumedReqIndices = new Set<number>();
 
         doc.lines.forEach((line, idx) => {
@@ -445,11 +652,14 @@ salesOps.post(
 
           let billQty = remaining;
           if (requestedLines) {
+            // FA-03: Match strictly by sourceLineId/lineId when provided; only fall back to itemId if caller sent no line IDs
             let matchIdx = requestedLines.findIndex(
               (r, rIdx) => !consumedReqIndices.has(rIdx) && (r.sourceLineId === line.id || r.lineId === line.id)
             );
             if (matchIdx === -1) {
-              matchIdx = requestedLines.findIndex((r, rIdx) => !consumedReqIndices.has(rIdx) && r.itemId === line.itemId);
+              matchIdx = requestedLines.findIndex(
+                (r, rIdx) => !consumedReqIndices.has(rIdx) && !r.sourceLineId && !r.lineId && r.itemId === line.itemId
+              );
             }
             if (matchIdx !== -1) {
               consumedReqIndices.add(matchIdx);
@@ -466,12 +676,15 @@ salesOps.post(
             });
           }
 
-          // Proportional promo freeQty dispatch if order specifies freeQty
+          // RA-13: Track cumulative freeQtyFulfilled per line so partial dispatches never drop promo free units
           const totalOrderQty = Math.max(1, Number(line.qty || 1));
-          const alreadyBilledFraction = Number(line.fulfilledQty || 0) / totalOrderQty;
           const totalFree = Number(line.freeQty || 0);
-          const remainingFree = Math.max(0, Math.round(totalFree * (1 - alreadyBilledFraction)));
-          const freeQtyAllocated = billQty >= remaining ? remainingFree : Math.floor((totalFree * billQty) / totalOrderQty);
+          const alreadyFreeFulfilled = Number((line as any).freeQtyFulfilled || 0);
+          const remainingFree = Math.max(0, totalFree - alreadyFreeFulfilled);
+          const freeQtyAllocated =
+            billQty >= remaining
+              ? remainingFree
+              : Math.min(remainingFree, Math.floor((totalFree * billQty) / totalOrderQty));
 
           const discAmt = Math.round((billQty * line.rate * (line.discountPercent || 0)) / 100);
           const taxablePaise = Math.max(0, billQty * line.rate - discAmt);
@@ -480,8 +693,9 @@ salesOps.post(
             gstRate: line.gstRate || 0,
             isInterState: isInterstate,
           });
+          const invLineId = crypto.randomUUID();
           invoiceLines.push({
-            id: crypto.randomUUID(),
+            id: invLineId,
             sourceLineId: line.id,
             itemId: line.itemId,
             description: line.description,
@@ -501,6 +715,7 @@ salesOps.post(
           lineAdjustments.push({
             lineIndex: idx,
             sourceLineId: line.id,
+            invoiceLineId: invLineId,
             itemId: line.itemId || '',
             qtyBilled: billQty,
             freeQtyAllocated,
@@ -600,18 +815,58 @@ salesOps.post(
         }
 
         // Prevent double stock deduction when converting a Delivery Challan that already deducted stock
-        const stockAlreadyDeductedByChallan =
-          doc.docKind === 'delivery_challan' &&
-          memoryStore.stockMovements.some((m) => m.businessId === businessId && (m.documentId === doc.id || (m.reference || '').includes(doc.docNo)));
+        let stockAlreadyDeductedByChallan = false;
+        if (doc.docKind === 'delivery_challan') {
+          if (client) {
+            const mvChk = await client.query(
+              `SELECT 1 FROM stock_movements WHERE business_id = $1 AND (document_id = $2 OR reference LIKE $3) LIMIT 1`,
+              [businessId, doc.id, `%${doc.docNo}%`]
+            );
+            stockAlreadyDeductedByChallan = (mvChk.rowCount || 0) > 0;
+          } else {
+            stockAlreadyDeductedByChallan = memoryStore.stockMovements.some(
+              (m) => m.businessId === businessId && (m.documentId === doc.id || (m.reference || '').includes(doc.docNo))
+            );
+          }
+        }
 
         let cogsTotal = 0;
         const wh = memoryStore.warehouses.find((w) => w.id === newInv.warehouseId) || getOrCreateDefaultWarehouse(businessId);
         if (client) await upsertWarehouseRel(client, wh);
 
-        // ERP-009 & ERP-010: Validate item, warehouse, and allocated batch stock under locks before deducting
-        const activeOrderReservations = memoryStore.enterprise.stockReservations.filter(
-          (r) => r.orderId === doc.id && r.status === 'active'
-        );
+        // RA-06: Load ALL active reservations for this order directly from PostgreSQL under FOR UPDATE (never rely on capped memory)
+        let activeOrderReservations: StockReservation[];
+        if (client) {
+          const srRes = await client.query(
+            `SELECT id, business_id, order_id, source_line_id, item_id, warehouse_id, batch_id, qty, status, created_at
+             FROM stock_reservations
+             WHERE business_id = $1 AND order_id = $2 AND status = 'active'
+             ORDER BY id FOR UPDATE`,
+            [businessId, doc.id]
+          );
+          activeOrderReservations = srRes.rows.map((r: any) => ({
+            id: r.id,
+            businessId: r.business_id,
+            orderId: r.order_id,
+            sourceLineId: r.source_line_id || null,
+            itemId: r.item_id,
+            warehouseId: r.warehouse_id || null,
+            batchId: r.batch_id || null,
+            qty: Number(r.qty || 0),
+            status: r.status,
+            createdAt: r.created_at ? new Date(r.created_at).toISOString() : undefined,
+          }));
+          // Refresh memoryStore cache entries for loaded reservations
+          for (const ar of activeOrderReservations) {
+            const idx = memoryStore.enterprise.stockReservations.findIndex((x) => x.id === ar.id);
+            if (idx >= 0) memoryStore.enterprise.stockReservations[idx] = ar;
+            else memoryStore.enterprise.stockReservations.push(ar);
+          }
+        } else {
+          activeOrderReservations = memoryStore.enterprise.stockReservations.filter(
+            (r) => r.orderId === doc.id && r.status === 'active'
+          );
+        }
         if (!stockAlreadyDeductedByChallan) {
           const demandByItem = new Map<string, number>();
           for (const l of invoiceLines) {
@@ -651,18 +906,103 @@ salesOps.post(
                 );
               }
             }
-            for (const res of activeOrderReservations) {
-              if (!res.batchId) continue;
-              const adj = lineAdjustments.find((a) => a.itemId === res.itemId);
-              const billed = adj ? adj.qtyBilled + adj.freeQtyAllocated : 0;
-              if (billed <= 0) continue;
-              const batch = memoryStore.enterprise.itemBatches.find((b) => b.id === res.batchId && b.businessId === businessId);
-              if (batch && Number(batch.qty || 0) < billed) {
-                throw Object.assign(
-                  new Error(`Insufficient batch stock (${batch.batchNo}): available ${batch.qty}, requested ${billed}`),
-                  { status: 400, code: 'INSUFFICIENT_STOCK' }
+          }
+        }
+
+        // FA-03: Plan exact per-line reservation-to-batch consumption BEFORE deducting stock or inserting journals
+        const plannedBatchConsumptions: Array<{
+          res: StockReservation;
+          invoiceLineId: string;
+          takeQty: number;
+          warehouseId: string;
+        }> = [];
+        {
+          const remainingResQty = new Map<string, number>(
+            activeOrderReservations.map((r) => [r.id, Number(r.qty || 0)])
+          );
+          for (const adj of lineAdjustments) {
+            let need = Number(adj.qtyBilled || 0) + Number(adj.freeQtyAllocated || 0);
+            if (!adj.itemId || need <= 0) continue;
+            const srcLineObj = doc.lines[adj.lineIndex];
+            const requiredBatchId: string | null = srcLineObj?.batchId || null;
+            // Strict exact sourceLineId match first; legacy null-sourceLineId fallback only after exact match
+            // FINAL-04: If source line explicitly requires a batch, ONLY matching batchId reservations may satisfy it
+            const exactMatches = activeOrderReservations.filter(
+              (r) =>
+                r.sourceLineId &&
+                r.sourceLineId === adj.sourceLineId &&
+                (!requiredBatchId || r.batchId === requiredBatchId) &&
+                (remainingResQty.get(r.id) || 0) > 0
+            );
+            const fallbackMatches = exactMatches.length > 0
+              ? []
+              : activeOrderReservations.filter(
+                  (r) =>
+                    !r.sourceLineId &&
+                    r.itemId === adj.itemId &&
+                    (!requiredBatchId || r.batchId === requiredBatchId) &&
+                    (remainingResQty.get(r.id) || 0) > 0
                 );
+            for (const res of [...exactMatches, ...fallbackMatches]) {
+              if (need <= 0) break;
+              const availRes = remainingResQty.get(res.id) || 0;
+              const takeQty = Math.min(availRes, need);
+              if (takeQty <= 0) continue;
+              // ERP-F07: Validate batch-item & batch-warehouse agreement before planning consumption
+              if (res.batchId) {
+                const bat = memoryStore.enterprise.itemBatches.find((b) => b.id === res.batchId && b.businessId === businessId);
+                if (!bat) {
+                  throw Object.assign(new Error(`Reserved batch (${res.batchId}) not found.`), {
+                    status: 400,
+                    code: 'BATCH_NOT_FOUND',
+                  });
+                }
+                if (bat.itemId !== adj.itemId) {
+                  throw Object.assign(new Error(`Reserved batch (${bat.batchNo}) belongs to a different item.`), {
+                    status: 400,
+                    code: 'BATCH_MISMATCH',
+                  });
+                }
+                if (bat.warehouseId && bat.warehouseId !== wh.id) {
+                  throw Object.assign(new Error(`Reserved batch (${bat.batchNo}) belongs to a different warehouse than the invoice.`), {
+                    status: 400,
+                    code: 'BATCH_WAREHOUSE_MISMATCH',
+                  });
+                }
               }
+              remainingResQty.set(res.id, Number((availRes - takeQty).toFixed(4)));
+              need = Number((need - takeQty).toFixed(4));
+              plannedBatchConsumptions.push({
+                res,
+                invoiceLineId: adj.invoiceLineId,
+                takeQty,
+                warehouseId: wh.id,
+              });
+            }
+            // ERP-F07 + FINAL-04: If the source order line explicitly requires a batch, reject incomplete exact-batch allocation
+            if (requiredBatchId && need > 0.0001) {
+              throw Object.assign(
+                new Error(`Incomplete batch allocation for ${srcLineObj.description}: ${need} unit(s) lack an active reservation for designated batch ${requiredBatchId}.`),
+                { status: 400, code: 'INCOMPLETE_BATCH_ALLOCATION' }
+              );
+            }
+          }
+        }
+
+        // Validate cumulative physical batch demand across ALL planned consumptions before committing
+        if (!stockAlreadyDeductedByChallan && !body.allowNegativeStock && plannedBatchConsumptions.length > 0) {
+          const demandByBatch = new Map<string, number>();
+          for (const pc of plannedBatchConsumptions) {
+            if (!pc.res.batchId) continue;
+            demandByBatch.set(pc.res.batchId, Number(((demandByBatch.get(pc.res.batchId) || 0) + pc.takeQty).toFixed(4)));
+          }
+          for (const [batchId, needed] of demandByBatch.entries()) {
+            const batch = memoryStore.enterprise.itemBatches.find((b) => b.id === batchId && b.businessId === businessId);
+            if (batch && Number(batch.qty || 0) < needed) {
+              throw Object.assign(
+                new Error(`Insufficient batch stock (${batch.batchNo}): available ${batch.qty}, requested ${needed}`),
+                { status: 400, code: 'INSUFFICIENT_STOCK' }
+              );
             }
           }
         }
@@ -692,9 +1032,11 @@ salesOps.post(
                 itemId: item.id,
                 warehouseId: wh.id,
                 documentId: newInv.id,
+                documentLineId: l.id,
                 movementType: 'sale' as const,
                 qtyDelta: -dispatchQty,
                 unitCost,
+                totalCost: Math.round(unitCost * dispatchQty),
                 balanceAfter: item.stockQty,
                 movementDate: docDate,
                 reference: `Order Conversion ${doc.docNo} -> ${docNo}`,
@@ -730,32 +1072,58 @@ salesOps.post(
         }
 
         for (const adj of lineAdjustments) {
-          doc.lines[adj.lineIndex].fulfilledQty = Number((doc.lines[adj.lineIndex].fulfilledQty || 0) + adj.qtyBilled);
+          const srcLine: any = doc.lines[adj.lineIndex];
+          srcLine.fulfilledQty = Number((srcLine.fulfilledQty || 0) + adj.qtyBilled);
+          if (adj.freeQtyAllocated > 0) {
+            srcLine.freeQtyFulfilled = Number((srcLine.freeQtyFulfilled || 0) + adj.freeQtyAllocated);
+          }
         }
         const allDone = doc.lines.every((l) => (l.fulfilledQty || 0) >= l.qty);
         doc.status = allDone ? 'converted' : 'partially_converted';
         doc.version += 1;
         if (client) await upsertSalesDocRel(client, doc);
 
-        for (const res of memoryStore.enterprise.stockReservations.filter((r) => r.orderId === doc.id && r.status === 'active')) {
-          const adj = lineAdjustments.find((a) => a.itemId === res.itemId);
-          const billed = adj ? adj.qtyBilled + adj.freeQtyAllocated : 0;
-          if (billed > 0) {
-            const remaining = Number((res.qty - billed).toFixed(4));
-            if (remaining > 0 && !allDone) {
-              res.qty = remaining;
-            } else {
-              res.status = 'fulfilled';
-            }
-            if (res.batchId) {
-              const b = memoryStore.enterprise.itemBatches.find((bat) => bat.id === res.batchId);
-              if (b) {
-                b.reservedQty = Math.max(0, b.reservedQty - billed);
-                b.qty = Math.max(0, b.qty - billed);
-                if (client) await upsertItemBatchRel(client, b);
+        // FA-03 + Section 6: Deduct exact planned batches without silent clamping & persist document_line_id
+        const touchedResIds = new Set<string>();
+        for (const pc of plannedBatchConsumptions) {
+          const { res, takeQty, invoiceLineId, warehouseId } = pc;
+          const remaining = Number((res.qty - takeQty).toFixed(4));
+          if (remaining > 0 && !allDone) {
+            res.qty = remaining;
+          } else {
+            res.status = 'fulfilled';
+          }
+          touchedResIds.add(res.id);
+          if (res.batchId) {
+            const b = memoryStore.enterprise.itemBatches.find((bat) => bat.id === res.batchId);
+            if (b) {
+              if (!body.allowNegativeStock && Number(b.qty || 0) < takeQty) {
+                throw Object.assign(
+                  new Error(`Insufficient batch stock (${b.batchNo}): available ${b.qty}, requested ${takeQty}`),
+                  { status: 400, code: 'INSUFFICIENT_STOCK' }
+                );
+              }
+              b.reservedQty = Math.max(0, Number((b.reservedQty - takeQty).toFixed(4)));
+              b.qty = Number((Number(b.qty || 0) - takeQty).toFixed(4));
+              if (client) {
+                await upsertItemBatchRel(client, b);
+                await insertDocumentBatchAllocationRel(client, {
+                  businessId,
+                  documentId: newInv.id,
+                  documentLineId: invoiceLineId,
+                  itemId: res.itemId,
+                  warehouseId,
+                  batchId: res.batchId,
+                  qty: takeQty,
+                });
               }
             }
-            if (client) await upsertStockReservationRel(client, res);
+          }
+        }
+        if (client) {
+          for (const resId of touchedResIds) {
+            const r = activeOrderReservations.find((x) => x.id === resId);
+            if (r) await upsertStockReservationRel(client, r);
           }
         }
 

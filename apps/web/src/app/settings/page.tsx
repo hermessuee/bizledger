@@ -179,7 +179,12 @@ export default function SettingsPage() {
       setBackupBusy(true);
       const text = await file.text();
       const payload = JSON.parse(text);
-      const res = await api.post('/api/v1/backup/restore', payload);
+      const dryRes = await api.post('/api/v1/backup/restore?dryRun=true', { ...payload, dryRun: true });
+      const res = await api.post('/api/v1/backup/restore', {
+        ...payload,
+        dryRun: false,
+        expectedRevision: dryRes.currentRevision,
+      });
       setMessage(
         `Backup restored: ${res.restored?.parties || 0} parties, ${res.restored?.items || 0} items, ${res.restored?.documents || 0} documents.`
       );
