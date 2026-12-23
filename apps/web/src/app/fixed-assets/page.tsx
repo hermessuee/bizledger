@@ -32,6 +32,7 @@ export default function FixedAssetsFinancePage() {
   const [ccCode, setCcCode] = useState('');
   const [ccName, setCcName] = useState('');
 
+  const [expDate, setExpDate] = useState(new Date().toISOString().split('T')[0]);
   const [expCat, setExpCat] = useState('Travel');
   const [expDesc, setExpDesc] = useState('');
   const [expAmt, setExpAmt] = useState('');
@@ -138,8 +139,14 @@ export default function FixedAssetsFinancePage() {
   const addClaim = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await api.post('/api/v1/finance-gst/expense-claims', { category: expCat, description: expDesc, amount: Math.round(Number(expAmt) * 100) });
+      await api.post('/api/v1/finance-gst/expense-claims', {
+        claimDate: expDate,
+        category: expCat,
+        description: expDesc,
+        amount: Math.round(Number(expAmt) * 100),
+      });
       setExpDesc(''); setExpAmt('');
+      setMsg({ type: 'ok', text: `Expense claim submitted for ${expDate}.` });
       await loadAll();
     } catch (e: any) { setMsg({ type: 'err', text: e?.message || 'Failed' }); }
   };
@@ -267,7 +274,8 @@ export default function FixedAssetsFinancePage() {
 
         {tab === 'expenses' && (
           <div className="space-y-4">
-            <form onSubmit={addClaim} className="bg-white p-4 rounded-xl border border-slate-200 flex flex-wrap gap-3">
+            <form onSubmit={addClaim} className="bg-white p-4 rounded-xl border border-slate-200 flex flex-wrap gap-3 items-center">
+              <input type="date" value={expDate} onChange={(e) => setExpDate(e.target.value)} className="border border-slate-300 rounded-lg px-3 py-2 text-sm" title="Expense Date" required />
               <input value={expCat} onChange={(e) => setExpCat(e.target.value)} placeholder="Category" className="border border-slate-300 rounded-lg px-3 py-2 text-sm" required />
               <input value={expDesc} onChange={(e) => setExpDesc(e.target.value)} placeholder="Description" className="border border-slate-300 rounded-lg px-3 py-2 text-sm flex-1" required />
               <input type="number" step="0.01" value={expAmt} onChange={(e) => setExpAmt(e.target.value)} placeholder="Amount (Rs)" className="border border-slate-300 rounded-lg px-3 py-2 text-sm w-32" required />

@@ -530,12 +530,21 @@ financeGst.post('/expense-claims', requirePermission('fixed_assets', 'create'), 
   const amount = Number(body.amount || 0);
   if (amount <= 0) return c.json({ error: { code: 'INVALID_AMOUNT', message: 'Amount must be > 0' } }, 400);
 
+  const todayIso = new Date().toISOString().split('T')[0];
+  const claimDate = typeof body.claimDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.claimDate.trim())
+    ? body.claimDate.trim()
+    : todayIso;
+  const lockedOnSubmit = memoryStore.isDateLocked(businessId, claimDate);
+  if (lockedOnSubmit) {
+    return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedOnSubmit}.` } }, 403);
+  }
+
   const claim: ExpenseClaim = {
     id: crypto.randomUUID(),
     businessId,
     branchId,
     userId: body.userId || user.id,
-    claimDate: body.claimDate || new Date().toISOString().split('T')[0],
+    claimDate,
     category: body.category || 'Travel',
     description: body.description || 'Field Expense Claim',
     amount,
@@ -567,8 +576,11 @@ financeGst.post('/expense-claims/:id/approve', requireAnyPermission([['fixed_ass
   if (claim.userId === user.id && user.role !== 'super_admin' && user.role !== 'owner') {
     return c.json({ error: { code: 'SELF_APPROVAL_BLOCKED', message: 'Cannot approve your own expense claim' } }, 403);
   }
-  const approvalDate = new Date().toISOString().split('T')[0];
-  const lockedUntil = memoryStore.isDateLocked(businessId, approvalDate);
+  const postingDate =
+    typeof claim.claimDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(claim.claimDate)
+      ? claim.claimDate
+      : new Date().toISOString().split('T')[0];
+  const lockedUntil = memoryStore.isDateLocked(businessId, postingDate);
   if (lockedUntil) {
     return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
   }
@@ -588,7 +600,7 @@ financeGst.post('/expense-claims/:id/approve', requireAnyPermission([['fixed_ass
     const bankAcc = await ensureSystemAccount(businessId, '1020', 'Primary Bank Current A/c', 'asset', client);
     const je = memoryStore.createJournalEntry({
       businessId,
-      entryDate: new Date().toISOString().split('T')[0],
+      entryDate: postingDate,
       narration: `Expense Reimbursement (${claim.category}): ${claim.description}`,
       sourceType: 'expense_claim',
       sourceId: claim.id,
