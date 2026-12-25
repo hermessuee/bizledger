@@ -2005,3 +2005,131 @@ export function generatePayslipPdf(params: {
 
   doc.save(`Payslip_${employee.empCode}_${periodYm}.pdf`);
 }
+
+// ---------------------------------------------------------------------------
+// REVERSALS & VOIDED RECORDS PDF EXPORT
+// ---------------------------------------------------------------------------
+export interface ReversalsPdfData {
+  business: {
+    name: string;
+    gstin?: string;
+    address?: string;
+    stateCode?: string;
+  };
+  filters: {
+    fromDate?: string | null;
+    toDate?: string | null;
+  };
+  summary: {
+    totalReversedCount: number;
+    totalReversedAmount: number;
+    crossPeriodCount: number;
+  };
+  rows: Array<{
+    origDate: string;
+    revDate: string;
+    voucherNo: string;
+    origEntryNo: string;
+    revEntryNo: string;
+    sourceType: string;
+    partyName: string;
+    accountSummary: string;
+    totalAmount: number;
+    revNarration: string;
+    isCrossPeriod?: boolean;
+  }>;
+}
+
+export function downloadReversalsPdf(data: ReversalsPdfData) {
+  const doc = new jsPDF({ unit: 'pt', format: 'a4', orientation: 'landscape' });
+  const { business, filters, summary, rows } = data;
+
+  doc.setFillColor(15, 23, 42);
+  doc.rect(0, 0, 842, 68, 'F');
+
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(16);
+  doc.setFont('helvetica', 'bold');
+  doc.text((business.name || 'DISTRIBUTOR FIRM').toUpperCase(), 25, 28);
+
+  doc.setFontSize(8.5);
+  doc.setFont('helvetica', 'normal');
+  doc.setTextColor(226, 232, 240);
+  const bizInfo = `GSTIN: ${business.gstin || 'Unregistered'} | State: ${business.stateCode || '32'} - Kerala | Address: ${business.address || 'Kerala'}`;
+  doc.text(bizInfo.substring(0, 105), 25, 45);
+
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(13);
+  doc.setFont('helvetica', 'bold');
+  doc.text('REVERSALS & VOIDED RECORDS REGISTER', 500, 28);
+
+  doc.setFontSize(8.5);
+  doc.setFont('helvetica', 'normal');
+  doc.setTextColor(226, 232, 240);
+  const todayStr = new Date().toLocaleDateString('en-GB');
+  doc.text(`Period: ${filters.fromDate || 'All Time'} to ${filters.toDate || 'Present'} | Count: ${summary.totalReversedCount}`, 500, 45);
+
+  const cardY = 76;
+  const cardH = 44;
+
+  const drawCard = (x: number, w: number, accent: [number, number, number], label: string, val: string, valColor: [number, number, number]) => {
+    doc.setFillColor(255, 255, 255);
+    doc.setDrawColor(203, 213, 225);
+    doc.setLineWidth(1);
+    doc.roundedRect(x, cardY, w, cardH, 3, 3, 'FD');
+    doc.setFillColor(...accent);
+    doc.rect(x, cardY, w, 3, 'F');
+    doc.setTextColor(71, 85, 105);
+    doc.setFontSize(7.5);
+    doc.setFont('helvetica', 'bold');
+    doc.text(label, x + 10, cardY + 16);
+    doc.setTextColor(...valColor);
+    doc.setFontSize(12);
+    doc.text(val, x + 10, cardY + 34);
+  };
+
+  drawCard(25, 255, [220, 38, 38], 'TOTAL REVERSED ENTRIES', String(summary.totalReversedCount), [185, 28, 28]);
+  drawCard(293, 255, [217, 119, 6], 'TOTAL REVERSED AMOUNT', `Rs. ${formatPaise(summary.totalReversedAmount)}`, [180, 83, 9]);
+  drawCard(561, 256, [71, 85, 105], 'CROSS-PERIOD REVERSALS', String(summary.crossPeriodCount), [15, 23, 42]);
+
+  const body = rows.map((r, idx) => [
+    idx + 1,
+    r.origDate,
+    r.revDate,
+    r.voucherNo,
+    r.sourceType,
+    r.partyName || '-',
+    r.accountSummary || '-',
+    formatPaise(r.totalAmount),
+    r.revNarration || '-',
+  ]);
+
+  autoTable(doc, {
+    startY: cardY + cardH + 12,
+    head: [['#', 'Orig Date', 'Rev Date', 'Voucher / Doc #', 'Type', 'Party', 'Accounts', 'Amount (Rs)', 'Reversal Narration']],
+    body: body.length > 0 ? body : [['-', '-', '-', '-', '-', '-', 'No reversed or voided records found', '0.00', '-']],
+    theme: 'grid',
+    styles: { fontSize: 7, cellPadding: 3, textColor: [15, 23, 42], lineColor: [203, 213, 225], lineWidth: 0.5, overflow: 'linebreak', valign: 'middle' },
+    headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255], fontStyle: 'bold', fontSize: 7.5 },
+    columnStyles: {
+      0: { cellWidth: 22, halign: 'center' },
+      1: { cellWidth: 54, halign: 'center' },
+      2: { cellWidth: 54, halign: 'center' },
+      3: { cellWidth: 78, halign: 'left' },
+      4: { cellWidth: 70, halign: 'left' },
+      5: { cellWidth: 92, halign: 'left' },
+      6: { cellWidth: 148, halign: 'left' },
+      7: { cellWidth: 74, halign: 'right', fontStyle: 'bold' },
+      8: { cellWidth: 200, halign: 'left' },
+    },
+    foot: [[
+      { content: `TOTAL REVERSED (${summary.totalReversedCount} entries)`, colSpan: 7, styles: { halign: 'right', fontStyle: 'bold', fillColor: [241, 245, 249] } },
+      { content: `Rs. ${formatPaise(summary.totalReversedAmount)}`, styles: { halign: 'right', fontStyle: 'bold', textColor: [185, 28, 28], fillColor: [241, 245, 249] } },
+      { content: '', styles: { fillColor: [241, 245, 249] } },
+    ]],
+    margin: { left: 25, right: 25 },
+  });
+
+  const safeBiz = (business.name || 'Distributor').replace(/[^a-zA-Z0-9]/g, '_');
+  doc.save(`Reversals_Audit_Report_${safeBiz}_${todayStr.replace(/\//g, '')}.pdf`);
+}

@@ -151,8 +151,29 @@ reports.get('/profit-loss', requirePermission('reports', 'view'), async (c) => {
   const branchScope = getReportBranchScope(c);
   const fromDate = c.req.query('fromDate') || '';
   const toDate = c.req.query('toDate') || '';
+  const includeReversals = c.req.query('includeReversals') === 'true';
 
   await memoryStore.syncIfNeeded();
+
+  // Build set of matched (original, reversal) journal pairs whose BOTH entries fall within
+  // the selected date range. Excluding both sides preserves exact P&L totals (orig + rev = 0)
+  // while keeping reversed/voided noise out of P&L reports.
+  const excludedReversalPairIds = new Set<string>();
+  if (!includeReversals) {
+    const jeById = new Map(memoryStore.journalEntries.map((j) => [j.id, j]));
+    for (const entry of memoryStore.journalEntries) {
+      if (entry.isVoid || !entry.reversalOf) continue;
+      if (!isAll && entry.businessId !== targetBizId) continue;
+      const orig = jeById.get(entry.reversalOf);
+      if (!orig || orig.isVoid || orig.businessId !== entry.businessId) continue;
+      const origInRange = (!fromDate || orig.entryDate >= fromDate) && (!toDate || orig.entryDate <= toDate);
+      const revInRange = (!fromDate || entry.entryDate >= fromDate) && (!toDate || entry.entryDate <= toDate);
+      if (origInRange && revInRange) {
+        excludedReversalPairIds.add(orig.id);
+        excludedReversalPairIds.add(entry.id);
+      }
+    }
+  }
 
   const accounts = isAll ? memoryStore.accounts : memoryStore.accounts.filter((a) => a.businessId === targetBizId);
   const acctById = new Map(accounts.map((a) => [a.id, a]));
@@ -207,6 +228,7 @@ reports.get('/profit-loss', requirePermission('reports', 'view'), async (c) => {
 
   for (const entry of memoryStore.journalEntries) {
     if (entry.isVoid) continue;
+    if (excludedReversalPairIds.has(entry.id)) continue;
     if (!isAll && entry.businessId !== targetBizId) continue;
     if (fromDate && entry.entryDate < fromDate) continue;
     if (toDate && entry.entryDate > toDate) continue;
@@ -1208,6 +1230,115 @@ reports.get('/party-statement/:partyId', requirePermission('reports', 'view'), (
     totalDebit,
     totalCredit,
     closingBalance: runningBalance,
+    rows,
+  });
+});
+
+// GET /reports/reversals - Dedicated Audit Register of Reversed & Voided Records
+reports.get('/reversals', requirePermission('reports', 'view'), async (c) => {
+  const businessId = c.get('businessId');
+  const user = c.get('user');
+  const isSuperAdmin = user.role === 'super_admin';
+  const queryBiz = c.req.query('businessId');
+  const targetBizId = isSuperAdmin && queryBiz ? queryBiz : businessId;
+  const isAll = isSuperAdmin && (!targetBizId || targetBizId === 'all' || targetBizId === '00000000-0000-0000-0000-000000000000');
+  const branchScope = getReportBranchScope(c);
+  const fromDate = c.req.query('fromDate') || '';
+  const toDate = c.req.query('toDate') || '';
+
+  await memoryStore.syncIfNeeded();
+
+  const acctById = new Map(memoryStore.accounts.map((a) => [a.id, a]));
+  const partyById = new Map(memoryStore.parties.map((p) => [p.id, p]));
+  const docById = new Map(memoryStore.documents.map((d) => [d.id, d]));
+  const jeById = new Map(memoryStore.journalEntries.map((j) => [j.id, j]));
+
+  const labelForSource = (st?: string | null): string => {
+    switch (st) {
+      case 'sales_invoice': return 'Sales Invoice';
+      case 'purchase_bill': return 'Purchase Bill';
+      case 'credit_note': return 'Credit Note';
+      case 'debit_note': return 'Debit Note';
+      case 'expense_claim': return 'Expense Claim';
+      case 'payment': return 'Payment / Receipt';
+      case 'cheque': return 'Cheque / PDC';
+      case 'landed_cost': return 'Landed Cost';
+      case 'landed_cost_reversal': return 'Landed Cost Reversal';
+      case 'grn_reversal': return 'GRN Reversal';
+      case 'manual': return 'Journal Entry';
+      default: return st ? st.replace(/_/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase()) : 'Journal Entry';
+    }
+  };
+
+  const rows: any[] = [];
+  const seenRevIds = new Set<string>();
+
+  for (const rev of memoryStore.journalEntries) {
+    if (!rev.reversalOf || seenRevIds.has(rev.id)) continue;
+    if (!isAll && rev.businessId !== targetBizId) continue;
+    const orig = jeById.get(rev.reversalOf);
+    if (!orig) continue;
+    if (getJournalBranchRatio(rev, branchScope) <= 0 && getJournalBranchRatio(orig, branchScope) <= 0) continue;
+
+    // Filter by reversal date or original date falling inside the requested range
+    if (fromDate || toDate) {
+      const revMatch = (!fromDate || rev.entryDate >= fromDate) && (!toDate || rev.entryDate <= toDate);
+      const origMatch = (!fromDate || orig.entryDate >= fromDate) && (!toDate || orig.entryDate <= toDate);
+      if (!revMatch && !origMatch) continue;
+    }
+
+    seenRevIds.add(rev.id);
+    const linkedDoc = orig.sourceId ? docById.get(orig.sourceId) : undefined;
+    const voucherNo = linkedDoc?.docNo || orig.entryNo || rev.entryNo || '-';
+
+    let partyName = '-';
+    if (linkedDoc?.partyId) {
+      partyName = partyById.get(linkedDoc.partyId)?.name || '-';
+    } else {
+      const partyLine = (orig.lines || []).find((l: any) => l.partyId);
+      if (partyLine?.partyId) partyName = partyById.get(partyLine.partyId)?.name || '-';
+    }
+
+    const totalAmount = (orig.lines || []).reduce((s: number, l: any) => s + Number(l.debit || 0), 0);
+    const acctNames = Array.from(
+      new Set(
+        (orig.lines || [])
+          .map((l: any) => acctById.get(l.accountId))
+          .filter(Boolean)
+          .map((a: any) => `${a.code} - ${a.name}`)
+      )
+    );
+    const isCrossPeriod = orig.entryDate.slice(0, 7) !== rev.entryDate.slice(0, 7);
+
+    rows.push({
+      id: rev.id,
+      origEntryId: orig.id,
+      origEntryNo: orig.entryNo,
+      origDate: orig.entryDate,
+      revEntryNo: rev.entryNo,
+      revDate: rev.entryDate,
+      voucherNo,
+      sourceType: labelForSource(orig.sourceType || rev.sourceType),
+      partyName,
+      accountSummary: acctNames.join(', ') || '-',
+      totalAmount,
+      origNarration: orig.narration || '-',
+      revNarration: rev.narration || '-',
+      isCrossPeriod,
+    });
+  }
+
+  rows.sort((a, b) => b.revDate.localeCompare(a.revDate) || b.origDate.localeCompare(a.origDate) || a.voucherNo.localeCompare(b.voucherNo));
+
+  const totalReversedAmount = rows.reduce((s, r) => s + Number(r.totalAmount || 0), 0);
+  const crossPeriodCount = rows.filter((r) => r.isCrossPeriod).length;
+
+  return c.json({
+    fromDate: fromDate || null,
+    toDate: toDate || null,
+    totalReversedCount: rows.length,
+    totalReversedAmount,
+    crossPeriodCount,
     rows,
   });
 });

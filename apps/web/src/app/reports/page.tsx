@@ -12,6 +12,7 @@ import {
   downloadBalanceSheetPdf,
   downloadGstReportPdf,
   downloadPsrPdf,
+  downloadReversalsPdf,
 } from '@/lib/pdf';
 import * as XLSX from 'xlsx';
 import {
@@ -39,13 +40,14 @@ import {
   Clock,
   Boxes,
   UserCheck,
+  RotateCcw,
 } from 'lucide-react';
 
 export default function ReportsPage() {
   const { business, user } = useAuth();
   const isSuperAdmin = user?.role === 'super_admin';
 
-  const [activeTab, setActiveTab] = useState<'detailed' | 'psr' | 'pnl' | 'tb' | 'bs' | 'gst' | 'cashflow' | 'ageing' | 'stockval' | 'partystmt'>('detailed');
+  const [activeTab, setActiveTab] = useState<'detailed' | 'psr' | 'pnl' | 'tb' | 'bs' | 'gst' | 'cashflow' | 'ageing' | 'stockval' | 'partystmt' | 'reversals'>('detailed');
   const [tbData, setTbData] = useState<any>(null);
   const [pnlData, setPnlData] = useState<any>(null);
   const [bsData, setBsData] = useState<any>(null);
@@ -69,6 +71,146 @@ export default function ReportsPage() {
   const [businessesList, setBusinessesList] = useState<any[]>([]);
   const [pnlFilters, setPnlFilters] = useState({ fromDate: '', toDate: '', type: 'all' });
   const [loadingPnl, setLoadingPnl] = useState(false);
+  const [reversalsFilters, setReversalsFilters] = useState({ fromDate: '', toDate: '' });
+  const [reversalsData, setReversalsData] = useState<any>(null);
+  const [loadingReversals, setLoadingReversals] = useState(false);
+
+  const fetchReversalsReport = async (override?: { fromDate?: string; toDate?: string; businessId?: string }) => {
+    setLoadingReversals(true);
+    try {
+      const fFrom = override?.fromDate !== undefined ? override.fromDate : reversalsFilters.fromDate;
+      const fTo = override?.toDate !== undefined ? override.toDate : reversalsFilters.toDate;
+      const fBiz = override?.businessId !== undefined ? override.businessId : detailedFilters.businessId;
+      const params = new URLSearchParams();
+      if (fFrom) params.set('fromDate', fFrom);
+      if (fTo) params.set('toDate', fTo);
+      if (fBiz && fBiz !== 'all') params.set('businessId', fBiz);
+      const qs = params.toString();
+      const res = await api.get(`/api/v1/reports/reversals${qs ? `?${qs}` : ''}`);
+      setReversalsData(res);
+    } catch (err) {
+      console.error('Failed to load reversals report:', err);
+    } finally {
+      setLoadingReversals(false);
+    }
+  };
+
+  const handleExportReversalsPdf = () => {
+    if (!reversalsData) return;
+    const dist = detailedData?.distributor || business;
+    downloadReversalsPdf({
+      business: {
+        name: dist?.name || business?.name || 'Distributor Firm',
+        gstin: dist?.gstin?.trim() || business?.gstin?.trim() || 'Unregistered',
+        address: dist?.address || business?.address || 'Kerala',
+        stateCode: dist?.stateCode || business?.stateCode || '32',
+      },
+      filters: { fromDate: reversalsData.fromDate, toDate: reversalsData.toDate },
+      summary: {
+        totalReversedCount: reversalsData.totalReversedCount || 0,
+        totalReversedAmount: reversalsData.totalReversedAmount || 0,
+        crossPeriodCount: reversalsData.crossPeriodCount || 0,
+      },
+      rows: reversalsData.rows || [],
+    });
+  };
+
+  const handleExportReversalsExcel = async () => {
+    if (!reversalsData) return;
+    const dist = detailedData?.distributor || business;
+    const ExcelJSModule = await import('exceljs');
+    const ExcelJS = ExcelJSModule.default || ExcelJSModule;
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Reversals & Voided', { views: [{ showGridLines: true }] });
+    const thinBorder = {
+      top: { style: 'thin' as const, color: { argb: 'FF94A3B8' } },
+      left: { style: 'thin' as const, color: { argb: 'FF94A3B8' } },
+      bottom: { style: 'thin' as const, color: { argb: 'FF94A3B8' } },
+      right: { style: 'thin' as const, color: { argb: 'FF94A3B8' } },
+    };
+    ws.columns = [
+      { width: 7 }, { width: 13 }, { width: 13 }, { width: 20 }, { width: 17 },
+      { width: 24 }, { width: 32 }, { width: 16 }, { width: 40 },
+    ];
+    const distName = (dist?.name || business?.name || 'DISTRIBUTOR FIRM').toUpperCase();
+    const gstin = dist?.gstin?.trim() || business?.gstin?.trim() || 'Unregistered';
+    const state = `${dist?.stateCode || business?.stateCode || '32'} - Kerala`;
+    const addr = dist?.address || business?.address || 'Kerala';
+    ws.mergeCells('A1:I1');
+    const r1 = ws.getRow(1); r1.height = 26; ws.getCell('A1').value = distName;
+    for (let c = 1; c <= 9; c++) {
+      const cell = r1.getCell(c);
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFB83B2F' } };
+      cell.font = { name: 'Calibri', size: 14, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.alignment = { horizontal: 'center', vertical: 'middle' };
+      cell.border = thinBorder;
+    }
+    const subRows = [
+      `GSTIN: ${gstin} | State: ${state} | Address: ${addr}`,
+      'REVERSALS & VOIDED RECORDS AUDIT REGISTER',
+      `Period: ${reversalsData.fromDate || 'All Time'} to ${reversalsData.toDate || 'Present'} | Total Reversed: ${reversalsData.totalReversedCount || 0} | Amount: Rs. ${formatPaise(reversalsData.totalReversedAmount || 0)}`,
+    ];
+    subRows.forEach((txt, idx) => {
+      const r = idx + 2;
+      ws.mergeCells(`A${r}:I${r}`);
+      const row = ws.getRow(r); row.height = 20; ws.getCell(`A${r}`).value = txt;
+      for (let c = 1; c <= 9; c++) {
+        const cell = row.getCell(c);
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF3B6E9F' } };
+        cell.font = { name: 'Calibri', size: 10, bold: idx === 1, color: { argb: 'FFFFFFFF' } };
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        cell.border = thinBorder;
+      }
+    });
+    const headers = ['Sl No', 'Orig Date', 'Rev Date', 'Voucher / Doc #', 'Type', 'Party', 'Accounts', 'Amount (INR)', 'Reversal Narration'];
+    const hr = ws.getRow(6); hr.height = 24;
+    headers.forEach((h, i) => {
+      const cell = hr.getCell(i + 1);
+      cell.value = h;
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+      cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.alignment = { horizontal: i === 7 ? 'right' : i <= 2 ? 'center' : 'left', vertical: 'middle' };
+      cell.border = thinBorder;
+    });
+    const rows: any[] = reversalsData.rows || [];
+    let rIdx = 7;
+    rows.forEach((r, idx) => {
+      const row = ws.getRow(rIdx);
+      const vals = [idx + 1, r.origDate, r.revDate, r.voucherNo, r.sourceType, r.partyName || '-', r.accountSummary || '-', Number(r.totalAmount || 0) / 100, r.revNarration || '-'];
+      vals.forEach((v, i) => {
+        const cell = row.getCell(i + 1);
+        cell.value = v;
+        if (i === 7) cell.numFmt = '#,##0.00';
+        cell.font = { name: 'Calibri', size: 9.5, bold: i === 7, color: { argb: i === 7 ? 'FFB91C1C' : 'FF0F172A' } };
+        cell.alignment = { horizontal: i === 7 ? 'right' : i <= 2 ? 'center' : 'left', vertical: 'middle', wrapText: i === 6 || i === 8 };
+        cell.border = thinBorder;
+      });
+      rIdx++;
+    });
+    const tr = ws.getRow(rIdx); tr.height = 22;
+    ws.mergeCells(`A${rIdx}:G${rIdx}`);
+    tr.getCell(1).value = `TOTAL REVERSED (${rows.length} entries)`;
+    tr.getCell(8).value = Number(reversalsData.totalReversedAmount || 0) / 100;
+    for (let c = 1; c <= 9; c++) {
+      const cell = tr.getCell(c);
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+      cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: c === 8 ? 'FFB91C1C' : 'FF0F172A' } };
+      if (c === 8) cell.numFmt = '#,##0.00';
+      cell.alignment = { horizontal: 'right', vertical: 'middle' };
+      cell.border = thinBorder;
+    }
+    const buffer = await wb.xlsx.writeBuffer();
+    const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const safeDist = (dist?.name || 'Distributor').replace(/[^a-zA-Z0-9]/g, '_');
+    link.setAttribute('href', url);
+    link.setAttribute('download', `Reversals_Audit_Report_${safeDist}.xlsx`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
 
   const fetchPnlReport = async (override?: { fromDate?: string; toDate?: string }) => {
     setLoadingPnl(true);
@@ -271,6 +413,7 @@ export default function ReportsPage() {
     fetchAgeingReport();
     fetchStockValuationReport();
     fetchPartiesForStatement();
+    fetchReversalsReport();
   }, []);
 
   // Update businessId filter when active business in context changes
@@ -282,6 +425,7 @@ export default function ReportsPage() {
       fetchCashFlowReport({ businessId: business.id });
       fetchAgeingReport({ businessId: business.id });
       fetchStockValuationReport({ businessId: business.id });
+      fetchReversalsReport({ businessId: business.id });
     }
   }, [business?.id]);
 
@@ -2264,6 +2408,25 @@ export default function ReportsPage() {
               </>
             )}
 
+            {activeTab === 'reversals' && (
+              <>
+                <button
+                  onClick={handleExportReversalsExcel}
+                  className="inline-flex items-center px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs transition"
+                >
+                  <FileSpreadsheet className="w-4 h-4 mr-1.5" />
+                  <span>Export Reversals (.xlsx)</span>
+                </button>
+                <button
+                  onClick={handleExportReversalsPdf}
+                  className="inline-flex items-center px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold shadow-xs transition"
+                >
+                  <FileText className="w-4 h-4 mr-1.5" />
+                  <span>Export to PDF</span>
+                </button>
+              </>
+            )}
+
             {activeTab === 'cashflow' && (
               <button
                 onClick={handleExportCashFlowExcel}
@@ -2407,6 +2570,16 @@ export default function ReportsPage() {
           >
             <UserCheck className="w-4 h-4" />
             <span>Party Statement</span>
+          </button>
+          <button
+            onClick={() => { setActiveTab('reversals'); fetchReversalsReport(); }}
+            className={`pb-3 transition flex items-center space-x-2 whitespace-nowrap ${activeTab === 'reversals'
+              ? 'border-b-2 border-red-600 text-red-600 font-bold'
+              : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+          >
+            <RotateCcw className="w-4 h-4" />
+            <span>Reversals & Voided</span>
           </button>
         </div>
 
@@ -4091,6 +4264,124 @@ export default function ReportsPage() {
                 </div>
               </>
             )}
+          </div>
+        )}
+        {/* Tab: Reversals & Voided Records Audit Register */}
+        {activeTab === 'reversals' && (
+          <div className="space-y-5">
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                    <RotateCcw className="w-4 h-4 text-red-600" />
+                    Reversals & Voided Records
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Matched voided & reversed journal pairs excluded from Profit & Loss for clean reporting (audit trail remains intact in GL).
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <input
+                    type="date"
+                    value={reversalsFilters.fromDate}
+                    onChange={(e) => setReversalsFilters((p) => ({ ...p, fromDate: e.target.value }))}
+                    className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
+                    title="From Date"
+                  />
+                  <span className="text-slate-400">to</span>
+                  <input
+                    type="date"
+                    value={reversalsFilters.toDate}
+                    onChange={(e) => setReversalsFilters((p) => ({ ...p, toDate: e.target.value }))}
+                    className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
+                    title="To Date"
+                  />
+                  <button
+                    onClick={() => fetchReversalsReport()}
+                    disabled={loadingReversals}
+                    className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-semibold disabled:opacity-50"
+                  >
+                    {loadingReversals ? 'Loading...' : 'Apply'}
+                  </button>
+                  {(reversalsFilters.fromDate || reversalsFilters.toDate) && (
+                    <button
+                      onClick={() => {
+                        setReversalsFilters({ fromDate: '', toDate: '' });
+                        fetchReversalsReport({ fromDate: '', toDate: '' });
+                      }}
+                      className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg font-semibold text-slate-600 hover:bg-slate-50"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="p-4 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900">
+                  <div className="text-[11px] font-bold uppercase text-red-600">Total Reversed Records</div>
+                  <div className="text-2xl font-extrabold text-red-700 dark:text-red-300 mt-1">{reversalsData?.totalReversedCount || 0}</div>
+                </div>
+                <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900">
+                  <div className="text-[11px] font-bold uppercase text-amber-700">Total Reversed Value</div>
+                  <div className="text-2xl font-extrabold text-amber-800 dark:text-amber-300 mt-1">₹ {formatPaise(reversalsData?.totalReversedAmount || 0)}</div>
+                </div>
+                <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+                  <div className="text-[11px] font-bold uppercase text-slate-600 dark:text-slate-300">Cross-Period Reversals</div>
+                  <div className="text-2xl font-extrabold text-slate-800 dark:text-slate-100 mt-1">{reversalsData?.crossPeriodCount || 0}</div>
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-900 text-white uppercase font-semibold">
+                    <tr>
+                      <th className="py-2.5 px-3 text-center">#</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">Orig Date</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">Rev Date</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">Voucher / Doc #</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">Type</th>
+                      <th className="py-2.5 px-3">Party</th>
+                      <th className="py-2.5 px-3">Accounts</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Amount (₹)</th>
+                      <th className="py-2.5 px-3">Reversal Narration</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {(!reversalsData?.rows || reversalsData.rows.length === 0) ? (
+                      <tr>
+                        <td colSpan={9} className="py-8 text-center text-slate-400">
+                          No reversed or voided records found for the selected period.
+                        </td>
+                      </tr>
+                    ) : (
+                      reversalsData.rows.map((r: any, idx: number) => (
+                        <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                          <td className="py-2 px-3 text-center text-slate-400">{idx + 1}</td>
+                          <td className="py-2 px-3 whitespace-nowrap font-mono">{r.origDate}</td>
+                          <td className="py-2 px-3 whitespace-nowrap font-mono">
+                            {r.revDate}
+                            {r.isCrossPeriod && (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[9px] font-bold">Cross-Period</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 font-medium whitespace-nowrap">{r.voucherNo}</td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-red-100 text-red-800">{r.sourceType}</span>
+                          </td>
+                          <td className="py-2 px-3">{r.partyName}</td>
+                          <td className="py-2 px-3 text-slate-600 dark:text-slate-300 max-w-xs break-words">{r.accountSummary}</td>
+                          <td className="py-2 px-3 text-right font-bold text-red-700 whitespace-nowrap">₹ {formatPaise(r.totalAmount)}</td>
+                          <td className="py-2 px-3 text-slate-600 dark:text-slate-400 max-w-xs break-words">{r.revNarration}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
           </div>
         )}
       </div>
