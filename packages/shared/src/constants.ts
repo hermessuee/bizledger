@@ -76,7 +76,7 @@ export const MENU_LABELS: Record<MenuKey, string> = {
   inventory_ops: 'Batches, UOM & Counts',
   fixed_assets: 'Assets, Budgets & Claims',
   gst_compliance: 'GST E-Invoice, 3B & TDS',
-  distribution: 'DSE, Routes & Delivery',
+  distribution: 'SO, Beat & Delivery',
   enterprise_admin: 'Branches, Approvals & 2FA',
   hr_crm_mfg: 'CRM & Manufacturing',
   hr_directory: 'HR Dashboard & Employees',

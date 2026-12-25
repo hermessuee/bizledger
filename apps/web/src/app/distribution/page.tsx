@@ -105,9 +105,9 @@ export default function DistributionDmsPage() {
   const generateDrcp = async () => {
     try {
       await api.post('/api/v1/distribution/drcp', { routeId: selRoute, dseId: selDse || null, maxShops: 25 });
-      setMsg({ type: 'ok', text: 'Daily Route Call Plan generated.' });
+      setMsg({ type: 'ok', text: 'Beat Plan generated.' });
       await loadAll();
-    } catch (e: any) { setMsg({ type: 'err', text: e?.message || 'DRCP failed' }); }
+    } catch (e: any) { setMsg({ type: 'err', text: e?.message || 'Beat plan failed' }); }
   };
 
   const addVehicle = async (e: React.FormEvent) => {
@@ -134,10 +134,10 @@ export default function DistributionDmsPage() {
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
             <h1 className="text-2xl font-bold text-slate-900 flex items-center gap-2"><Truck className="w-6 h-6 text-sky-600" /> Secondary Sales & Distribution (DMS)</h1>
-            <p className="text-sm text-slate-500">DSE Master, Beat Routes, DRCP Planner, Van Dispatch, POD Remittance & KPIs</p>
+            <p className="text-sm text-slate-500">SO Master, Beat Routes, Beat Planner, Van Dispatch, POD Remittance & KPIs</p>
           </div>
           <div className="flex flex-wrap gap-1.5">
-            {([['kpi', 'Sales KPIs'], ['dse', 'DSEs'], ['routes', 'Routes & Mapping'], ['drcp', 'DRCP Planner'], ['fleet', 'Fleet & POD']] as const).map(([t, l]) => (
+            {([['kpi', 'Sales KPIs'], ['dse', 'SOs'], ['routes', 'Routes & Mapping'], ['drcp', 'Beat Planner'], ['fleet', 'Fleet & POD']] as const).map(([t, l]) => (
               <button key={t} onClick={() => setTab(t)} className={`px-3 py-1.5 rounded-lg text-xs font-medium ${tab === t ? 'bg-sky-600 text-white' : 'bg-white border border-slate-200 text-slate-700'}`}>{l}</button>
             ))}
           </div>
@@ -156,26 +156,6 @@ export default function DistributionDmsPage() {
             </div>
             <form onSubmit={saveKpiConfig} className="bg-white p-4 rounded-xl border border-slate-200 flex flex-wrap gap-3 items-end text-xs">
               <div>
-                <label className="block text-slate-500 mb-1">DGP Basis</label>
-                <select value={kpiCfg.dgpMode} onChange={(e) => setKpiCfg({ ...kpiCfg, dgpMode: e.target.value })} className="border border-slate-300 rounded px-2 py-1.5">
-                  <option value="delivered_invoices">Delivered Invoices</option>
-                  <option value="productive_calls">Productive Outlets</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-slate-500 mb-1">SBD Target Basis</label>
-                <select value={kpiCfg.sbdMode} onChange={(e) => setKpiCfg({ ...kpiCfg, sbdMode: e.target.value })} className="border border-slate-300 rounded px-2 py-1.5">
-                  <option value="billed_retailers_pct">Active Retailers %</option>
-                  <option value="target_outlets">Fixed Target Outlets</option>
-                </select>
-              </div>
-              {kpiCfg.sbdMode === 'target_outlets' && (
-                <div>
-                  <label className="block text-slate-500 mb-1">Target Outlets</label>
-                  <input type="number" min={0} value={kpiCfg.sbdTargetOutlets} onChange={(e) => setKpiCfg({ ...kpiCfg, sbdTargetOutlets: Number(e.target.value || 0) })} className="border border-slate-300 rounded px-2 py-1.5 w-24" />
-                </div>
-              )}
-              <div>
                 <label className="block text-slate-500 mb-1">Volume Unit</label>
                 <select value={kpiCfg.volumeUnit} onChange={(e) => setKpiCfg({ ...kpiCfg, volumeUnit: e.target.value })} className="border border-slate-300 rounded px-2 py-1.5">
                   <option value="inr">INR Value</option>
@@ -184,16 +164,16 @@ export default function DistributionDmsPage() {
                 </select>
               </div>
               <div>
-                <label className="block text-slate-500 mb-1">SRN DSE Rule</label>
+                <label className="block text-slate-500 mb-1">SRN SO Rule</label>
                 <select value={kpiCfg.srnMode} onChange={(e) => setKpiCfg({ ...kpiCfg, srnMode: e.target.value })} className="border border-slate-300 rounded px-2 py-1.5">
-                  <option value="net_deduct_from_dse">Deduct Returns from DSE</option>
-                  <option value="value_pct">Gross DSE + Rate %</option>
+                  <option value="net_deduct_from_dse">Deduct Returns from SO</option>
+                  <option value="value_pct">Gross SO + Rate %</option>
                 </select>
               </div>
               <button type="submit" className="bg-sky-600 text-white rounded px-3 py-1.5 font-medium">Save KPI Rules</button>
             </form>
             <div className="bg-white p-4 rounded-xl border border-slate-200">
-              <h2 className="font-semibold text-slate-800 mb-2 flex items-center gap-2"><TrendingUp className="w-4 h-4 text-sky-600" /> DSE Target Attainment</h2>
+              <h2 className="font-semibold text-slate-800 mb-2 flex items-center gap-2"><TrendingUp className="w-4 h-4 text-sky-600" /> SO Target Attainment</h2>
               {(kpi.dseBreakdown || []).map((d: any) => (
                 <div key={d.dseId} className="py-2 border-b border-slate-100 text-sm flex justify-between">
                   <span className="font-medium">{d.name} ({d.territory})</span>
@@ -207,9 +187,9 @@ export default function DistributionDmsPage() {
         {tab === 'dse' && (
           <div className="space-y-4">
             <form onSubmit={addDse} className="bg-white p-4 rounded-xl border border-slate-200 flex gap-3">
-              <input value={dseName} onChange={(e) => setDseName(e.target.value)} placeholder="DSE Name" className="border border-slate-300 rounded-lg px-3 py-2 text-sm flex-1" required />
+              <input value={dseName} onChange={(e) => setDseName(e.target.value)} placeholder="SO Name" className="border border-slate-300 rounded-lg px-3 py-2 text-sm flex-1" required />
               <input type="number" value={dseTarget} onChange={(e) => setDseTarget(e.target.value)} placeholder="Monthly Target (INR)" className="border border-slate-300 rounded-lg px-3 py-2 text-sm w-44" />
-              <button type="submit" className="bg-sky-600 text-white rounded-lg px-4 py-2 text-sm font-medium flex items-center gap-1"><Users className="w-4 h-4" /> Add DSE</button>
+              <button type="submit" className="bg-sky-600 text-white rounded-lg px-4 py-2 text-sm font-medium flex items-center gap-1"><Users className="w-4 h-4" /> Add SO</button>
             </form>
             <div className="bg-white rounded-xl border border-slate-200 p-4">
               {dses.map((d) => <div key={d.id} className="py-2 border-b border-slate-100 text-sm flex justify-between"><span>{d.code} — {d.name}</span><span>Target: {formatPaise(d.monthlyTarget)}</span></div>)}
@@ -224,7 +204,7 @@ export default function DistributionDmsPage() {
                 <div className="font-semibold text-sm flex items-center gap-1"><MapPin className="w-4 h-4 text-sky-600" /> Create Beat Route</div>
                 <input value={routeName} onChange={(e) => setRouteName(e.target.value)} placeholder="Route Name (Monday East)" className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm" required />
                 <select value={selDse} onChange={(e) => setSelDse(e.target.value)} className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm">
-                  <option value="">Assign DSE</option>
+                  <option value="">Assign SO</option>
                   {dses.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
                 </select>
                 <button type="submit" className="bg-sky-600 text-white rounded-lg px-4 py-2 text-sm font-medium">Create Route</button>
@@ -246,7 +226,7 @@ export default function DistributionDmsPage() {
           <div className="space-y-4">
             <div className="bg-white p-4 rounded-xl border border-slate-200 flex gap-3 items-center">
               <select value={selRoute} onChange={(e) => setSelRoute(e.target.value)} className="border border-slate-300 rounded-lg px-3 py-2 text-sm flex-1">{routes.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}</select>
-              <button onClick={generateDrcp} className="bg-sky-600 text-white rounded-lg px-4 py-2 text-sm font-medium flex items-center gap-1"><Navigation className="w-4 h-4" /> Generate DRCP</button>
+              <button onClick={generateDrcp} className="bg-sky-600 text-white rounded-lg px-4 py-2 text-sm font-medium flex items-center gap-1"><Navigation className="w-4 h-4" /> Generate Beat Plan</button>
             </div>
             <div className="bg-white rounded-xl border border-slate-200 p-4">
               {drcps.map((p) => <div key={p.id} className="py-2 border-b border-slate-100 text-sm flex justify-between"><span>{p.planDate} • Stops: {p.stops?.length || 0}</span><span className="uppercase text-xs font-medium">{p.status}</span></div>)}
