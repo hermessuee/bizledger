@@ -748,8 +748,8 @@ reports.get('/psr', requirePermission('reports', 'view'), async (c) => {
       };
 
       existing.totalQty += l.qty || 0;
-      const taxable = (l.rate * l.qty) - (l.discount || 0);
       const tax = (l.cgst || 0) + (l.sgst || 0) + (l.igst || 0);
+      const taxable = l.lineTotal && l.lineTotal > 0 ? l.lineTotal - tax : (l.rate * l.qty) - (l.discount || 0);
       existing.totalTaxable += taxable;
       existing.totalTax += tax;
       existing.totalSales += l.lineTotal || (taxable + tax);

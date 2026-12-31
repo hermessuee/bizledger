@@ -76,6 +76,7 @@ export const documentLineSchema = z.object({
   unit: z.string().optional().default('PCS'),
   qty: z.number().positive('Quantity must be greater than 0'),
   rate: z.number().int().nonnegative('Rate must be non-negative'), // in paise
+  isFixedRate: z.boolean().optional(),
   discount: z.number().int().nonnegative().default(0), // in paise
   discountPercent: z.number().min(0).max(100).optional().nullable(),
   gstRate: z.number().min(0).max(100).default(0),
@@ -156,6 +157,7 @@ export function validateDocumentTotals(doc: {
   lines: Array<{
     qty: number;
     rate: number;
+    isFixedRate?: boolean;
     discount?: number;
     discountPercent?: number | null;
     gstRate?: number;
@@ -183,7 +185,7 @@ export function validateDocumentTotals(doc: {
     if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(rate) || rate < 0 || !Number.isFinite(discount) || discount < 0) {
       return { ok: false, error: `Line ${idx + 1}: invalid qty, rate, or discount`, computedSubtotal: 0, computedTaxTotal: 0 };
     }
-    const grossLine = Math.round(qty * rate);
+    const grossLine = l.isFixedRate ? Math.round(rate) : Math.round(qty * rate);
     if (discount > grossLine) {
       return { ok: false, error: `Line ${idx + 1}: discount (${discount}) cannot exceed line gross (${grossLine})`, computedSubtotal: 0, computedTaxTotal: 0 };
     }

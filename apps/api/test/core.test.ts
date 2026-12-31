@@ -7,6 +7,7 @@ import {
   calculateLineTax,
   calculateRoundOff,
   isValidGSTIN,
+  validateDocumentTotals,
 } from '@bizledger/shared';
 import { hashPassword, verifyPassword } from '../src/crypto';
 import { MemoryStore } from '../src/store';
@@ -124,5 +125,31 @@ describe('Accounting & Domain Logic Tests', () => {
         ],
       });
     }).toThrow(/Unbalanced journal entry/);
+  });
+
+  it('validates Fixed Rate / Lumpsum Lot lines without multiplying qty * rate', () => {
+    const okRes = validateDocumentTotals({
+      subtotal: 560000,
+      taxTotal: 0,
+      roundOff: 0,
+      total: 560000,
+      lines: [
+        { qty: 101, rate: 560000, isFixedRate: true, discount: 0, gstRate: 0, cgst: 0, sgst: 0, igst: 0, lineTotal: 560000 },
+      ],
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.computedSubtotal).toBe(560000);
+
+    // Non-fixed rate with same values MUST still reject
+    const badRes = validateDocumentTotals({
+      subtotal: 560000,
+      taxTotal: 0,
+      roundOff: 0,
+      total: 560000,
+      lines: [
+        { qty: 101, rate: 560000, discount: 0, gstRate: 0, cgst: 0, sgst: 0, igst: 0, lineTotal: 560000 },
+      ],
+    });
+    expect(badRes.ok).toBe(false);
   });
 });
