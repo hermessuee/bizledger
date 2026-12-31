@@ -147,12 +147,11 @@ export default function DistributionDmsPage() {
 
         {tab === 'kpi' && kpi && (
           <div className="space-y-4">
-            <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
               <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Net Sales</div><div className="text-xl font-bold mt-1">{formatPaise(kpi.metrics?.netSales || 0)}</div></div>
               <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Sales Volume ({String(kpi.metrics?.volumeUnit || 'inr').toUpperCase()})</div><div className="text-xl font-bold mt-1 text-indigo-700">{kpi.metrics?.volumeUnit === 'inr' ? formatPaise(kpi.metrics?.volumeTotal || 0) : kpi.metrics?.volumeTotal || 0}</div></div>
-              <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">SBD Coverage</div><div className="text-xl font-bold mt-1 text-sky-700">{kpi.metrics?.sbdCoveragePct || 0}%</div></div>
               <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">SRN Return Rate</div><div className="text-xl font-bold mt-1 text-amber-700">{kpi.metrics?.srnReturnRatePct || 0}%</div></div>
-              <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">DGP / Productivity</div><div className="text-xl font-bold mt-1 text-emerald-700">{kpi.metrics?.dgpScore || 0} • {kpi.metrics?.productivityPct || 0}%</div></div>
+              <div className="bg-white p-4 rounded-xl border border-slate-200"><div className="text-xs text-slate-500 uppercase">Productivity</div><div className="text-xl font-bold mt-1 text-emerald-700">{kpi.metrics?.productivityPct || 0}%</div></div>
             </div>
             <form onSubmit={saveKpiConfig} className="bg-white p-4 rounded-xl border border-slate-200 flex flex-wrap gap-3 items-end text-xs">
               <div>
