@@ -1,5 +1,5 @@
 import { memoryStore } from './store';
-import { allocateNextDocNoRel, upsertAccountRel, upsertItemWarehouseStockRel, upsertWarehouseRel, insertStockMovementRel, upsertItemRel } from './db-relational';
+import { allocateNextDocNoRel, upsertAccountRel, upsertItemWarehouseStockRel, upsertWarehouseRel, insertStockMovementRel, upsertItemRel, updateItemInventoryRel } from './db-relational';
 import { upsertItemBatchRel } from './db-enterprise';
 import { PoolClient } from '@neondatabase/serverless';
 import { OrderLineItem, Warehouse } from '@bizledger/shared';
@@ -513,6 +513,7 @@ export async function adjustStockAndBatch(params: {
   deltaQty: number;
   unitCost?: number;
   updateAvgCost?: boolean;
+  reverseReceiptValue?: number;
   movementDate?: string;
   allowNegativeStock?: boolean;
   refType: string;
@@ -539,12 +540,44 @@ export async function adjustStockAndBatch(params: {
   }
 
   const item = memoryStore.items.find((i) => i.id === itemId && i.businessId === businessId);
-  if (!item || !item.trackStock) return;
+  if (!item) {
+    throw Object.assign(new Error('Item not found for business'), { status: 404, statusCode: 404, code: 'ITEM_NOT_FOUND' });
+  }
+
+  let authStockQty = Number(item.stockQty || 0);
+  let authAvgCost = Number(item.avgCost ?? item.purchasePrice ?? 0);
+  let authPurchasePrice = Number(item.purchasePrice || 0);
+  let authTrackStock = Boolean(item.trackStock);
+  let lockedBatch: any = null;
 
   if (client) {
-    const itLock = await client.query(`SELECT stock_qty FROM items WHERE id = $1 AND business_id = $2 FOR UPDATE`, [itemId, businessId]);
-    if (itLock.rows[0]) item.stockQty = Number(itLock.rows[0].stock_qty || 0);
-    const iwsLock = await client.query(`SELECT qty FROM item_warehouse_stock WHERE business_id = $1 AND item_id = $2 AND warehouse_id = $3 FOR UPDATE`, [businessId, itemId, wh.id]);
+    // AUD-04: Reload ALL inventory-authoritative fields under FOR UPDATE; reject missing row
+    const itLock = await client.query(
+      `SELECT stock_qty, avg_cost, purchase_price, track_stock, version
+       FROM items WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+      [itemId, businessId]
+    );
+    if (!itLock.rows[0]) {
+      throw Object.assign(new Error('Item not found in database'), { status: 404, statusCode: 404, code: 'ITEM_NOT_FOUND' });
+    }
+    authStockQty = Number(itLock.rows[0].stock_qty || 0);
+    authAvgCost = itLock.rows[0].avg_cost != null ? Number(itLock.rows[0].avg_cost) : Number(itLock.rows[0].purchase_price || 0);
+    authPurchasePrice = Number(itLock.rows[0].purchase_price || 0);
+    authTrackStock = Boolean(itLock.rows[0].track_stock);
+    item.stockQty = authStockQty;
+    item.avgCost = authAvgCost;
+    item.purchasePrice = authPurchasePrice;
+    item.trackStock = authTrackStock;
+    item.version = Number(itLock.rows[0].version || item.version || 1);
+  }
+
+  if (!authTrackStock) return;
+
+  if (client) {
+    const iwsLock = await client.query(
+      `SELECT qty FROM item_warehouse_stock WHERE business_id = $1 AND item_id = $2 AND warehouse_id = $3 FOR UPDATE`,
+      [businessId, itemId, wh.id]
+    );
     if (iwsLock.rows[0]) {
       let existingIws = memoryStore.itemWarehouseStock.find((s) => s.itemId === itemId && s.warehouseId === wh.id);
       if (!existingIws) {
@@ -553,23 +586,73 @@ export async function adjustStockAndBatch(params: {
       }
       existingIws.qty = Number(iwsLock.rows[0].qty || 0);
     }
-    if (params.batchId) {
-      const bLock = await client.query(`SELECT qty FROM item_batches WHERE id = $1 AND business_id = $2 FOR UPDATE`, [params.batchId, businessId]);
-      const memB = memoryStore.enterprise.itemBatches.find((b) => b.id === params.batchId && b.businessId === businessId);
-      if (bLock.rows[0] && memB) memB.qty = Number(bLock.rows[0].qty || 0);
+  }
+
+  // AUD-05: Strict batch validation (existence, business, item, warehouse)
+  if (params.batchId) {
+    let memB = memoryStore.enterprise.itemBatches.find((b) => b.id === params.batchId);
+    if (client) {
+      const bLock = await client.query(
+        `SELECT id, business_id, item_id, warehouse_id, qty, reserved_qty, batch_no
+         FROM item_batches WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+        [params.batchId, businessId]
+      );
+      if (!bLock.rows[0]) {
+        throw Object.assign(new Error(`Batch ${params.batchId} not found for business`), { status: 404, statusCode: 404, code: 'BATCH_NOT_FOUND' });
+      }
+      const br = bLock.rows[0];
+      if (String(br.item_id) !== String(itemId)) {
+        throw Object.assign(new Error(`Batch ${br.batch_no} does not belong to selected item`), { status: 400, statusCode: 400, code: 'BATCH_ITEM_MISMATCH' });
+      }
+      if (br.warehouse_id && String(br.warehouse_id) !== String(wh.id)) {
+        throw Object.assign(new Error(`Batch ${br.batch_no} does not belong to selected warehouse`), { status: 400, statusCode: 400, code: 'BATCH_WAREHOUSE_MISMATCH' });
+      }
+      if (!memB) {
+        memB = {
+          id: br.id,
+          businessId: br.business_id,
+          itemId: br.item_id,
+          warehouseId: br.warehouse_id,
+          batchNo: br.batch_no,
+          qty: Number(br.qty || 0),
+          reservedQty: Number(br.reserved_qty || 0),
+        } as any;
+        memoryStore.enterprise.itemBatches.push(memB!);
+      } else {
+        memB.qty = Number(br.qty || 0);
+        memB.reservedQty = Number(br.reserved_qty || 0);
+      }
+      lockedBatch = memB;
+    } else {
+      if (!memB || memB.businessId !== businessId) {
+        throw Object.assign(new Error(`Batch ${params.batchId} not found for business`), { status: 404, statusCode: 404, code: 'BATCH_NOT_FOUND' });
+      }
+      if (memB.itemId !== itemId) {
+        throw Object.assign(new Error(`Batch ${memB.batchNo} does not belong to selected item`), { status: 400, statusCode: 400, code: 'BATCH_ITEM_MISMATCH' });
+      }
+      if (memB.warehouseId && memB.warehouseId !== wh.id) {
+        throw Object.assign(new Error(`Batch ${memB.batchNo} does not belong to selected warehouse`), { status: 400, statusCode: 400, code: 'BATCH_WAREHOUSE_MISMATCH' });
+      }
+      lockedBatch = memB;
     }
   }
 
-  const nextItemQty = Number(((item.stockQty || 0) + deltaQty).toFixed(4));
+  const nextItemQty = Number((authStockQty + deltaQty).toFixed(4));
   let iws = memoryStore.itemWarehouseStock.find((s) => s.itemId === itemId && s.warehouseId === wh.id);
   const defWh = getOrCreateDefaultWarehouse(businessId);
-  const curWhQty = iws ? Number(iws.qty || 0) : (wh.id === defWh.id ? Number(item.stockQty || 0) : 0);
+  const curWhQty = iws ? Number(iws.qty || 0) : (wh.id === defWh.id ? authStockQty : 0);
   const nextWhQty = Number((curWhQty + deltaQty).toFixed(4));
 
   if (!params.allowNegativeStock && deltaQty < 0) {
     if (nextItemQty < 0 || nextWhQty < 0) {
       throw Object.assign(
-        new Error(`Insufficient stock for ${item.name}: available ${Math.min(item.stockQty || 0, curWhQty)}, delta ${deltaQty}`),
+        new Error(`Insufficient stock for ${item.name}: available ${Math.min(authStockQty, curWhQty)}, delta ${deltaQty}`),
+        { status: 400, statusCode: 400, code: 'INSUFFICIENT_STOCK' }
+      );
+    }
+    if (lockedBatch && Number((lockedBatch.qty + deltaQty).toFixed(4)) < 0) {
+      throw Object.assign(
+        new Error(`Insufficient batch stock for ${lockedBatch.batchNo}`),
         { status: 400, statusCode: 400, code: 'INSUFFICIENT_STOCK' }
       );
     }
@@ -577,18 +660,38 @@ export async function adjustStockAndBatch(params: {
 
   if (client) await upsertWarehouseRel(client, wh);
 
-  const prevStockQty = Number(item.stockQty || 0);
-  if (params.updateAvgCost && deltaQty > 0 && params.unitCost !== undefined && params.unitCost > 0) {
-    const posPrev = Math.max(0, prevStockQty);
+  let nextAvgCost = authAvgCost;
+  let nextPurchasePrice: number | undefined = undefined;
+  if (params.reverseReceiptValue !== undefined && deltaQty < 0) {
+    // AUD-01: Exact weighted-average unwind when reversing an unconsumed GRN receipt
+    const curVal = Math.max(0, authStockQty) * authAvgCost;
+    const revVal = Math.max(0, Math.round(params.reverseReceiptValue));
+    if (nextItemQty > 0) {
+      nextAvgCost = Math.max(0, Math.round((curVal - revVal) / nextItemQty));
+    } else {
+      nextAvgCost = 0;
+    }
+  } else if (params.updateAvgCost && deltaQty > 0 && params.unitCost !== undefined && params.unitCost >= 0) {
+    const posPrev = Math.max(0, authStockQty);
     const denom = posPrev + deltaQty;
-    const prevAvg = Number(item.avgCost ?? item.purchasePrice ?? 0);
-    item.avgCost = denom > 0
-      ? Math.round((posPrev * prevAvg + deltaQty * Number(params.unitCost)) / denom)
-      : Math.round(Number(params.unitCost));
-    if (!item.purchasePrice) item.purchasePrice = Math.round(Number(params.unitCost));
+    if (params.unitCost > 0) {
+      nextAvgCost = denom > 0
+        ? Math.round((posPrev * authAvgCost + deltaQty * Number(params.unitCost)) / denom)
+        : Math.round(Number(params.unitCost));
+      if (!authPurchasePrice) nextPurchasePrice = Math.round(Number(params.unitCost));
+    } else if (denom > 0) {
+      // Zero-cost receipt dilutes weighted average cost proportionally across total units
+      nextAvgCost = Math.round((posPrev * authAvgCost) / denom);
+    }
   }
+
   item.stockQty = nextItemQty;
-  if (client) await upsertItemRel(client, item);
+  item.avgCost = nextAvgCost;
+  if (nextPurchasePrice !== undefined) item.purchasePrice = nextPurchasePrice;
+  if (client) {
+    // AUD-04: Narrow update — never overwrite unrelated item-master fields
+    item.version = await updateItemInventoryRel(client, itemId, businessId, nextItemQty, nextAvgCost, nextPurchasePrice);
+  }
 
   if (!iws) {
     iws = { businessId, itemId, warehouseId: wh.id, qty: curWhQty };
@@ -597,21 +700,16 @@ export async function adjustStockAndBatch(params: {
   iws.qty = nextWhQty;
   if (client) await upsertItemWarehouseStockRel(client, iws);
 
-  if (params.batchId) {
-    const batch = memoryStore.enterprise.itemBatches.find((b) => b.id === params.batchId && b.businessId === businessId);
-    if (batch) {
-      const nextBatchQty = Number((batch.qty + deltaQty).toFixed(4));
-      if (!params.allowNegativeStock && deltaQty < 0 && nextBatchQty < 0) {
-        throw Object.assign(new Error(`Insufficient batch stock for ${batch.batchNo}`), { status: 400, statusCode: 400, code: 'INSUFFICIENT_STOCK' });
-      }
-      batch.qty = nextBatchQty;
-      if (client) await upsertItemBatchRel(client, batch);
-    }
+  if (lockedBatch) {
+    lockedBatch.qty = Number((lockedBatch.qty + deltaQty).toFixed(4));
+    if (client) await upsertItemBatchRel(client, lockedBatch);
   }
 
-  // ERP-W03: Classify movement by actual business origin (stock_count / adjustment -> 'adjustment', never 'sale')
+  // ERP-W03 & FINAL-05: Classify movement by actual business origin (grn -> 'purchase', stock_count -> 'adjustment')
   const derivedMovementType =
-    refType === 'stock_count' || refType === 'adjustment' || refType === 'shrinkage'
+    refType === 'grn'
+      ? 'purchase'
+      : refType === 'stock_count' || refType === 'adjustment' || refType === 'shrinkage'
       ? 'adjustment'
       : deltaQty >= 0
       ? 'adjustment'
@@ -622,8 +720,9 @@ export async function adjustStockAndBatch(params: {
     businessId,
     itemId,
     warehouseId: wh.id,
+    batchId: params.batchId || null,
     documentId: null,
-    movementType: derivedMovementType as 'adjustment' | 'sale',
+    movementType: derivedMovementType as 'purchase' | 'adjustment' | 'sale',
     qtyDelta: deltaQty,
     unitCost: params.unitCost ?? item.purchasePrice ?? 0,
     balanceAfter: item.stockQty,

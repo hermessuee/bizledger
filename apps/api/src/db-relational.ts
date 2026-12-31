@@ -942,6 +942,40 @@ export async function updateItemAvgCostOnlyRel(
   return Number(res.rows[0].version || 1);
 }
 
+/**
+ * AUD-04: Narrow inventory update (stock_qty, avg_cost, optional purchase_price)
+ * so concurrent stock mutations never overwrite unrelated item-master fields.
+ */
+export async function updateItemInventoryRel(
+  client: PoolClient,
+  itemId: string,
+  businessId: string,
+  stockQty: number,
+  avgCost: number,
+  purchasePrice?: number
+): Promise<number> {
+  const cleanQty = Number(Number(stockQty || 0).toFixed(4));
+  const cleanAvg = Math.max(0, Math.round(Number(avgCost || 0)));
+  const res =
+    purchasePrice !== undefined
+      ? await client.query(
+          `UPDATE items
+           SET stock_qty = $3, avg_cost = $4, purchase_price = $5, version = version + 1, updated_at = now()
+           WHERE id = $1 AND business_id = $2
+           RETURNING version`,
+          [itemId, businessId, cleanQty, cleanAvg, Math.max(0, Math.round(Number(purchasePrice || 0)))]
+        )
+      : await client.query(
+          `UPDATE items
+           SET stock_qty = $3, avg_cost = $4, version = version + 1, updated_at = now()
+           WHERE id = $1 AND business_id = $2
+           RETURNING version`,
+          [itemId, businessId, cleanQty, cleanAvg]
+        );
+  if (res.rowCount === 0) throw new ConcurrencyError('Item not found for inventory update.');
+  return Number(res.rows[0].version || 1);
+}
+
 export async function allocateNextJournalNoRel(
   client: PoolClient,
   businessId: string,

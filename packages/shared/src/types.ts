@@ -448,11 +448,12 @@ export interface GstComplianceRecord {
   id: string;
   businessId: string;
   documentId?: string | null;
-  recordType: 'einvoice' | 'ewaybill' | 'gstr2b' | 'tds' | 'tcs' | 'rcm';
+  recordType: 'einvoice' | 'ewaybill' | 'gstr2b' | 'tds' | 'tcs' | 'rcm' | 'rcm_self_invoice';
   refNo?: string | null;
   ackNo?: string | null;
   irn?: string | null;
   ewbNo?: string | null;
+  cewbNo?: string | null;
   sectionCode?: string | null;
   ratePercent?: number;
   taxAmount?: number;
@@ -465,6 +466,8 @@ export interface GstComplianceRecord {
   validUpto?: string | null;
   providerResponse?: any;
   meta?: any;
+  operationKey?: string | null;
+  entryDate?: string | null;
   createdAt: string;
 }
 

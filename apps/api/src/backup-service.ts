@@ -1039,12 +1039,102 @@ export async function restoreCompleteBackup(params: {
     }
     for (const l of sd.lines || []) assertRefSameTenant(sd.businessId, l.itemId, itemBizById, 'salesDocumentLine.itemId');
   }
+  const seenReceiptMvIds = new Set<string>();
+  const grnMvById = new Map<string, any>(nextStockMovements.map((m: any) => [String(m.id), m]));
   for (const pd of nextEnterprise.purchaseDocuments || []) {
     assertRefSameTenant(pd.businessId, pd.partyId, partyBizById, 'purchaseDocument.partyId');
     if (Array.isArray(body.warehouses) && nextWarehouses.length > 0) {
       assertRefSameTenant(pd.businessId, pd.warehouseId, whBizById, 'purchaseDocument.warehouseId');
     }
-    for (const l of pd.lines || []) assertRefSameTenant(pd.businessId, l.itemId, itemBizById, 'purchaseDocumentLine.itemId');
+    for (const l of pd.lines || []) {
+      assertRefSameTenant(pd.businessId, l.itemId, itemBizById, 'purchaseDocumentLine.itemId');
+      // AUD-11: Validate GRN receiptMovementId when present (preserves legacy backups without it)
+      const rmId = (l as any).receiptMovementId;
+      if (rmId) {
+        const rmKey = String(rmId);
+        if (seenReceiptMvIds.has(rmKey)) {
+          throw Object.assign(new Error(`Duplicate GRN receiptMovementId (${rmKey}) referenced across multiple purchase lines.`), {
+            status: 400,
+            code: 'INVALID_RECEIPT_MOVEMENT',
+          });
+        }
+        seenReceiptMvIds.add(rmKey);
+        const mv = grnMvById.get(rmKey);
+        if (!mv) {
+          throw Object.assign(new Error(`GRN line references nonexistent receiptMovementId (${rmKey}).`), {
+            status: 400,
+            code: 'INVALID_RECEIPT_MOVEMENT',
+          });
+        }
+        if (mv.businessId !== pd.businessId || mv.itemId !== l.itemId) {
+          throw Object.assign(new Error(`GRN receiptMovementId (${rmKey}) business or item mismatch.`), {
+            status: 400,
+            code: 'INVALID_RECEIPT_MOVEMENT',
+          });
+        }
+        // STAB-05: Require warehouse presence & exact match when GRN specifies warehouseId
+        if (pd.warehouseId && (!mv.warehouseId || String(mv.warehouseId) !== String(pd.warehouseId))) {
+          throw Object.assign(new Error(`GRN receiptMovementId (${rmKey}) warehouse missing or mismatch.`), {
+            status: 400,
+            code: 'INVALID_RECEIPT_MOVEMENT',
+          });
+        }
+        if (Number(mv.qtyDelta) <= 0) {
+          throw Object.assign(new Error(`GRN receiptMovementId (${rmKey}) must have positive qtyDelta.`), {
+            status: 400,
+            code: 'INVALID_RECEIPT_MOVEMENT',
+          });
+        }
+        // RE-AUD-08 & STAB-05: Verify exact receipt quantity, required batch reference, and GRN ownership
+        if (Math.abs(Number(mv.qtyDelta) - Number(l.qty)) > 0.0001) {
+          throw Object.assign(
+            new Error(`GRN receiptMovementId (${rmKey}) qtyDelta (${mv.qtyDelta}) does not match line qty (${l.qty}).`),
+            { status: 400, code: 'INVALID_RECEIPT_MOVEMENT' }
+          );
+        }
+        if (l.batchId) {
+          if (!mv.batchId || String(mv.batchId) !== String(l.batchId)) {
+            throw Object.assign(
+              new Error(`GRN receiptMovementId (${rmKey}) batchId missing or mismatch.`),
+              { status: 400, code: 'INVALID_RECEIPT_MOVEMENT' }
+            );
+          }
+          const batchRec = (nextEnterprise.itemBatches || []).find((b: any) => String(b.id) === String(l.batchId));
+          if (batchRec) {
+            if (batchRec.businessId !== pd.businessId || batchRec.itemId !== l.itemId) {
+              throw Object.assign(
+                new Error(`GRN line batch (${l.batchId}) business or item mismatch.`),
+                { status: 400, code: 'INVALID_RECEIPT_MOVEMENT' }
+              );
+            }
+            if (pd.warehouseId && batchRec.warehouseId && String(batchRec.warehouseId) !== String(pd.warehouseId)) {
+              throw Object.assign(
+                new Error(`GRN line batch (${l.batchId}) warehouse mismatch.`),
+                { status: 400, code: 'INVALID_RECEIPT_MOVEMENT' }
+              );
+            }
+          }
+        }
+        if (mv.documentId && String(mv.documentId) !== String(pd.id)) {
+          throw Object.assign(
+            new Error(`GRN receiptMovementId (${rmKey}) belongs to a different document (${mv.documentId}), not GRN ${pd.id}.`),
+            { status: 400, code: 'INVALID_RECEIPT_MOVEMENT' }
+          );
+        }
+        // FINAL-05 & STAB-05: Exact reference matching when documentId is null (GRNs live in purchase_documents)
+        if (!mv.documentId && pd.docKind === 'grn') {
+          const mvRef = String(mv.reference || '');
+          const matchesRef = mvRef === `GRN ${pd.docNo}` || mvRef === `grn:${pd.id}`;
+          const validType = mv.movementType === 'purchase' || mv.movementType === 'adjustment';
+          if (!matchesRef || !validType) {
+            throw Object.assign(
+              new Error(`GRN receiptMovementId (${rmKey}) does not belong to GRN ${pd.docNo} (reference=${mvRef || 'none'}, type=${mv.movementType}).`),
+              { status: 400, code: 'INVALID_RECEIPT_MOVEMENT' }
+            );
+          }
+        }
+      }
+    }
   }
   for (const ib of nextEnterprise.itemBatches || []) {
     assertRefSameTenant(ib.businessId, ib.itemId, itemBizById, 'itemBatch.itemId');

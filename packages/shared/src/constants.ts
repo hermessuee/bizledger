@@ -112,6 +112,22 @@ export const ITEM_UNITS = [
 export type ItemUnit = typeof ITEM_UNITS[number];
 
 export const ACCOUNT_TYPES = ['asset', 'liability', 'equity', 'income', 'expense'] as const;
+
+// GST 2027 Identifier Validators (keep strictly as strings; never coerce to Number)
+// Ordinary E-Way Bill: legacy 12 digits or new 14 digits (w.e.f. 1 Jan 2027)
+export const EWB_NUMBER_REGEX = /^(?:\d{12}|\d{14})$/;
+// Consolidated E-Way Bill (CEWB): legacy 10 digits or new 11 digits (w.e.f. 1 Jan 2027)
+export const CEWB_NUMBER_REGEX = /^(?:\d{10}|\d{11})$/;
+
+export function isValidEwbNumber(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  return EWB_NUMBER_REGEX.test(value.trim());
+}
+
+export function isValidCewbNumber(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  return CEWB_NUMBER_REGEX.test(value.trim());
+}
 export type AccountType = typeof ACCOUNT_TYPES[number];
 
 export const CHEQUE_DIRECTIONS = ['received', 'issued'] as const;

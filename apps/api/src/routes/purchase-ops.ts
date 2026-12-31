@@ -38,6 +38,20 @@ const PO_PREFIX: Record<PurchaseDocKind, string> = {
   grn: 'GRN',
 };
 
+// RE-AUD-03: Single canonical net receipt valuation helper shared by GRN receipt, reversal, and billing
+function grnLineNetValue(line: { qty?: number; rate: number; discountPercent?: number }, qty?: number): number {
+  const q = qty !== undefined ? Number(qty) : Number(line.qty || 0);
+  const gross = Math.round(q * Number(line.rate));
+  const discPct = Number(line.discountPercent || 0);
+  const discAmt = discPct > 0 ? Math.round((gross * discPct) / 100) : 0;
+  return gross - discAmt;
+}
+
+function grnEffectiveUnitCost(line: { rate: number; discountPercent?: number }): number {
+  const discPct = Number(line.discountPercent || 0);
+  return discPct > 0 ? Number((Number(line.rate) * (1 - discPct / 100)).toFixed(4)) : Number(line.rate);
+}
+
 // GET /purchase-ops/documents?kind=requisition|rfq|purchase_order|grn
 purchaseOps.get(
   '/documents',
@@ -83,24 +97,67 @@ purchaseOps.post(
       return c.json({ error: { code: 'PERIOD_LOCKED', message: `Financial period is locked through ${lockedUntil}.` } }, 403);
     }
 
-    const resolvedLines = rawLines.map((l: any) => {
-      const item = memoryStore.items.find((i) => i.id === l.itemId && i.businessId === businessId);
-      if (l.itemId && !item) {
-        throw Object.assign(new Error('Selected item does not belong to this business'), { status: 400 });
+    // AUD-02: Validate warehouse and EVERY line strictly BEFORE normalization, numbering, or mutation (standalone & linked)
+    if (body.warehouseId && !memoryStore.warehouses.some((w) => w.id === body.warehouseId && w.businessId === businessId && w.isActive !== false)) {
+      return c.json({ error: { code: 'INVALID_WAREHOUSE', message: 'Selected warehouse does not belong to this business or is inactive' } }, 400);
+    }
+
+    const resolvedLines: any[] = [];
+    for (const l of rawLines) {
+      if (l?.qty === undefined || l?.qty === null || l?.qty === '') {
+        return c.json({ error: { code: 'INVALID_QTY', message: 'Explicit line quantity is required and must be greater than zero' } }, 400);
       }
-      return {
+      const parsedQty = Number(l.qty);
+      if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
+        return c.json({ error: { code: 'INVALID_QTY', message: 'Line quantity must be a finite number greater than zero' } }, 400);
+      }
+      const item = l.itemId ? memoryStore.items.find((i) => i.id === l.itemId && i.businessId === businessId) : undefined;
+      if (l.itemId && !item) {
+        return c.json({ error: { code: 'ITEM_NOT_FOUND', message: 'Selected item does not belong to this business' } }, 400);
+      }
+      if (kind === 'grn' && !item) {
+        return c.json({ error: { code: 'ITEM_REQUIRED', message: 'Valid itemId belonging to this business is required for GRN lines' } }, 400);
+      }
+      if (kind === 'grn' && item && !item.trackStock) {
+        return c.json({ error: { code: 'NON_STOCK_GRN_ITEM', message: `GRN physical stock receipts only support stock-tracked items (${item.name} has trackStock disabled).` } }, 400);
+      }
+      const parsedRate = l.rate !== undefined && l.rate !== null && l.rate !== '' ? Number(l.rate) : (item?.purchasePrice ?? 0);
+      if (!Number.isFinite(parsedRate) || parsedRate < 0) {
+        return c.json({ error: { code: 'INVALID_RATE', message: 'Line rate must be a finite nonnegative number' } }, 400);
+      }
+      const parsedDisc = l.discountPercent !== undefined && l.discountPercent !== null && l.discountPercent !== '' ? Number(l.discountPercent) : 0;
+      if (!Number.isFinite(parsedDisc) || parsedDisc < 0 || parsedDisc > 100) {
+        return c.json({ error: { code: 'INVALID_DISCOUNT', message: 'Discount percentage must be between 0 and 100' } }, 400);
+      }
+      const parsedGst = l.gstRate !== undefined && l.gstRate !== null && l.gstRate !== '' ? Number(l.gstRate) : (item?.gstRate ?? 0);
+      if (!Number.isFinite(parsedGst) || parsedGst < 0 || parsedGst > 100) {
+        return c.json({ error: { code: 'INVALID_GST_RATE', message: 'GST rate must be between 0 and 100' } }, 400);
+      }
+      if (l.batchId) {
+        const b = memoryStore.enterprise.itemBatches.find((x) => x.id === l.batchId && x.businessId === businessId);
+        if (!b) {
+          return c.json({ error: { code: 'BATCH_NOT_FOUND', message: 'Selected batch does not belong to this business' } }, 400);
+        }
+        if (item && b.itemId !== item.id) {
+          return c.json({ error: { code: 'BATCH_ITEM_MISMATCH', message: 'Selected batch does not belong to selected item' } }, 400);
+        }
+        if (body.warehouseId && b.warehouseId && b.warehouseId !== body.warehouseId) {
+          return c.json({ error: { code: 'BATCH_WAREHOUSE_MISMATCH', message: 'Selected batch does not belong to selected warehouse' } }, 400);
+        }
+      }
+      resolvedLines.push({
         itemId: l.itemId,
         sourceLineId: l.sourceLineId || l.lineId || null,
         description: l.description || item?.name || 'Item',
         hsnSac: l.hsnSac ?? item?.hsnSac ?? null,
         unit: l.unit || item?.unit || 'PCS',
-        qty: Number(l.qty || 1),
-        rate: l.rate !== undefined ? Number(l.rate) : (item?.purchasePrice || 0),
-        discountPercent: Number(l.discountPercent || 0),
-        gstRate: l.gstRate !== undefined ? Number(l.gstRate) : (item?.gstRate || 0),
+        qty: parsedQty,
+        rate: parsedRate,
+        discountPercent: parsedDisc,
+        gstRate: parsedGst,
         batchId: l.batchId || null,
-      };
-    });
+      });
+    }
     const computed = computeOrderTotals(resolvedLines);
     resolvedLines.forEach((rl: any, idx: number) => {
       if (rl.sourceLineId) (computed.lines[idx] as any).sourceLineId = rl.sourceLineId;
@@ -232,13 +289,14 @@ purchaseOps.post(
           const accrualAcc = await ensureSystemAccount(businessId, '1090', 'Unbilled GRN Accrual', 'liability', client);
           let receiptValue = 0;
           for (const l of doc.lines) {
+            const effUnitCost = grnEffectiveUnitCost(l);
             const receiptMovementId = await adjustStockAndBatch({
               businessId,
               itemId: l.itemId || '',
               warehouseId: whId,
               batchId: l.batchId || null,
               deltaQty: l.qty,
-              unitCost: l.rate,
+              unitCost: effUnitCost,
               updateAvgCost: true,
               movementDate: docDate,
               refType: 'grn',
@@ -247,7 +305,7 @@ purchaseOps.post(
               client,
             });
             if (receiptMovementId) Object.assign(l, { receiptMovementId });
-            receiptValue += Math.round(l.qty * l.rate);
+            receiptValue += grnLineNetValue(l);
           }
           if (client) await upsertPurchaseDocRel(client, doc);
           if (receiptValue > 0) {
@@ -373,20 +431,203 @@ purchaseOps.post(
           const accrualAcc = await ensureSystemAccount(businessId, '1090', 'Unbilled GRN Accrual', 'liability', client);
           let reversalValue = 0;
 
+          // RE-AUD-02 & FINAL-06: Compute NET outbound consumption after GRN receipt (and protect legacy GRNs lacking receiptMovementId).
+          const hasUnreversedConsumption = (
+            movements: Array<{ id?: string; documentId?: string | null; movementType?: string; qtyDelta: number; reference?: string | null }>,
+            grnId: string,
+            grnDocNo: string
+          ) => {
+            const netByDoc = new Map<string, number>();
+            let ungroupedNetOut = 0;
+            const grnRef = `GRN ${grnDocNo}`;
+            const revRef = `Reverse GRN ${grnDocNo}`;
+            for (const m of movements) {
+              const mt = String(m.movementType || '').toLowerCase();
+              // Exclude this GRN's own movements and internal transfers (net 0 across warehouses)
+              if (m.documentId === grnId || m.reference === grnRef || m.reference === revRef) continue;
+              if (mt === 'transfer_out' || mt === 'transfer_in') continue;
+              if (m.documentId) {
+                netByDoc.set(m.documentId, Number(((netByDoc.get(m.documentId) || 0) + Number(m.qtyDelta || 0)).toFixed(4)));
+              } else if (Number(m.qtyDelta) < 0) {
+                ungroupedNetOut += Math.abs(Number(m.qtyDelta));
+              }
+            }
+            for (const net of netByDoc.values()) {
+              if (net < -0.0001) return true;
+            }
+            return ungroupedNetOut > 0.0001;
+          };
+
+          // STAB-03: Strict validation of every supplied receiptMovementId before any mutation;
+          // never treat a missing or mismatched modern movement as zero consumption or fall back to legacy.
+          const validateReceiptMovement = (
+            mv: {
+              id: string;
+              businessId: string;
+              itemId: string;
+              warehouseId?: string | null;
+              batchId?: string | null;
+              documentId?: string | null;
+              movementType?: string | null;
+              qtyDelta: number;
+              reference?: string | null;
+            } | null | undefined,
+            line: any,
+            grnDoc: any
+          ) => {
+            if (!mv) {
+              throw Object.assign(
+                new Error(`Cannot reverse GRN ${grnDoc.docNo}: referenced receipt movement (${line.receiptMovementId}) was not found.`),
+                { status: 409, code: 'MISSING_GRN_RECEIPT_MOVEMENT' }
+              );
+            }
+            if (mv.businessId !== grnDoc.businessId) {
+              throw Object.assign(new Error(`GRN receipt movement business mismatch.`), { status: 409, code: 'INVALID_GRN_RECEIPT_MOVEMENT' });
+            }
+            if (mv.itemId !== line.itemId) {
+              throw Object.assign(new Error(`GRN receipt movement item mismatch.`), { status: 409, code: 'INVALID_GRN_RECEIPT_MOVEMENT' });
+            }
+            if (grnDoc.warehouseId && (!mv.warehouseId || String(mv.warehouseId) !== String(grnDoc.warehouseId))) {
+              throw Object.assign(new Error(`GRN receipt movement warehouse mismatch or missing.`), { status: 409, code: 'INVALID_GRN_RECEIPT_MOVEMENT' });
+            }
+            if (line.batchId && (!mv.batchId || String(mv.batchId) !== String(line.batchId))) {
+              throw Object.assign(new Error(`GRN receipt movement batch mismatch or missing.`), { status: 409, code: 'INVALID_GRN_RECEIPT_MOVEMENT' });
+            }
+            if (Number(mv.qtyDelta) <= 0 || Math.abs(Number(mv.qtyDelta) - Number(line.qty)) > 0.0001) {
+              throw Object.assign(
+                new Error(`GRN receipt movement qty (${mv.qtyDelta}) does not match GRN line qty (${line.qty}).`),
+                { status: 409, code: 'INVALID_GRN_RECEIPT_MOVEMENT' }
+              );
+            }
+            if (mv.documentId && String(mv.documentId) !== String(grnDoc.id)) {
+              throw Object.assign(new Error(`GRN receipt movement belongs to another document.`), { status: 409, code: 'INVALID_GRN_RECEIPT_MOVEMENT' });
+            }
+            if (!mv.documentId) {
+              const mvRef = String(mv.reference || '');
+              const validRef = mvRef === `GRN ${grnDoc.docNo}` || mvRef === `grn:${grnDoc.id}`;
+              const validType = mv.movementType === 'purchase' || mv.movementType === 'adjustment';
+              if (!validRef || !validType) {
+                throw Object.assign(
+                  new Error(`GRN receipt movement origin/reference does not match GRN ${grnDoc.docNo}.`),
+                  { status: 409, code: 'INVALID_GRN_RECEIPT_MOVEMENT' }
+                );
+              }
+            }
+          };
+
+          const grnItemIds = Array.from(new Set(grn.lines.map((l) => l.itemId).filter((x): x is string => Boolean(x)))).sort();
+          if (client && grnItemIds.length > 0) {
+            await client.query(
+              `SELECT id FROM items WHERE id = ANY($1::uuid[]) AND business_id = $2 ORDER BY id FOR UPDATE`,
+              [grnItemIds, businessId]
+            );
+            for (const l of grn.lines) {
+              if (!l.itemId) continue;
+              const receiptMvId = (l as any).receiptMovementId;
+              let subRows: any[] = [];
+              if (receiptMvId) {
+                const recMvRes = await client.query(
+                  `SELECT id, business_id, item_id, warehouse_id, batch_id, document_id, movement_type, qty_delta, reference, created_at
+                   FROM stock_movements WHERE id = $1`,
+                  [receiptMvId]
+                );
+                const r = recMvRes.rows[0];
+                validateReceiptMovement(
+                  r
+                    ? {
+                        id: r.id,
+                        businessId: r.business_id,
+                        itemId: r.item_id,
+                        warehouseId: r.warehouse_id,
+                        batchId: r.batch_id,
+                        documentId: r.document_id,
+                        movementType: r.movement_type,
+                        qtyDelta: Number(r.qty_delta || 0),
+                        reference: r.reference,
+                      }
+                    : null,
+                  l,
+                  grn
+                );
+                subRows = (
+                  await client.query(
+                    `SELECT id, document_id, movement_type, qty_delta, reference
+                     FROM stock_movements
+                     WHERE business_id = $1 AND item_id = $2 AND created_at > $3`,
+                    [businessId, l.itemId, r.created_at]
+                  )
+                ).rows;
+              } else {
+                // Genuine legacy GRN without receiptMovementId — check movements on or after grn.docDate
+                subRows = (
+                  await client.query(
+                    `SELECT id, document_id, movement_type, qty_delta, reference
+                     FROM stock_movements
+                     WHERE business_id = $1 AND item_id = $2 AND movement_date >= $3`,
+                    [businessId, l.itemId, grn.docDate]
+                  )
+                ).rows;
+              }
+              const mapped = subRows.map((r: any) => ({
+                id: r.id,
+                documentId: r.document_id,
+                movementType: r.movement_type,
+                qtyDelta: Number(r.qty_delta || 0),
+                reference: r.reference,
+              }));
+              if (hasUnreversedConsumption(mapped, grn.id, grn.docNo)) {
+                throw Object.assign(
+                  new Error(`Cannot reverse GRN ${grn.docNo}: unreversed stock consumption occurred after receipt.`),
+                  { status: 409, code: 'CONSUMED_GRN_REVERSAL_BLOCKED' }
+                );
+              }
+            }
+          } else {
+            for (const l of grn.lines) {
+              if (!l.itemId) continue;
+              const receiptMvId = (l as any).receiptMovementId;
+              let recMv: any = undefined;
+              if (receiptMvId) {
+                recMv = memoryStore.stockMovements.find((m) => m.id === receiptMvId);
+                validateReceiptMovement(recMv || null, l, grn);
+              }
+              const subMvs = memoryStore.stockMovements
+                .filter((m) => {
+                  if (m.businessId !== businessId || m.itemId !== l.itemId) return false;
+                  return recMv ? m.createdAt > recMv.createdAt : m.movementDate >= grn.docDate;
+                })
+                .map((m) => ({
+                  id: m.id,
+                  documentId: m.documentId || null,
+                  movementType: m.movementType,
+                  qtyDelta: Number(m.qtyDelta || 0),
+                  reference: m.reference || null,
+                }));
+              if (hasUnreversedConsumption(subMvs, grn.id, grn.docNo)) {
+                throw Object.assign(
+                  new Error(`Cannot reverse GRN ${grn.docNo}: unreversed stock consumption occurred after receipt.`),
+                  { status: 409, code: 'CONSUMED_GRN_REVERSAL_BLOCKED' }
+                );
+              }
+            }
+          }
+
           for (const l of grn.lines) {
+            const lineVal = grnLineNetValue(l);
             await adjustStockAndBatch({
               businessId,
               itemId: l.itemId || '',
               warehouseId: whId,
               batchId: l.batchId || null,
               deltaQty: -l.qty,
-              unitCost: l.rate,
+              unitCost: grnEffectiveUnitCost(l),
+              reverseReceiptValue: lineVal,
               refType: 'grn_reversal',
               refId: grn.id,
               notes: `Reverse GRN ${grn.docNo}`,
               client,
             });
-            reversalValue += Math.round(l.qty * l.rate);
+            reversalValue += lineVal;
           }
 
           let reversalEntry: any = null;
@@ -771,22 +1012,54 @@ purchaseOps.post('/documents/:id/convert-to-bill', requirePermission('purchase_b
           }
 
           const rate = ov ? Number(ov.rate) : l.rate;
+          // FINAL-01 & STAB-04: Exact cumulative accrual allocation so partial discounted bills clear
+          // Account 1090 to EXACTLY zero (handles non-sequential voids & rebills without rounding residuals).
+          const prevQty = Number(l.fulfilledQty || 0);
+          const nextQty = Number((prevQty + qty).toFixed(4));
+          const isFinalQty = Math.abs(nextQty - Number(l.qty)) <= 0.0001;
+          const origLineTotalAccrual = grnLineNetValue(l, Number(l.qty));
+
+          // Sum accrual already cleared by active posted bills referencing this GRN line
+          let activePriorAllocated = 0;
+          let foundActiveBills = false;
+          for (const d of memoryStore.documents) {
+            if (d.businessId !== businessId || d.docType !== 'purchase_bill' || d.status === 'void' || d.sourceDocId !== grn.id) continue;
+            for (const bl of d.lines || []) {
+              if ((bl as any).sourceLineId === l.id) {
+                foundActiveBills = true;
+                activePriorAllocated += Number((bl as any).allocatedAccrual ?? (Number(bl.qty) * Number(bl.rate) - Number(bl.discount || 0)));
+              }
+            }
+          }
+
+          let lineAccrual: number;
+          if (isFinalQty && foundActiveBills) {
+            lineAccrual = origLineTotalAccrual - Math.round(activePriorAllocated);
+          } else {
+            lineAccrual = grnLineNetValue(l, nextQty) - grnLineNetValue(l, prevQty);
+          }
+
+          const lineGross = Math.round(qty * rate);
+          const lineDiscPct = ov ? 0 : Number(l.discountPercent || 0);
+          const lineBilled = ov ? Math.round(qty * rate) : lineAccrual;
+          const lineDisc = ov ? 0 : Math.max(0, lineGross - lineBilled);
           const taxCalc = calculateLineTax({
-            taxableAmount: BigInt(Math.round(qty * rate)),
+            taxableAmount: BigInt(lineBilled),
             gstRate: l.gstRate || 0,
             isInterState: isInterstate,
           });
           billLines.push({
             id: crypto.randomUUID(),
             sourceLineId: l.id,
+            allocatedAccrual: lineAccrual,
             itemId: l.itemId,
             description: l.description,
             hsnSac: l.hsnSac || null,
             unit: l.unit || 'PCS',
             qty,
             rate,
-            discount: 0,
-            discountPercent: 0,
+            discount: lineDisc,
+            discountPercent: lineDiscPct,
             gstRate: l.gstRate || 0,
             cgst: Number(taxCalc.cgst),
             sgst: Number(taxCalc.sgst),
@@ -794,8 +1067,6 @@ purchaseOps.post('/documents/:id/convert-to-bill', requirePermission('purchase_b
             lineTotal: Number(taxCalc.lineTotal),
           });
 
-          const lineAccrual = Math.round(qty * l.rate);
-          const lineBilled = Math.round(qty * rate);
           accrualClearTotal += lineAccrual;
           const lineVar = lineBilled - lineAccrual;
           if (lineVar !== 0) {
@@ -869,7 +1140,7 @@ purchaseOps.post('/documents/:id/convert-to-bill', requirePermission('purchase_b
           throw Object.assign(new Error('No unbilled GRN lines remain'), { status: 400, code: 'NOTHING_TO_BILL' });
         }
 
-        const subtotal = billLines.reduce((s, l) => s + Math.round(l.qty * l.rate), 0);
+        const subtotal = billLines.reduce((s, l) => s + Math.round(l.qty * l.rate) - Number(l.discount || 0), 0);
         const cgstTotal = billLines.reduce((s, l) => s + l.cgst, 0);
         const sgstTotal = billLines.reduce((s, l) => s + l.sgst, 0);
         const igstTotal = billLines.reduce((s, l) => s + l.igst, 0);

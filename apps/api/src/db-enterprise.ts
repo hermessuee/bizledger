@@ -390,7 +390,8 @@ function buildEnterpriseSnapshot(rows: Record<string, any[]>): EnterpriseSnapsho
       refNo: r.ref_no,
       ackNo: r.ack_no,
       irn: r.irn,
-      ewbNo: r.ewb_no,
+      ewbNo: r.ewb_no != null ? String(r.ewb_no) : null,
+      cewbNo: r.cewb_no != null ? String(r.cewb_no) : (r.meta?.cewbNo != null ? String(r.meta.cewbNo) : null),
       sectionCode: r.section_code,
       ratePercent: Number(r.rate_percent || 0),
       taxAmount: Number(r.tax_amount || 0),
@@ -403,6 +404,8 @@ function buildEnterpriseSnapshot(rows: Record<string, any[]>): EnterpriseSnapsho
       validUpto: r.valid_upto ? new Date(r.valid_upto).toISOString() : null,
       providerResponse: r.provider_response || {},
       meta: r.meta || {},
+      operationKey: r.operation_key || r.meta?.operationKey || null,
+      entryDate: fmtDate(r.entry_date) || r.meta?.entryDate || null,
       createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
     })),
     landedCostAdjustments: (lca || []).map((r: any) => ({
@@ -861,27 +864,68 @@ export async function upsertExpenseClaimRel(client: PoolClient, e: ExpenseClaim)
 }
 
 export async function upsertGstComplianceRel(client: PoolClient, g: GstComplianceRecord) {
+  const colCheck = await client.query(
+    `SELECT column_name FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'gst_compliance_records'
+       AND column_name IN ('cewb_no', 'operation_key', 'entry_date')`
+  );
+  const colsPresent = new Set<string>(colCheck.rows.map((r: any) => String(r.column_name)));
+  const hasCewb = colsPresent.has('cewb_no');
+  const hasOpKey = colsPresent.has('operation_key');
+  const hasEntryDate = colsPresent.has('entry_date');
+  const opKey = g.operationKey || g.meta?.operationKey || null;
+  const entryDate = g.entryDate || g.meta?.entryDate || null;
+  const nextMeta = {
+    ...(g.meta || {}),
+    ...(g.cewbNo ? { cewbNo: String(g.cewbNo) } : {}),
+    ...(opKey ? { operationKey: opKey } : {}),
+    ...(entryDate ? { entryDate } : {}),
+  };
+
+  const cols = [
+    'id', 'business_id', 'document_id', 'record_type', 'ref_no', 'ack_no', 'irn', 'ewb_no',
+    ...(hasCewb ? ['cewb_no'] : []),
+    'section_code', 'rate_percent', 'tax_amount', 'status', 'verification_status', 'gsp_environment',
+    'provider_name', 'provider_request_id', 'signed_qr_payload', 'valid_upto', 'provider_response', 'meta',
+    ...(hasOpKey ? ['operation_key'] : []),
+    ...(hasEntryDate ? ['entry_date'] : []),
+  ];
+  const vals: any[] = [
+    g.id, g.businessId, g.documentId || null, g.recordType, g.refNo || null, g.ackNo || null,
+    g.irn || null, g.ewbNo != null ? String(g.ewbNo) : null,
+    ...(hasCewb ? [g.cewbNo != null ? String(g.cewbNo) : null] : []),
+    g.sectionCode || null, g.ratePercent || 0, g.taxAmount || 0,
+    g.status, g.verificationStatus || 'unverified', g.gspEnvironment || nextMeta?.env || null,
+    g.providerName || null, g.providerRequestId || null,
+    g.signedQrPayload || null, g.validUpto || null, JSON.stringify(g.providerResponse || {}), JSON.stringify(nextMeta),
+    ...(hasOpKey ? [opKey] : []),
+    ...(hasEntryDate ? [entryDate] : []),
+  ];
+  const placeholders = cols.map((col, idx) =>
+    col === 'provider_response' || col === 'meta' ? `$${idx + 1}::jsonb` : `$${idx + 1}`
+  );
+  const updates = [
+    'status = EXCLUDED.status',
+    'ack_no = EXCLUDED.ack_no',
+    'irn = EXCLUDED.irn',
+    'ewb_no = EXCLUDED.ewb_no',
+    ...(hasCewb ? ['cewb_no = EXCLUDED.cewb_no'] : []),
+    'verification_status = EXCLUDED.verification_status',
+    'gsp_environment = EXCLUDED.gsp_environment',
+    'provider_name = EXCLUDED.provider_name',
+    'provider_request_id = EXCLUDED.provider_request_id',
+    'signed_qr_payload = EXCLUDED.signed_qr_payload',
+    'valid_upto = EXCLUDED.valid_upto',
+    'provider_response = EXCLUDED.provider_response',
+    'meta = EXCLUDED.meta',
+    ...(hasOpKey ? ['operation_key = EXCLUDED.operation_key'] : []),
+    ...(hasEntryDate ? ['entry_date = EXCLUDED.entry_date'] : []),
+  ];
   await client.query(
-    `INSERT INTO gst_compliance_records (
-       id, business_id, document_id, record_type, ref_no, ack_no, irn, ewb_no, section_code,
-       rate_percent, tax_amount, status, verification_status, gsp_environment, provider_name, provider_request_id,
-       signed_qr_payload, valid_upto, provider_response, meta
-     )
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20::jsonb)
-     ON CONFLICT (id) DO UPDATE SET
-       status = EXCLUDED.status, ack_no = EXCLUDED.ack_no, irn = EXCLUDED.irn,
-       ewb_no = EXCLUDED.ewb_no, verification_status = EXCLUDED.verification_status,
-       gsp_environment = EXCLUDED.gsp_environment,
-       provider_name = EXCLUDED.provider_name, provider_request_id = EXCLUDED.provider_request_id,
-       signed_qr_payload = EXCLUDED.signed_qr_payload, valid_upto = EXCLUDED.valid_upto,
-       provider_response = EXCLUDED.provider_response, meta = EXCLUDED.meta`,
-    [
-      g.id, g.businessId, g.documentId || null, g.recordType, g.refNo || null, g.ackNo || null,
-      g.irn || null, g.ewbNo || null, g.sectionCode || null, g.ratePercent || 0, g.taxAmount || 0,
-      g.status, g.verificationStatus || 'unverified', g.gspEnvironment || g.meta?.env || null,
-      g.providerName || null, g.providerRequestId || null,
-      g.signedQrPayload || null, g.validUpto || null, JSON.stringify(g.providerResponse || {}), JSON.stringify(g.meta || {}),
-    ]
+    `INSERT INTO gst_compliance_records (${cols.join(', ')})
+     VALUES (${placeholders.join(', ')})
+     ON CONFLICT (id) DO UPDATE SET ${updates.join(', ')}`,
+    vals
   );
 }
 
