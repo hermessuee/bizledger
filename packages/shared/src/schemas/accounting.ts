@@ -69,6 +69,17 @@ export const createAccountSchema = z.object({
 });
 export type CreateAccountInput = z.infer<typeof createAccountSchema>;
 
+// Legacy lot prices are identifiable only when the stored gross rules out unit pricing.
+export function usesFixedRate(line: {
+  isFixedRate?: boolean | null; qty: number; rate: number; lineTotal: number;
+  discount?: number; cgst?: number; sgst?: number; igst?: number;
+}): boolean {
+  if (line.isFixedRate != null) return line.isFixedRate;
+  const gross = Number(line.lineTotal) + Number(line.discount || 0)
+    - Number(line.cgst || 0) - Number(line.sgst || 0) - Number(line.igst || 0);
+  return gross === Number(line.rate) && gross !== Math.round(line.qty * line.rate);
+}
+
 export const documentLineSchema = z.object({
   itemId: z.string().optional().nullable(),
   description: z.string().min(1, 'Description is required'),

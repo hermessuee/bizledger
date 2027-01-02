@@ -184,7 +184,7 @@ describe('Core ERP Stability & Production Hardening (P0-01..P1-18 + Mandatory Re
       method: 'POST',
       headers: hdrs,
       body: JSON.stringify({
-        docType: 'credit_note',
+        docType: 'credit_note', originalDocId: inv.id,
         docDate: '2026-10-14',
         partyId: customer.id,
         warehouseId,
@@ -195,7 +195,7 @@ describe('Core ERP Stability & Production Hardening (P0-01..P1-18 + Mandatory Re
         total: 17700,
         autoPost: true,
         lines: [
-          { itemId: item.id, description: item.name, qty: 1, rate: 15000, discount: 0, gstRate: 18, cgst: 1350, sgst: 1350, igst: 0, lineTotal: 17700 },
+          { sourceLineId: inv.lines[0].id, itemId: item.id, description: item.name, qty: 1, rate: 15000, discount: 0, gstRate: 18, cgst: 1350, sgst: 1350, igst: 0, lineTotal: 17700 },
         ],
       }),
     });
@@ -205,7 +205,7 @@ describe('Core ERP Stability & Production Hardening (P0-01..P1-18 + Mandatory Re
       method: 'POST',
       headers: hdrs,
       body: JSON.stringify({
-        docType: 'debit_note',
+        docType: 'debit_note', originalDocId: bill.id,
         docDate: '2026-10-14',
         partyId: vendor.id,
         warehouseId,
@@ -216,7 +216,7 @@ describe('Core ERP Stability & Production Hardening (P0-01..P1-18 + Mandatory Re
         total: 23600,
         autoPost: true,
         lines: [
-          { itemId: item.id, description: item.name, qty: 2, rate: 10000, discount: 0, gstRate: 18, cgst: 1800, sgst: 1800, igst: 0, lineTotal: 23600 },
+          { sourceLineId: bill.lines[0].id, itemId: item.id, description: item.name, qty: 2, rate: 10000, discount: 0, gstRate: 18, cgst: 1800, sgst: 1800, igst: 0, lineTotal: 23600 },
         ],
       }),
     });

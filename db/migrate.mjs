@@ -2,9 +2,10 @@ import fs from 'fs';
 import path from 'path';
 import { Pool } from '@neondatabase/serverless';
 
-// Load .env.local if present and DATABASE_URL is not already passed via CLI/env
+// Never silently select a production branch from a developer's local defaults.
+const explicitTarget = process.env.MIGRATION_DATABASE_URL || process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL;
 const envPath = path.resolve(process.cwd(), '.env.local');
-if (!process.env.DATABASE_URL && !process.env.DATABASE_URL_UNPOOLED && fs.existsSync(envPath)) {
+if (!explicitTarget && fs.existsSync(envPath)) {
   const envContent = fs.readFileSync(envPath, 'utf8');
   for (const line of envContent.split('\n')) {
     const trimmed = line.trim();
@@ -23,6 +24,13 @@ if (!process.env.DATABASE_URL && !process.env.DATABASE_URL_UNPOOLED && fs.exists
 }
 
 const dbUrl = process.env.MIGRATION_DATABASE_URL || process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL;
+const isProduction = dbUrl && /^ep-flat-term-betxfq9o(?:-pooler)?\./.test(new URL(dbUrl).hostname);
+if ((isProduction && !process.env.MIGRATION_DATABASE_URL) ||
+    (!explicitTarget && dbUrl && (process.env.NEON_BRANCH !== 'dev-v4-hardening' ||
+    !new URL(dbUrl).hostname.startsWith('ep-still-base-be03gl5x.')))) {
+  console.error('Refusing implicit database target. Set MIGRATION_DATABASE_URL explicitly after verifying the target branch.');
+  process.exit(1);
+}
 if (!dbUrl) {
   console.error('ERROR: MIGRATION_DATABASE_URL or DATABASE_URL must be set');
   process.exit(1);
@@ -469,18 +477,23 @@ async function runMigrations() {
 
     const migrationsDir = path.resolve(process.cwd(), 'db/migrations');
     const files = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
+    const applied = new Set((await client.query('SELECT filename FROM schema_migrations')).rows.map(row => row.filename));
 
     for (const file of files) {
-      const check = await client.query('SELECT 1 FROM schema_migrations WHERE filename = $1', [file]);
-      if (check.rows.length > 0) {
-        console.log(`- Skipping already applied migration: ${file}`);
-        continue;
-      }
-
-      const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
-      console.log(`Applying ${file}...`);
+      if (applied.has(file)) continue;
       await client.query('BEGIN');
       try {
+        // Recheck under a transaction lock so concurrent runners cannot both apply a file.
+        await client.query("SET LOCAL lock_timeout = '10s'");
+        await client.query('LOCK TABLE schema_migrations IN SHARE ROW EXCLUSIVE MODE');
+        const check = await client.query('SELECT 1 FROM schema_migrations WHERE filename = $1', [file]);
+        if (check.rows.length > 0) {
+          await client.query('COMMIT');
+          console.log(`- Skipping already applied migration: ${file}`);
+          continue;
+        }
+        const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
+        console.log(`Applying ${file}...`);
         await client.query(sql);
         await client.query('INSERT INTO schema_migrations (filename) VALUES ($1)', [file]);
         await client.query('COMMIT');

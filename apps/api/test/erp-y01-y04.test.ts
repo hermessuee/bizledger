@@ -325,6 +325,68 @@ describe.skipIf(!isSafeDevDb)('ERP-Y01..Y04 Final End-to-End Live PostgreSQL Sui
     expect(await dbBalance('2010')).toBe(ap);
   }, 360000);
 
+  it('verifies readiness and prevents duplicate goods returns through PostgreSQL reload', async () => {
+    const health = await app.request('/api/health');
+    expect(health.status, await health.text()).toBe(200);
+    const item = await seedItem('Linked return', 'RET-' + Date.now(), 10000, 15000);
+    await postDoc('purchase_bill', vendorId, item, 10, 10000);
+    const sale = await postDoc('sales_invoice', customerId, item, 10, 15000);
+    const submit = () => app.request('/api/v1/documents', {
+      method: 'POST', headers: authHeaders(ownerToken),
+      body: JSON.stringify({
+        docType: 'credit_note', originalDocId: sale.id, docDate: '2026-04-10',
+        partyId: customerId, warehouseId: whId, placeOfSupply: '32', autoPost: true,
+        subtotal: 150000, taxTotal: 0, roundOff: 0, total: 150000,
+        lines: [{ ...sale.lines[0], sourceLineId: sale.lines[0].id }],
+      }),
+    });
+    const attempts = await Promise.all([submit(), submit()]);
+    expect(attempts.map(r => r.status).sort()).toEqual([201, 409]);
+    expect(await memoryStore.hydrateFromDatabase(rawDbUrl)).toBe(true);
+    expect((await submit()).status).toBe(409);
+    const result = await pool.query('SELECT stock_qty FROM items WHERE id=$1', [item.id]);
+    expect(Number(result.rows[0].stock_qty)).toBe(10);
+  }, 240000);
+
+  it('retains lot pricing and partial GRN accruals through PostgreSQL reload and rebilling', async () => {
+    const post = async (path: string, body: unknown, status = 201) => {
+      const res = await app.request('/api/v1/' + path, {
+        method: 'POST', headers: authHeaders(ownerToken), body: JSON.stringify(body),
+      });
+      const json: any = await res.json();
+      expect(res.status, JSON.stringify(json)).toBe(status);
+      return json;
+    };
+    const docDate = '2026-04-10';
+    const item = await seedItem('Partial GRN', 'PART-' + Date.now(), 10005, 15000);
+    const base = await dbBalance('1090');
+    const { document: draft } = await post('documents', {
+      docType: 'sales_invoice', docDate, partyId: customerId, placeOfSupply: '32',
+      subtotal: 560000, taxTotal: 0, roundOff: 0, total: 560000, status: 'draft',
+      lines: [{ description: 'Lot', qty: 101, rate: 560000, isFixedRate: true, unit: 'KG',
+        discount: 0, gstRate: 0, cgst: 0, sgst: 0, igst: 0, lineTotal: 560000 }],
+    });
+    const { document: grn } = await post('purchase-ops/documents', {
+      docKind: 'grn', docDate, partyId: vendorId, warehouseId: whId,
+      lines: [{ itemId: item.id, qty: 2, rate: 10005, discountPercent: 10, gstRate: 0 }],
+    });
+    const bill = async () => (await post('purchase-ops/documents/' + grn.id + '/convert-to-bill', {
+      docDate, overrideConfirmed: true,
+      lines: [{ itemId: item.id, sourceLineId: grn.lines[0].id, qty: 1, rate: 10005 }],
+    })).bill;
+    const first = await bill();
+    expect(await memoryStore.hydrateFromDatabase(rawDbUrl)).toBe(true);
+    const reloaded = (id: string) => memoryStore.documents.find(d => d.id === id)!.lines[0];
+    expect(reloaded(draft.id)).toMatchObject({ isFixedRate: true, lineTotal: 560000 });
+    expect(reloaded(first.id).allocatedAccrual).toBe(9004);
+    expect((await bill()).lines[0].allocatedAccrual).toBe(9005);
+    expect(await dbBalance('1090')).toBe(base);
+    await post('documents/' + first.id + '/void', {}, 200);
+    expect(await memoryStore.hydrateFromDatabase(rawDbUrl)).toBe(true);
+    expect((await bill()).lines[0].allocatedAccrual).toBe(9004);
+    expect(await dbBalance('1090')).toBe(base);
+  }, 360000);
+
   it('GRN price variance follows the pre-billing sale through cancellation and bill reversal', async () => {
     const item = await seedItem('GRN Item', 'GRN-' + Date.now(), 10000, 15000);
     const inv = await dbBalance('1060');

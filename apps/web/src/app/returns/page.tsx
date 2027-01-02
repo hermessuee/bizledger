@@ -4,7 +4,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { AppShell } from '@/components/layout/AppShell';
 import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
-import { formatPaise, paiseToWords } from '@bizledger/shared';
+import { formatPaise, paiseToWords, priceReturnLine, returnRoundOff } from '@bizledger/shared';
 import { downloadCreditNotePdf, CreditNotePdfData } from '@/lib/pdf';
 import {
   RotateCcw,
@@ -30,6 +30,11 @@ interface ReturnLineItem {
   description: string;
   hsnSac?: string;
   originalQty: number;
+  source: Parameters<typeof priceReturnLine>[0];
+  prior: Parameters<typeof priceReturnLine>[1];
+  isFixedRate: boolean;
+  discount: number;
+  taxable: number;
   returnQty: number;
   unit: string;
   rate: number; // in paise
@@ -123,78 +128,35 @@ export default function ReturnsPage() {
       setPlaceOfSupply(doc.placeOfSupply);
     }
 
-    // Default to Part Return with 0 quantity so user can choose what to return
-    const lines: ReturnLineItem[] = (doc.lines || []).map((l: any) => ({
-      id: crypto.randomUUID(),
-      itemId: l.itemId,
-      description: l.description,
-      hsnSac: l.hsnSac,
-      originalQty: l.qty || 1,
-      returnQty: l.qty || 1, // initial set to 100%
-      unit: l.unit || 'PCS',
-      rate: l.rate,
-      gstRate: l.gstRate || 0,
-      cgst: l.cgst || 0,
-      sgst: l.sgst || 0,
-      igst: l.igst || 0,
-      lineTotal: l.lineTotal || (l.rate * (l.qty || 1)),
-    }));
-
-    setReturnLines(lines);
-  };
-
-  // One-click: Return Full Bill
-  const handleReturnFullBill = () => {
-    setReturnLines((prev) =>
-      prev.map((l) => {
-        const taxable = l.rate * l.originalQty;
-        const taxRate = l.gstRate;
-        const isInterState = placeOfSupply !== (business?.stateCode || '32');
-        let cgst = 0, sgst = 0, igst = 0;
-        if (isInterState) {
-          igst = Math.round((taxable * taxRate) / 100);
-        } else {
-          cgst = Math.round((taxable * (taxRate / 2)) / 100);
-          sgst = cgst;
-        }
+    setFormError(null);
+    const prior = returnsList.filter(n => n.sourceDocKind === 'return' && n.sourceDocId === docId && n.status === 'posted');
+    try {
+      const lines = doc.lines.map((source: any) => {
+        const previous = prior.flatMap(n => n.lines).filter(l => l.sourceLineId === source.id);
+        const { remaining } = priceReturnLine(source, previous, 0);
         return {
-          ...l,
-          returnQty: l.originalQty,
-          cgst,
-          sgst,
-          igst,
-          lineTotal: taxable + cgst + sgst + igst,
+          id: source.id, itemId: source.itemId, description: source.description,
+          unit: source.unit || 'PCS', hsnSac: source.hsnSac, gstRate: source.gstRate,
+          source, prior: previous, originalQty: remaining, returnQty: remaining,
+          ...priceReturnLine(source, previous, remaining),
         };
-      })
-    );
+      }).filter((l: ReturnLineItem) => l.originalQty > 0);
+      setReturnLines(lines);
+      if (!lines.length) setFormError('All items on this document have already been returned.');
+    } catch {
+      setReturnLines([]);
+      setFormError('Return history does not reconcile. Check the original document and earlier notes.');
+    }
   };
 
-  // Update line return quantity
+  const handleReturnFullBill = () => handleSelectOriginalDoc(selectedDocId);
+
   const handleUpdateLineQty = (lineId: string, qty: number) => {
-    setReturnLines((prev) =>
-      prev.map((l) => {
-        if (l.id !== lineId) return l;
-        const safeQty = Math.max(0, Math.min(qty, l.originalQty));
-        const taxable = l.rate * safeQty;
-        const taxRate = l.gstRate;
-        const isInterState = placeOfSupply !== (business?.stateCode || '32');
-        let cgst = 0, sgst = 0, igst = 0;
-        if (isInterState) {
-          igst = Math.round((taxable * taxRate) / 100);
-        } else {
-          cgst = Math.round((taxable * (taxRate / 2)) / 100);
-          sgst = cgst;
-        }
-        return {
-          ...l,
-          returnQty: safeQty,
-          cgst,
-          sgst,
-          igst,
-          lineTotal: taxable + cgst + sgst + igst,
-        };
-      })
-    );
+    setReturnLines(prev => prev.map(l => {
+      if (l.id !== lineId) return l;
+      const returnQty = Number(Math.max(0, Math.min(qty, l.originalQty)).toFixed(3));
+      return { ...l, returnQty, ...priceReturnLine(l.source, l.prior, returnQty) };
+    }));
   };
 
   // Remove line from return
@@ -208,13 +170,15 @@ export default function ReturnsPage() {
     let subtotal = 0;
     let taxTotal = 0;
     for (const l of activeLines) {
-      const taxable = l.rate * l.returnQty;
+      const taxable = l.taxable;
       subtotal += taxable;
       taxTotal += (l.cgst || 0) + (l.sgst || 0) + (l.igst || 0);
     }
-    const total = subtotal + taxTotal;
-    return { subtotal, taxTotal, total, count: activeLines.length };
-  }, [returnLines]);
+    const original = availableOriginalDocs.find(d => d.id === selectedDocId);
+    const prior = returnsList.filter(n => n.sourceDocKind === 'return' && n.sourceDocId === selectedDocId && n.status === 'posted');
+    const roundOff = original ? returnRoundOff(original, prior, subtotal + taxTotal) : 0;
+    return { subtotal, taxTotal, roundOff, total: subtotal + taxTotal + roundOff, count: activeLines.length };
+  }, [returnLines, selectedDocId, availableOriginalDocs, returnsList]);
 
   // Submit return
   const handleSubmitReturn = async () => {
@@ -240,12 +204,14 @@ export default function ReturnsPage() {
       partyId: selectedPartyId,
       docDate: returnDate,
       placeOfSupply,
+      branchId: origDoc?.branchId,
+      warehouseId: origDoc?.warehouseId,
       originalDocId: selectedDocId || null,
       originalDocNo: origDoc?.docNo || null,
       returnReason,
       subtotal: formTotals.subtotal,
       taxTotal: formTotals.taxTotal,
-      roundOff: 0,
+      roundOff: formTotals.roundOff,
       total: formTotals.total,
       autoPost: true, // Post immediately to update ledger
       lines: activeLines.map((l) => ({
@@ -255,7 +221,9 @@ export default function ReturnsPage() {
         unit: l.unit || 'PCS',
         qty: l.returnQty,
         rate: l.rate,
-        discount: 0,
+        sourceLineId: l.id,
+        isFixedRate: l.isFixedRate,
+        discount: l.discount,
         gstRate: l.gstRate,
         cgst: l.cgst,
         sgst: l.sgst,
@@ -680,7 +648,7 @@ export default function ReturnsPage() {
                           onClick={handleReturnFullBill}
                           className="px-3 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-md text-xs transition shadow-xs"
                         >
-                          Return Full Bill (100% Qty)
+                          Return all remaining items
                         </button>
                       </div>
                     )}
@@ -696,7 +664,7 @@ export default function ReturnsPage() {
                         <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-500 font-bold uppercase text-[10px] border-b">
                           <tr>
                             <th className="py-2.5 px-3">Item Description</th>
-                            <th className="py-2.5 px-3 text-center">Billed Qty</th>
+                            <th className="py-2.5 px-3 text-center">Remaining Qty</th>
                             <th className="py-2.5 px-3 text-center w-28">Return Qty</th>
                             <th className="py-2.5 px-3 text-center">Unit</th>
                             <th className="py-2.5 px-3 text-right">Rate</th>
@@ -719,6 +687,7 @@ export default function ReturnsPage() {
                                 <input
                                   type="number"
                                   min="0"
+                                  step="0.001"
                                   max={line.originalQty}
                                   value={line.returnQty}
                                   onChange={(e) => handleUpdateLineQty(line.id, Number(e.target.value))}
@@ -729,7 +698,7 @@ export default function ReturnsPage() {
                                 {line.unit}
                               </td>
                               <td className="py-2.5 px-3 text-right font-mono">
-                                ₹ {formatPaise(line.rate)}
+                                ₹ {formatPaise(line.rate)}{line.isFixedRate ? " (lot)" : ""}
                               </td>
                               <td className="py-2.5 px-3 text-right font-mono">
                                 {line.gstRate}%

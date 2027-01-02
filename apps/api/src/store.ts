@@ -218,6 +218,8 @@ export class MemoryStore {
       id: string;
       itemId?: string | null;
       sourceLineId?: string | null;
+      isFixedRate?: boolean;
+      allocatedAccrual?: number;
       description: string;
       hsnSac?: string | null;
       qty: number;
@@ -853,7 +855,7 @@ export class MemoryStore {
       const prevQty = Number(item.stockQty) || 0;
       const prevAvg = Number(item.avgCost ?? item.purchasePrice ?? 0);
 
-      let unitCost = prevAvg || Math.round(Number(line.rate || 0));
+      let unitCost = prevAvg;
       if (doc.docType === 'purchase_bill') {
         const purUnitRate = Math.round(lineTaxable / qty);
         unitCost = purUnitRate;
@@ -865,7 +867,8 @@ export class MemoryStore {
           if (!item.purchasePrice) item.purchasePrice = purUnitRate;
         }
       } else if (doc.docType === 'debit_note') {
-        if (item.trackStock) trackedSubtotal += lineTaxable;
+        // Remove the returned units at carrying cost, independent of the vendor credit.
+        if (item.trackStock) trackedSubtotal += Math.round(qty * unitCost);
       } else if (doc.docType === 'sales_invoice' || doc.docType === 'credit_note') {
         if (item.trackStock && unitCost > 0) {
           totalCogs += Math.round(qty * unitCost);
@@ -1204,15 +1207,14 @@ export class MemoryStore {
       }
     } else if (doc.docType === 'debit_note') {
       lines.push({ accountId: reApAccount.id, partyId: doc.partyId, debit: doc.total, credit: 0 });
-      const invPortion = reInventoryAccount ? Math.min(doc.subtotal, stockOutcome.trackedSubtotal) : 0;
-      const expPortion = doc.subtotal - invPortion;
-      if (invPortion > 0 && reInventoryAccount) {
-        lines.push({ accountId: reInventoryAccount.id, debit: 0, credit: invPortion });
+      const inventoryCost = stockOutcome.trackedSubtotal;
+      if (inventoryCost && reInventoryAccount) {
+        lines.push({ accountId: reInventoryAccount.id, debit: 0, credit: inventoryCost });
       }
-      if (expPortion > 0) {
-        lines.push({ accountId: rePurchasesAccount.id, debit: 0, credit: expPortion });
-      } else if (invPortion === 0) {
-        lines.push({ accountId: rePurchasesAccount.id, debit: 0, credit: doc.subtotal });
+      // Non-stock charges and supplier-vs-average cost variance belong in Purchases.
+      const difference = doc.subtotal - inventoryCost;
+      if (difference !== 0) {
+        lines.push({ accountId: rePurchasesAccount.id, debit: Math.max(0, -difference), credit: Math.max(0, difference) });
       }
       if (totalCgst > 0 && reInputCgst) lines.push({ accountId: reInputCgst.id, debit: 0, credit: totalCgst });
       if (totalSgst > 0 && reInputSgst) lines.push({ accountId: reInputSgst.id, debit: 0, credit: totalSgst });

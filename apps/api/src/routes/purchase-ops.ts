@@ -28,6 +28,33 @@ import {
   ensureSystemAccount,
 } from '../enterprise-utils';
 
+// Called under the source GRN row lock. A supplier price override changes the
+// bill's taxable amount, never the portion already released from account 1090.
+export function priorGrnAccruals(rows: Array<{
+  bill: string; source: string; qty: number; amount: number; cleared: number;
+}>) {
+  const totals = new Map<string, { qty: number; amount: number }>();
+  const outstanding = new Map<string, number>();
+  for (const row of rows) {
+    if (!row.source || !Number.isSafeInteger(row.amount) || row.amount < 0 || !(row.qty > 0)) {
+      throw accrualMismatch();
+    }
+    outstanding.set(row.bill, (outstanding.get(row.bill) ?? row.cleared) - row.amount);
+    const total = totals.get(row.source) ?? { qty: 0, amount: 0 };
+    total.qty += row.qty;
+    total.amount += row.amount;
+    totals.set(row.source, total);
+  }
+  if ([...outstanding.values()].some(amount => amount !== 0)) throw accrualMismatch();
+  return totals;
+}
+
+function accrualMismatch() {
+  return Object.assign(new Error('Prior GRN bills do not reconcile to receipt quantities and account 1090.'), {
+    status: 409, code: 'GRN_ACCRUAL_MISMATCH',
+  });
+}
+
 const purchaseOps = new Hono<AppContext>();
 purchaseOps.use('/*', authMiddleware);
 
@@ -845,7 +872,8 @@ purchaseOps.post('/documents/:id/convert-to-bill', requirePermission('purchase_b
       memoryStore.runAtomic(async (client) => {
         if (client) {
           const lockRes = await client.query(`SELECT status, lines, version FROM purchase_documents WHERE id = $1 AND business_id = $2 FOR UPDATE`, [grn.id, businessId]);
-          if (lockRes.rowCount && lockRes.rows[0]) {
+          if (!lockRes.rows[0]) throw Object.assign(new Error('GRN not found'), { status: 404, code: 'NOT_FOUND' });
+          if (lockRes.rows[0]) {
             grn.status = lockRes.rows[0].status;
             grn.lines = Array.isArray(lockRes.rows[0].lines) ? lockRes.rows[0].lines : grn.lines;
             grn.version = Number(lockRes.rows[0].version || grn.version);
@@ -977,6 +1005,37 @@ purchaseOps.post('/documents/:id/convert-to-bill', requirePermission('purchase_b
           qtyAtBilling: number;
           billedQty: number;
         }> = [];
+        // Use actual posted bills, including those written by another API instance.
+        // For older rows without allocation metadata, recover the receipt value
+        // from the price adjustment, or the net line value for unchanged prices.
+        const prior = client ? priorGrnAccruals((await client.query(
+          `SELECT d.id AS bill, dl.source_line_id AS source, dl.qty,
+                  COALESCE((to_jsonb(dl)->>'allocated_accrual')::bigint, p.orig_value,
+                           dl.line_total - dl.cgst - dl.sgst - dl.igst) AS amount,
+                  (SELECT SUM(jl.debit - jl.credit) FROM journal_lines jl
+                     JOIN accounts a ON a.id = jl.account_id
+                    WHERE jl.entry_id = d.entry_id AND a.business_id = d.business_id AND a.code = '1090') AS cleared
+             FROM documents d JOIN document_lines dl ON dl.document_id = d.id
+             LEFT JOIN purchase_price_adjustments p ON p.business_id = d.business_id
+               AND p.document_id = d.id AND p.grn_line_id = dl.source_line_id AND p.reversed_at IS NULL
+            WHERE d.business_id = $1 AND d.source_doc_id = $2
+              AND d.doc_type = 'purchase_bill' AND d.status = 'posted'`,
+          [businessId, grn.id]
+        )).rows.map(r => ({
+          bill: r.bill, source: r.source, qty: Number(r.qty), amount: Number(r.amount),
+          cleared: r.cleared == null ? NaN : Number(r.cleared),
+        }))) : priorGrnAccruals(memoryStore.documents
+          .filter(d => d.businessId === businessId && d.docType === 'purchase_bill' &&
+            d.status === 'posted' && d.sourceDocId === grn.id)
+          .flatMap(d => {
+            const account = memoryStore.accounts.find(a => a.businessId === businessId && a.code === '1090');
+            const cleared = memoryStore.journalEntries.find(j => j.id === d.entryId)?.lines
+              .filter(j => j.accountId === account?.id).reduce((sum, j) => sum + j.debit - j.credit, 0);
+            return d.lines.map(l => ({
+              bill: d.id, source: l.sourceLineId || '', qty: l.qty, cleared: cleared ?? NaN,
+              amount: l.allocatedAccrual ?? (l.lineTotal - l.cgst - l.sgst - l.igst),
+            }));
+          }));
         let accrualClearTotal = 0;
         let invVariance = 0;
         let expenseVariance = 0;
@@ -1019,25 +1078,12 @@ purchaseOps.post('/documents/:id/convert-to-bill', requirePermission('purchase_b
           const isFinalQty = Math.abs(nextQty - Number(l.qty)) <= 0.0001;
           const origLineTotalAccrual = grnLineNetValue(l, Number(l.qty));
 
-          // Sum accrual already cleared by active posted bills referencing this GRN line
-          let activePriorAllocated = 0;
-          let foundActiveBills = false;
-          for (const d of memoryStore.documents) {
-            if (d.businessId !== businessId || d.docType !== 'purchase_bill' || d.status === 'void' || d.sourceDocId !== grn.id) continue;
-            for (const bl of d.lines || []) {
-              if ((bl as any).sourceLineId === l.id) {
-                foundActiveBills = true;
-                activePriorAllocated += Number((bl as any).allocatedAccrual ?? (Number(bl.qty) * Number(bl.rate) - Number(bl.discount || 0)));
-              }
-            }
-          }
-
-          let lineAccrual: number;
-          if (isFinalQty && foundActiveBills) {
-            lineAccrual = origLineTotalAccrual - Math.round(activePriorAllocated);
-          } else {
-            lineAccrual = grnLineNetValue(l, nextQty) - grnLineNetValue(l, prevQty);
-          }
+          const previous = prior.get(l.id) ?? { qty: 0, amount: 0 };
+          if (Math.abs(previous.qty - prevQty) > 0.0001) throw accrualMismatch();
+          const remaining = origLineTotalAccrual - previous.amount;
+          if (remaining < 0) throw accrualMismatch();
+          const lineAccrual = isFinalQty ? remaining
+            : Math.min(remaining, grnLineNetValue(l, nextQty) - grnLineNetValue(l, prevQty));
 
           const lineGross = Math.round(qty * rate);
           const lineDiscPct = ov ? 0 : Number(l.discountPercent || 0);

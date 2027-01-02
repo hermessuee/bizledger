@@ -422,7 +422,7 @@ distribution.post('/van-loads', requirePermission('distribution', 'create'), asy
               itemId: li.itemId,
               warehouseId: whId,
               deltaQty: -li.loadedQty,
-              unitCost: item.avgCost || item.purchasePrice || 0,
+              unitCost: item.avgCost ?? item.purchasePrice ?? 0,
               refType: 'van_load',
               refId: vl.id,
               notes: `Van dispatch ${vl.loadNo}`,
@@ -512,7 +512,7 @@ distribution.post('/van-loads/:id/settle', requirePermission('distribution', 'ed
               itemId: loaded.itemId,
               warehouseId: whId,
               deltaQty: returned,
-              unitCost: item.avgCost || item.purchasePrice || 0,
+              unitCost: item.avgCost ?? item.purchasePrice ?? 0,
               refType: 'van_return',
               refId: vl.id,
               notes: `Van return ${vl.loadNo}`,
@@ -1005,7 +1005,7 @@ distribution.get('/kpi', requireAnyPermission([['distribution', 'view'], ['repor
     const dseInvoices = invoices.filter((inv) => invoiceDseByDocId.get(inv.id) === dse.id);
     const grossAchieved = dseInvoices.reduce((s, inv) => s + inv.total, 0);
     const dseReturns = returns
-      .filter((cn: any) => cn.originalDocId && invoiceDseByDocId.get(cn.originalDocId) === dse.id)
+      .filter((cn: any) => invoiceDseByDocId.get(cn.sourceDocKind === 'return' ? cn.sourceDocId : cn.originalDocId) === dse.id)
       .reduce((s, cn) => s + cn.total, 0);
     const netAchieved = cfg.srnMode === 'net_deduct_from_dse' ? grossAchieved - dseReturns : grossAchieved;
     const proratedTarget = Math.round((dse.monthlyTarget * periodDays) / 30);

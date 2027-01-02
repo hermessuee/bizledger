@@ -11,6 +11,7 @@ import {
   RecurringTemplate,
   ExpenseClaim,
   GstComplianceRecord,
+  grossLineAmount,
   EWB_NUMBER_REGEX,
   CEWB_NUMBER_REGEX,
 } from '@bizledger/shared';
@@ -64,9 +65,20 @@ function isDefinitiveCancelRejection(status: number, json: any): boolean {
   return true;
 }
 
+export function protectsActiveGstOperations(index: {
+  indisunique: boolean; indisvalid: boolean; indisready: boolean; keys: string[]; predicate: string | null;
+}) {
+  if (!index.indisunique || !index.indisvalid || !index.indisready ||
+      index.keys?.length !== 2 || index.keys[0] !== 'business_id' || index.keys[1] !== 'operation_key') return false;
+  // pg_get_expr renders NOT IN on a text column as <> ALL (ARRAY[...]).
+  // Accept only the predicate of migration 018, ignoring formatting and text casts.
+  const predicate = (index.predicate ?? '').replace(/::text/g, '').replace(/[()\s]/g, '');
+  return predicate === "operation_keyISNOTNULLANDstatus<>ALLARRAY['cancelled','failed']";
+}
+
 // STAB-02: Fail closed in DB-backed mode before any external GST submission if required
 // uniqueness index / operation_key / RCM schema support is missing or invalid.
-async function checkGstSubmissionSchemaReady(
+export async function checkGstSubmissionSchemaReady(
   pool: any,
   recordType: string
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
@@ -80,7 +92,10 @@ async function checkGstSubmissionSchemaReady(
       return { ok: false, reason: 'Missing required column gst_compliance_records.operation_key (migration 018).' };
     }
     const idxRes = await pool.query(
-      `SELECT i.indisunique, i.indisvalid, i.indisready, pg_get_indexdef(i.indexrelid) AS indexdef
+      `SELECT i.indisunique, i.indisvalid, i.indisready, ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(attnum, pos)
+                      LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                     WHERE k.pos <= i.indnkeyatts ORDER BY k.pos) AS keys,
+              pg_get_expr(i.indpred, i.indrelid) AS predicate
        FROM pg_index i
        JOIN pg_class c ON c.oid = i.indexrelid
        JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -92,8 +107,7 @@ async function checkGstSubmissionSchemaReady(
     if (!idx) {
       return { ok: false, reason: 'Missing required unique index idx_gst_compliance_active_op_key (migration 018).' };
     }
-    const idxDef = String(idx.indexdef || '').toLowerCase();
-    if (!idx.indisunique || !idx.indisvalid || !idx.indisready || !idxDef.includes('business_id') || !idxDef.includes('operation_key')) {
+    if (!protectsActiveGstOperations(idx)) {
       return { ok: false, reason: 'Index idx_gst_compliance_active_op_key is not valid, ready, unique, or does not cover (business_id, operation_key).' };
     }
     if (recordType === 'rcm_self_invoice') {
@@ -1193,7 +1207,7 @@ financeGst.post('/gst/records', requireAnyPermission([['gst_compliance', 'create
       HsnCd: String(l.hsnSac || '').trim(),
       Qty: Number(l.qty || 0),
       Unit: l.unit || 'PCS',
-      TotAmt: Number(l.rate || 0) * Number(l.qty || 0),
+      TotAmt: grossLineAmount(l),
       Discount: Number(l.discount || 0),
       GstRt: Number(l.gstRate || 0),
       CgstAmt: Number(l.cgst || 0),
@@ -1755,6 +1769,8 @@ financeGst.post('/gst/records/:id/sync-status', requireAnyPermission([['gst_comp
   }
   const endpointType = rec.recordType === 'rcm_self_invoice' ? 'einvoice' : rec.recordType;
   const lookupKey = rec.providerRequestId || rec.irn || rec.ewbNo || rec.refNo;
+  const observedAttempt = rec.meta?.cancelAttemptId;
+  const observedStatus = rec.status;
   const syncController = new AbortController();
   const syncTimer = setTimeout(() => syncController.abort(), 15000);
   let res: Response;
@@ -1802,6 +1818,9 @@ financeGst.post('/gst/records/:id/sync-status', requireAnyPermission([['gst_comp
         return;
       }
 
+      // A status response started before a new cancellation cannot settle it.
+      if (authStatus !== observedStatus || authMeta.cancelAttemptId !== observedAttempt ||
+          (respJson.cancelAttemptId != null && respJson.cancelAttemptId !== observedAttempt)) return;
       const syncEwbNo = respJson.ewbNo != null ? String(respJson.ewbNo).trim() : '';
       const syncCewbNo = respJson.cewbNo != null ? String(respJson.cewbNo).trim() : '';
       const isIrnType = rec.recordType === 'einvoice' || rec.recordType === 'rcm_self_invoice';
@@ -1820,7 +1839,7 @@ financeGst.post('/gst/records/:id/sync-status', requireAnyPermission([['gst_comp
 
       // When cancellation is pending, a valid existing IRN/EWB alone MUST NOT clear cancellation_pending
       if (authStatus === 'cancellation_pending') {
-        if (isDefinitiveSyncCancelReject) {
+        if (isDefinitiveSyncCancelReject && observedAttempt && respJson.cancelAttemptId === observedAttempt) {
           rec.status = authMeta?.prevStatus || 'generated';
           rec.verificationStatus = 'verified';
           rec.meta = { ...authMeta, cancelRejectedAt: new Date().toISOString() };

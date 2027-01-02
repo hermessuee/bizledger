@@ -8,6 +8,7 @@ import {
   formatPaise,
   calculateLineTax,
   calculateRoundOff,
+  usesFixedRate,
   GST_RATES,
   INDIAN_STATES,
   ITEM_UNITS,
@@ -434,6 +435,12 @@ export default function InvoicesPage() {
       );
       return;
     }
+    const modes = new Set<boolean>((doc.lines || []).map(usesFixedRate));
+    if (modes.size > 1) {
+      alert('This document mixes lot and unit prices. Editing it here would change the totals.');
+      return;
+    }
+    setIsFixedRate(modes.has(true));
     setEditingDocId(doc.id);
     setEditingDocStatus(doc.status || 'draft');
     setTargetBusinessId(doc.businessId || '');
@@ -457,7 +464,7 @@ export default function InvoicesPage() {
           qty: l.qty,
           rateRupees: (l.rate || 0) / 100,
           discountPercent: l.discountPercent !== undefined ? l.discountPercent : (
-            l.discount && l.rate && l.qty ? Math.round(((l.discount / (l.rate * l.qty)) * 100) * 100) / 100 : 0
+            l.discount && l.rate && l.qty ? Math.round(((l.discount / (usesFixedRate(l) ? l.rate : l.rate * l.qty)) * 100) * 100) / 100 : 0
           ),
           gstRate: l.gstRate !== undefined ? l.gstRate : 0,
         }))

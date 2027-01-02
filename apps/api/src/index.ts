@@ -17,7 +17,7 @@ import { bankingRoutes } from './routes/banking';
 import { salesOpsRoutes } from './routes/sales-ops';
 import { purchaseOpsRoutes } from './routes/purchase-ops';
 import { inventoryOpsRoutes } from './routes/inventory-ops';
-import { financeGstRoutes } from './routes/finance-gst';
+import { financeGstRoutes, checkGstSubmissionSchemaReady } from './routes/finance-gst';
 import { enterpriseRoutes } from './routes/enterprise';
 import { distributionRoutes } from './routes/distribution';
 import { hrCrmMfgRoutes } from './routes/hr-crm-mfg';
@@ -138,7 +138,7 @@ app.onError((err: any, c) => {
   );
 });
 
-// Readiness / Health check verifying live PostgreSQL connectivity, required migrations (013/014), schema & hydration
+// Readiness requires the migration ledger and the actual schema used by posting.
 app.get('/api/health', async (c) => {
   const pool = memoryStore.getPool();
   const hasDbUrl = Boolean(c.env?.DATABASE_URL || process.env.DATABASE_URL);
@@ -170,7 +170,6 @@ app.get('/api/health', async (c) => {
   }
 
   try {
-    await pool.query('SELECT 1');
     const reqTables = await pool.query(
       `SELECT
          to_regclass('public.documents') IS NOT NULL AS docs,
@@ -183,11 +182,12 @@ app.get('/api/health', async (c) => {
          to_regclass('public.recurring_executions') IS NOT NULL AS re,
          to_regclass('public.idempotency_keys') IS NOT NULL AS ik,
          to_regclass('public.purchase_price_adjustments') IS NOT NULL AS ppa,
+         to_regclass('public.purchase_cost_allocations') IS NOT NULL AS pca,
          to_regclass('public.schema_migrations') IS NOT NULL AS sm`
     );
     const tRow = reqTables.rows[0] || {};
     const tablesOk = Boolean(
-      tRow.docs && tRow.jes && tRow.rts && tRow.cds && tRow.dba && tRow.fad && tRow.fadr && tRow.re && tRow.ik && tRow.ppa && tRow.sm
+      tRow.docs && tRow.jes && tRow.rts && tRow.cds && tRow.dba && tRow.fad && tRow.fadr && tRow.re && tRow.ik && tRow.ppa && tRow.pca && tRow.sm
     );
 
     let migrationsOk = false;
@@ -195,9 +195,11 @@ app.get('/api/health', async (c) => {
     if (tablesOk) {
       const migRes = await pool.query(
         `SELECT COUNT(*)::int AS cnt FROM schema_migrations
-         WHERE filename IN ('013_critical_erp_stabilization.sql', '014_final_audit_hardening.sql', '015_final_audit_fa01_fa10.sql')`
+         WHERE filename IN ('013_critical_erp_stabilization.sql', '014_final_audit_hardening.sql', '015_final_audit_fa01_fa10.sql',
+                            '016_purchase_cost_allocations.sql', '017_gst_2027_ewb_rcm.sql',
+                            '018_gst_submission_locks.sql', '019_document_line_values.sql')`
       );
-      migrationsOk = Number(migRes.rows[0]?.cnt || 0) === 3;
+      migrationsOk = Number(migRes.rows[0]?.cnt || 0) === 7;
 
       const colRes = await pool.query(
         `SELECT COUNT(*)::int AS cnt FROM information_schema.columns
@@ -210,9 +212,13 @@ app.get('/api/health', async (c) => {
              OR (table_name = 'businesses' AND column_name = 'maintenance_mode')
              OR (table_name = 'stock_reservations' AND column_name = 'source_line_id')
              OR (table_name = 'stock_movements' AND column_name = 'total_cost')
+             OR (table_name = 'document_lines' AND column_name IN ('source_line_id','is_fixed_rate','allocated_accrual'))
+             OR (table_name = 'documents' AND column_name IN ('source_doc_kind','source_doc_id'))
+             OR (table_name = 'gst_compliance_records' AND column_name IN ('entry_date','cewb_no'))
            )`
       );
-      columnsOk = Number(colRes.rows[0]?.cnt || 0) === 7;
+      columnsOk = Number(colRes.rows[0]?.cnt || 0) === 14 &&
+        (await checkGstSubmissionSchemaReady(pool, 'rcm_self_invoice')).ok;
     }
 
     const schemaOk = tablesOk && migrationsOk && columnsOk;

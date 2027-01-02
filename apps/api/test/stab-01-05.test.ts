@@ -1,8 +1,18 @@
 import crypto from 'crypto';
+import { priceReturnLine, returnRoundOff } from '@bizledger/shared';
 import { describe, it, expect, beforeAll, afterEach, vi } from 'vitest';
 import { app } from '../src/index';
 import { memoryStore } from '../src/store';
 import { exportCompleteBackup, restoreCompleteBackup, computeBackupChecksum } from '../src/backup-service';
+
+import { protectsActiveGstOperations } from '../src/routes/finance-gst';
+import { priorGrnAccruals } from '../src/routes/purchase-ops';
+import { lineAccountingFields, upsertDocumentRel } from '../src/db-relational';
+
+const validIndex = {
+  indisunique: true, indisvalid: true, indisready: true, keys: ['business_id', 'operation_key'],
+  predicate: "((operation_key IS NOT NULL) AND (status <> ALL (ARRAY['cancelled'::text, 'failed'::text])))",
+};
 
 const VALID_IRN = 'e'.repeat(64);
 const VALID_QR = 'eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOnRydWV9.sig';
@@ -98,6 +108,131 @@ describe('STAB-01 through STAB-05 Targeted Stabilization Regression Suite', () =
     vi.restoreAllMocks();
   });
 
+  it('rejects incomplete migration, line column and GST index states even when hydrated', async () => {
+    const original = memoryStore.isHydrated;
+    memoryStore.isHydrated = true;
+    let missing = '';
+    const query = async (sql: string) => {
+      if (sql.includes('to_regclass')) return { rows: [Object.fromEntries(
+        'docs jes rts cds dba fad fadr re ik ppa pca sm'.split(' ').map(k => [k, true]))] };
+      if (sql.includes('FROM schema_migrations')) {
+        expect(sql).toContain('019_document_line_values.sql');
+        return { rows: [{ cnt: missing === 'migration' ? 6 : 7 }] };
+      }
+      if (sql.includes('allocated_accrual')) return { rows: [{ cnt: missing === 'column' ? 13 : 14 }] };
+      if (sql.includes('pg_index')) return { rows: missing === 'index' ? [] : [validIndex] };
+      return { rows: [{ condef: 'rcm_self_invoice' }] };
+    };
+    vi.spyOn(memoryStore, 'getPool').mockReturnValue({ query } as any);
+    try {
+      for (missing of ['', 'migration', 'column', 'index']) {
+        const res = await app.request('/api/health');
+        expect(res.status, missing).toBe(missing ? 503 : 200);
+      }
+    } finally { memoryStore.isHydrated = original; }
+  });
+
+  const send = (path: string, body: unknown) => app.request('/api/v1/' + path, {
+    method: 'POST', headers: hdrs(), body: JSON.stringify(body),
+  });
+  async function postLine(kind: 'sales_invoice' | 'purchase_bill', qty: number, rate: number, itemId?: string, lot = false) {
+    const total = lot ? rate : qty * rate;
+    const res = await send('documents', {
+      docType: kind, docDate: '2027-01-11', partyId: kind === 'sales_invoice' ? custId : vendorId,
+      placeOfSupply: '32', warehouseId: whId, autoPost: true, total, subtotal: total, taxTotal: 0,
+      lines: [{ itemId, description: 'Return item', hsnSac: '1507', qty, rate, isFixedRate: lot, lineTotal: total }],
+    });
+    const json: any = await res.json();
+    expect(res.status, JSON.stringify(json)).toBe(201);
+    return json.document;
+  }
+  function returnBody(doc: any) {
+    const line = doc.lines[0];
+    return {
+      docType: doc.docType === 'sales_invoice' ? 'credit_note' : 'debit_note',
+      originalDocId: doc.id, docDate: '2027-01-12', partyId: doc.partyId, warehouseId: whId,
+      placeOfSupply: '32', autoPost: true, subtotal: doc.subtotal, total: doc.total, taxTotal: 0,
+      lines: [{ ...line, sourceLineId: line.id }],
+    };
+  }
+
+  it('counts posted partial returns against the same original line', async () => {
+    const invoice = await postLine('sales_invoice', 10, 10000);
+    const body = returnBody(invoice);
+    const submit = async (qty: number) => {
+      body.lines[0].qty = qty;
+      body.total = body.subtotal = body.lines[0].lineTotal = qty * 10000;
+      return (await send('documents', body)).status;
+    };
+    expect(await submit(6)).toBe(201);
+    expect(await submit(6)).toBe(409);
+    expect(await submit(4)).toBe(201);
+    expect(await submit(1)).toBe(409);
+  });
+
+  it('caps a lot return at its original value and serializes simultaneous returns, including void and retry', async () => {
+    const lot = await postLine('sales_invoice', 101, 560000, undefined, true);
+    const body = returnBody(lot);
+    const bad = structuredClone(body);
+    bad.lines[0].lineTotal = bad.total = bad.subtotal = 56560000;
+    expect((await send('documents', bad)).status).toBe(409);
+    const responses = await Promise.all([send('documents', body), send('documents', body)]);
+    expect(responses.map(r => r.status).sort()).toEqual([201, 409]);
+    const note = ((await responses.find(r => r.status === 201)!.json()) as any).document;
+    expect(note.total).toBe(560000);
+    expect((await send('documents/' + lot.id + '/void', {})).status).toBe(409);
+    expect((await send('documents/' + note.id + '/void', {})).status).toBe(200);
+    expect((await send('documents', body)).status).toBe(201);
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({
+      irn: VALID_IRN, ackNo: '100200300', signedQrCode: VALID_QR,
+    }))) as any;
+    const gst = await send('finance-gst/gst/records', { recordType: 'einvoice', documentId: lot.id });
+    expect(gst.status).toBe(201);
+    expect(JSON.parse((globalThis.fetch as any).mock.calls[0][1].body).ItemList[0].TotAmt).toBe(560000);
+  });
+
+  it('splits the exact original discount, tax and round-off across partial lot returns', () => {
+    const src = { qty: 3, rate: 10005, isFixedRate: true, discount: 1001, cgst: 810, sgst: 810, igst: 0, lineTotal: 10624 };
+    const first = priceReturnLine(src, [], 1);
+    const last = priceReturnLine(src, [first], 2);
+    expect(first.taxable + last.taxable).toBe(9004);
+    expect(first.lineTotal + last.lineTotal).toBe(10624);
+    expect(first.discount + last.discount).toBe(1001);
+    const original = { total: 10600, roundOff: -24 };
+    const roundOff = returnRoundOff(original, [], first.lineTotal);
+    expect(returnRoundOff(original, [{ total: first.lineTotal + roundOff, roundOff }], last.lineTotal) + roundOff).toBe(-24);
+    expect(() => priceReturnLine(src, [first], 3)).toThrow();
+  });
+
+  it('keeps a free receipt at zero cost and posts supplier variance separately from inventory', async () => {
+    const item: any = { id: crypto.randomUUID(), businessId: bizId, name: 'Cost test', unit: 'PCS', gstRate: 0,
+      trackStock: true, avgCost: 0, purchasePrice: 7000, stockQty: 0, version: 1 };
+    memoryStore.items.push(item);
+    const inv = glBalance('1060'), cogs = glBalance('5060'), purchases = glBalance('5010');
+    const receipt = await send('purchase-ops/documents', {
+      docKind: 'grn', docDate: '2027-01-10', warehouseId: whId, partyId: vendorId,
+      lines: [{ itemId: item.id, qty: 10, rate: 0, gstRate: 0 }],
+    });
+    expect(receipt.status).toBe(201);
+    await postLine('sales_invoice', 10, 20000, item.id);
+    expect(glBalance('5060')).toBe(cogs);
+    expect(glBalance('1060')).toBe(inv);
+    await postLine('purchase_bill', 100, 10000, item.id);
+    const bill = await postLine('purchase_bill', 100, 20000, item.id);
+    const body = returnBody(bill);
+    const res = await send('documents', body);
+    expect(res.status).toBe(201);
+    const note = ((await res.json()) as any).document;
+    expect(item.stockQty).toBe(100);
+    expect(item.avgCost).toBe(15000);
+    expect(glBalance('1060') - inv).toBe(1500000);
+    expect(glBalance('5010') - purchases).toBe(-500000);
+    expect((await send('documents', body)).status).toBe(409);
+    expect((await send('documents/' + note.id + '/void', {})).status).toBe(200);
+    expect(glBalance('1060') - inv).toBe(3000000);
+    expect(glBalance('5010')).toBe(purchases);
+  });
+
   it('STAB-01: Protects cancellation_pending from valid IRN sync, prevents stale timeout/sync overwrite, and serializes concurrent cancels', async () => {
     const rec: any = {
       id: crypto.randomUUID(),
@@ -154,6 +289,16 @@ describe('STAB-01 through STAB-05 Targeted Stabilization Regression Suite', () =
     expect(fetchCount).toBe(1);
     expect(rec.status).toBe('cancellation_pending');
 
+    // A rejection fetched for attempt A arrives after B has reserved cancellation.
+    const attemptA = rec.meta.cancelAttemptId;
+    globalThis.fetch = vi.fn().mockImplementationOnce(async () => {
+      rec.meta = { ...rec.meta, cancelAttemptId: crypto.randomUUID() };
+      return new Response(JSON.stringify({ cancelRejected: true, cancelAttemptId: attemptA }));
+    }) as any;
+    await app.request('/api/v1/finance-gst/gst/records/' + rec.id + '/sync-status', { method: 'POST', headers: hdrs(), body: '{}' });
+    expect(rec.status).toBe('cancellation_pending');
+    expect(rec.meta.cancelAttemptId).not.toBe(attemptA);
+
     // Scenario C: Once confirmed cancelled via sync, stale active IRN sync MUST keep cancelled
     globalThis.fetch = vi.fn().mockResolvedValueOnce(
       new Response(JSON.stringify({ status: 'cancelled', cancelled: true }), { status: 200 })
@@ -190,6 +335,34 @@ describe('STAB-01 through STAB-05 Targeted Stabilization Regression Suite', () =
     const ambig429 = await app.request(`/api/v1/finance-gst/gst/records/${rec2.id}/cancel`, { method: 'POST', headers: hdrs(), body: '{}' });
     expect(ambig429.status).toBe(202);
     expect(rec2.status).toBe('cancellation_pending');
+  });
+
+  it('requires the exact active-operation index keys and predicate', () => {
+    expect(protectsActiveGstOperations(validIndex)).toBe(true);
+    expect(protectsActiveGstOperations({ ...validIndex, keys: [...validIndex.keys, 'id'] })).toBe(false);
+    expect(protectsActiveGstOperations({ ...validIndex, predicate: "status = 'failed'" })).toBe(false);
+  });
+
+  it('persists and reloads lot mode and original accrual independently of the bill amount', async () => {
+    const stored: any[] = [];
+    const client = { query: async (sql: string, values: any[]) => {
+      if (sql.includes('INSERT INTO document_lines')) {
+        const cols = sql.split('(')[1].split(')')[0].split(', ');
+        stored.push(Object.fromEntries(cols.map((key, i) => [key, values[i]])));
+      }
+      return { rows: [{ ready: true, version: 1 }] };
+    }};
+    const line = { id: 'lot', qty: 101, rate: 560000, lineTotal: 560000, isFixedRate: true };
+    await upsertDocumentRel(client as any, { id: 'test', lines: [
+      line, { id: 'bill', qty: 1, rate: 10005, lineTotal: 10005, allocatedAccrual: 9004 },
+    ] });
+    expect(lineAccountingFields(stored[0]).isFixedRate).toBe(true);
+    expect(lineAccountingFields({ ...stored[0], is_fixed_rate: null }).isFixedRate).toBe(true);
+    expect(lineAccountingFields({ ...stored[0], is_fixed_rate: null, line_total: 56560000 }).isFixedRate).toBe(false);
+    const amount = lineAccountingFields(stored[1]).allocatedAccrual!;
+    const row = { bill: 'bill', source: 'line', qty: 1, cleared: 9004, amount };
+    expect(18009 - priorGrnAccruals([row]).get('line')!.amount).toBe(9005);
+    expect(() => priorGrnAccruals([{ ...row, amount: 10005 }])).toThrow(/reconcile/);
   });
 
   it('STAB-02: Fails closed (503 GST_SUBMISSION_SCHEMA_NOT_READY, 0 provider calls) when DB uniqueness protection is missing or invalid', async () => {
@@ -260,7 +433,7 @@ describe('STAB-01 through STAB-05 Targeted Stabilization Regression Suite', () =
         .fn()
         .mockResolvedValueOnce({ rows: [{ exists: 1 }] })
         .mockResolvedValueOnce({
-          rows: [{ indisunique: true, indisvalid: true, indisready: true, indexdef: 'CREATE UNIQUE INDEX idx_gst_compliance_active_op_key ON gst_compliance_records(business_id, operation_key)' }],
+          rows: [validIndex],
         })
         .mockResolvedValueOnce({ rows: [{ condef: "CHECK (record_type IN ('einvoice','ewaybill','gstr2b','tds','tcs','rcm'))" }] }),
     } as any);
@@ -382,6 +555,20 @@ describe('STAB-01 through STAB-05 Targeted Stabilization Regression Suite', () =
 
     // Account 1090 cleared to EXACTLY zero (zero 1-paisa residual!)
     expect(glBalance('1090') - base1090).toBe(0);
+    const undone = await app.request('/api/v1/documents/' + b1.id + '/void', {
+      method: 'POST', headers: hdrs(), body: '{}',
+    });
+    expect(undone.status).toBe(200);
+    expect(glBalance('1090') - base1090).toBe(-9004);
+    const rebill = await app.request('/api/v1/purchase-ops/documents/' + grn.id + '/convert-to-bill', {
+      method: 'POST', headers: hdrs(), body: JSON.stringify({
+        docDate: '2027-01-20', overrideConfirmed: true,
+        lines: [{ sourceLineId: grn.lines[0].id, itemId: it.id, qty: 1, rate: 10005 }],
+      }),
+    });
+    expect(rebill.status).toBe(201);
+    expect(((await rebill.json()) as any).bill.lines[0].allocatedAccrual).toBe(9004);
+    expect(glBalance('1090') - base1090).toBe(0);
   });
 
   it('STAB-05: Backup validation rejects missing warehouseId or batchId on GRN receipt movements', async () => {
@@ -415,6 +602,15 @@ describe('STAB-01 through STAB-05 Targeted Stabilization Regression Suite', () =
     const mvId = grn.lines[0].receiptMovementId;
 
     const dump: any = await exportCompleteBackup({ pool: null, businessId: bizId, isAll: false, user: ownerUser });
+
+    const missingMaster = structuredClone(dump);
+    // Preserve the manifest counts so the reference validation is actually reached.
+    missingMaster.enterprise.itemBatches.find((b: any) => b.id === batchId).id = crypto.randomUUID();
+    delete missingMaster.checksum;
+    missingMaster.checksum = computeBackupChecksum(missingMaster);
+    await expect(restoreCompleteBackup({
+      pool: null, businessId: bizId, isSuperAdmin: true, body: missingMaster, user: ownerUser, dryRun: true,
+    })).rejects.toMatchObject({ status: 400, code: 'INVALID_RECEIPT_MOVEMENT' });
 
     // Missing batchId on movement -> reject
     const noBatch = JSON.parse(JSON.stringify(dump));

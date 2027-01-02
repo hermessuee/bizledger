@@ -8,6 +8,7 @@ import {
   formatPaise,
   calculateLineTax,
   calculateRoundOff,
+  usesFixedRate,
   GST_RATES,
   INDIAN_STATES,
   ITEM_UNITS,
@@ -358,6 +359,12 @@ export default function BillsPage() {
       );
       return;
     }
+    const modes = new Set<boolean>((doc.lines || []).map(usesFixedRate));
+    if (modes.size > 1) {
+      alert('This document mixes lot and unit prices. Editing it here would change the totals.');
+      return;
+    }
+    setIsFixedRate(modes.has(true));
     setEditingDocId(doc.id);
     setEditingDocStatus(doc.status || 'draft');
     setTargetBusinessId(doc.businessId || '');

@@ -173,7 +173,7 @@ describe('AUD-01 through AUD-13 Comprehensive Regression Suite', () => {
     const createRes = await app.request('/api/v1/finance-gst/gst/records', {
       method: 'POST',
       headers: hdrs(),
-      body: JSON.stringify({ recordType: 'rcm', refNo: 'RCM-STAT-01', sectionCode: '9(4)', taxAmount: 1000000, entryDate: '2026-12-10' }),
+      body: JSON.stringify({ recordType: 'rcm', refNo: 'RCM-STAT-01', sectionCode: '9(4)', taxAmount: 1000000, entryDate: new Date().toISOString().slice(0, 10) }),
     });
     expect(createRes.status).toBe(201);
     const rec = ((await createRes.json()) as any).record;

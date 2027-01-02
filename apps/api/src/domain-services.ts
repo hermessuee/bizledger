@@ -4,6 +4,7 @@ import { recordAuditLog } from './audit';
 import { hasMenuPermission } from './middleware/permissions';
 import {
   upsertDocumentRel,
+  lineAccountingFields,
   insertJournalEntryRel,
   insertPaymentRel,
   upsertItemRel,
@@ -17,7 +18,94 @@ import {
 } from './db-relational';
 import { upsertSalesDocRel, upsertPurchaseDocRel, upsertDeliveryRel, upsertItemBatchRel } from './db-enterprise';
 import { lockDocPostDependenciesRel, lockBatchDependenciesRel, ensureSystemAccount } from './enterprise-utils';
-import { ChequeStatus, StockMovement } from '@bizledger/shared';
+import { ChequeStatus, StockMovement, priceReturnLine, returnRoundOff } from '@bizledger/shared';
+
+type StoredDoc = (typeof memoryStore.documents)[number];
+
+export function isReturn(type: string) {
+  return type === 'credit_note' || type === 'debit_note';
+}
+
+// The caller holds the original document lock when editing or voiding it.
+export async function preventOrphanReturns(client: PoolClient | null, doc: StoredDoc) {
+  if (doc.docType !== 'sales_invoice' && doc.docType !== 'purchase_bill') return;
+  const active = client ? (await client.query(
+    "SELECT 1 FROM documents WHERE business_id=$1 AND source_doc_id=$2 AND source_doc_kind='return' AND status='posted' LIMIT 1",
+    [doc.businessId, doc.id])).rows.length : memoryStore.documents.some(d =>
+      d.businessId === doc.businessId && d.sourceDocId === doc.id && d.sourceDocKind === 'return' && d.status === 'posted');
+  if (active) throw httpErr('Void the linked returns before changing this document.', 409, 'ACTIVE_RETURNS');
+}
+
+// Serialize all returns on the same original, then read committed prior notes.
+// Recheck on draft promotion, since another note may have posted in the meantime.
+export async function validateReturnTx(client: PoolClient | null, note: StoredDoc) {
+  if (!isReturn(note.docType)) return;
+  const id = note.sourceDocId;
+  if (!id || note.sourceDocKind !== 'return') {
+    if (note.lines.some(l => l.itemId)) throw httpErr('Select the original document for a goods return.', 400, 'RETURN_SOURCE_REQUIRED');
+    return;
+  }
+  const business = note.businessId;
+  const expected = note.docType === 'credit_note' ? 'sales_invoice' : 'purchase_bill';
+  const source = client ? (await client.query(
+    `SELECT doc_type AS "docType", status, party_id AS "partyId", warehouse_id AS "warehouseId",
+            branch_id AS "branchId", place_of_supply AS "placeOfSupply", total, round_off AS "roundOff"
+       FROM documents WHERE business_id=$1 AND id=$2 FOR UPDATE`, [business, id])).rows[0]
+    : memoryStore.documents.find(d => d.id === id && d.businessId === business);
+  if (!source || source.docType !== expected || source.status !== 'posted' || source.partyId !== note.partyId ||
+      (source.branchId ?? null) !== (note.branchId ?? null) ||
+      (source.warehouseId && source.warehouseId !== note.warehouseId) ||
+      (source.placeOfSupply && source.placeOfSupply !== note.placeOfSupply)) {
+    throw httpErr('Return source, party, branch, warehouse or place of supply does not match.', 409, 'INVALID_RETURN_SOURCE');
+  }
+  const lines: StoredDoc['lines'] = client ? await loadAuthoritativeDocumentLinesRel(client, id) : source.lines;
+  const history: Array<{total: number; roundOff: number; lines: StoredDoc['lines']}> = [];
+  if (client) {
+    const posted = await client.query(
+      "SELECT id, total, round_off FROM documents WHERE business_id=$1 AND source_doc_id=$2 AND source_doc_kind='return' AND status='posted'",
+      [business, id]);
+    for (const row of posted.rows) {
+      history.push({ total: Number(row.total), roundOff: Number(row.round_off), lines: await loadAuthoritativeDocumentLinesRel(client, row.id) });
+    }
+  } else {
+    for (const d of memoryStore.documents) {
+      if (d.businessId === business && d.sourceDocId === id && d.sourceDocKind === 'return' && d.status === 'posted') {
+        history.push({ total: d.total, roundOff: d.roundOff || 0, lines: d.lines });
+      }
+    }
+  }
+  const prior = history.flatMap(d => d.lines);
+  if (prior.some(l => !lines.some(src => src.id === l.sourceLineId))) {
+    throw httpErr('Return history cannot be matched to original lines.', 409, 'INVALID_RETURN_HISTORY');
+  }
+  let net = 0, tax = 0;
+  const seen = new Set<string>();
+  for (const l of note.lines) {
+    const src = lines.find(x => x.id === l.sourceLineId);
+    if (!src || seen.has(src.id) || (src.itemId || null) !== (l.itemId || null) || l.qty <= 0) {
+      throw httpErr('Select each original return line once.', 400, 'INVALID_RETURN_LINE');
+    }
+    seen.add(src.id);
+    let price;
+    try {
+      price = priceReturnLine(src, prior.filter(p => p.sourceLineId === src.id), l.qty);
+    } catch {
+      throw httpErr('Return exceeds the original remaining quantity or amount.', 409, 'RETURN_LIMIT_EXCEEDED');
+    }
+    if (l.lineTotal !== price.lineTotal || l.cgst !== price.cgst || l.sgst !== price.sgst || l.igst !== price.igst ||
+        l.discount !== price.discount || l.rate !== price.rate || l.gstRate !== src.gstRate) {
+      throw httpErr('Return pricing has changed. Reload the original document.', 409, 'RETURN_VALUE_MISMATCH');
+    }
+    l.isFixedRate = price.isFixedRate;
+    net += price.taxable;
+    tax += price.cgst + price.sgst + price.igst;
+  }
+  const round = returnRoundOff({ total: Number(source.total), roundOff: Number(source.roundOff) }, history, net + tax);
+  if (note.subtotal !== net || note.taxTotal !== tax || note.roundOff !== round || note.total !== net + tax + round ||
+      note.total + history.reduce((sum, d) => sum + d.total, 0) > Number(source.total)) {
+    throw httpErr('Return totals do not match the original document.', 409, 'RETURN_VALUE_MISMATCH');
+  }
+}
 
 function httpErr(message: string, status: number, code: string) {
   return Object.assign(new Error(message), { status, statusCode: status, code });
@@ -180,15 +268,15 @@ export function computeReversedAvgCost(params: {
     return Number(params.purchasePrice || effRevUnitCost || 0);
   }
 
-  if (params.docType === 'sales_invoice' && params.revDelta > 0) {
+  if (['sales_invoice', 'debit_note'].includes(params.docType) && params.revDelta > 0) {
     if (newBal > 0) {
       if (params.prevQty <= 0) {
-        return Number(effRevUnitCost || params.purchasePrice || curAvg || 0);
+        return effRevUnitCost;
       }
       const curVal = params.prevQty * curAvg;
       return Math.max(0, Math.round((curVal + params.exactRevVal) / newBal));
     }
-    return Number(effRevUnitCost || params.purchasePrice || curAvg || 0);
+    return effRevUnitCost;
   }
 
   return curAvg;
@@ -842,8 +930,7 @@ export async function loadAuthoritativeDocumentLinesRel(
   documentId: string
 ): Promise<any[]> {
   const dlRes = await client.query(
-    `SELECT id, item_id, description, hsn_sac, unit, qty, rate, discount, discount_percent,
-            gst_rate, cgst, sgst, igst, line_total, source_line_id
+    `SELECT *
      FROM document_lines WHERE document_id = $1 ORDER BY id`,
     [documentId]
   );
@@ -863,6 +950,7 @@ export async function loadAuthoritativeDocumentLinesRel(
     igst: Number(lr.igst || 0),
     lineTotal: Number(lr.line_total || 0),
     sourceLineId: lr.source_line_id || null,
+    ...lineAccountingFields(lr),
   }));
 }
 
@@ -974,7 +1062,7 @@ export async function postFinancialDocumentTx(params: {
 
   if (client) {
     const docLock = await client.query(
-      `SELECT status, version, doc_date, due_date, doc_no, party_id, subtotal, tax_total, round_off, total, warehouse_id, entry_id
+      `SELECT status, version, doc_date, due_date, doc_no, party_id, subtotal, tax_total, round_off, total, warehouse_id, entry_id, source_doc_id, source_doc_kind, branch_id, place_of_supply
        FROM documents WHERE id = $1 AND business_id = $2 FOR UPDATE`,
       [stagedDoc.id, stagedDoc.businessId]
     );
@@ -988,6 +1076,10 @@ export async function postFinancialDocumentTx(params: {
     if (expectedVersion !== undefined && Number(dbRow.version || 1) !== expectedVersion) {
       throw httpErr('Document was modified concurrently.', 409, 'CONCURRENT_MODIFICATION');
     }
+    stagedDoc.sourceDocId = dbRow.source_doc_id;
+    stagedDoc.sourceDocKind = dbRow.source_doc_kind;
+    stagedDoc.branchId = dbRow.branch_id;
+    stagedDoc.placeOfSupply = dbRow.place_of_supply;
     stagedDoc.status = dbRow.status;
     stagedDoc.version = Number(dbRow.version || stagedDoc.version || 1);
     stagedDoc.entryId = dbRow.entry_id ?? null;
@@ -1058,6 +1150,7 @@ export async function postFinancialDocumentTx(params: {
     throw httpErr('Selected warehouse does not belong to document business.', 400, 'INVALID_WAREHOUSE');
   }
 
+  await validateReturnTx(client, stagedDoc);
   const stage = await lockBatchDependenciesRel(client, [stagedDoc.businessId], [stagedDoc]);
   stage.docsById!.set(stagedDoc.id, stagedDoc);
 
@@ -1359,6 +1452,7 @@ export async function voidFinancialDocumentTx(params: {
 
   // Execute stock reversals on cloned items & warehouse balances first so failures leave memoryStore clean
   const wasPosted = doc.status === 'posted';
+  if (wasPosted) await preventOrphanReturns(client, doc);
   const stockReversals: StockMovement[] = [];
   const updatedItems: any[] = [];
   const updatedIws: any[] = [];

@@ -35,6 +35,7 @@ import {
   withEntityLock,
 } from '../enterprise-utils';
 import {
+  isReturn, validateReturnTx, preventOrphanReturns,
   voidFinancialDocumentTx,
   createAndPersistJournalReversalTx,
   postFinancialDocumentTx,
@@ -123,6 +124,10 @@ documents.get(
       const distBiz = memoryStore.businesses.find((b) => b.id === doc.businessId);
       return {
         ...doc,
+        ...(doc.sourceDocKind === 'return' ? {
+          originalDocId: doc.sourceDocId,
+          originalDocNo: memoryStore.documents.find(d => d.businessId === doc.businessId && d.id === doc.sourceDocId)?.docNo,
+        } : {}),
         distributorName: distBiz?.name || 'Distributor',
         partyName: party?.name || 'Unknown Party',
         partyGstin: party?.gstin,
@@ -153,7 +158,13 @@ documents.post(
     }
 
     const data = parsed.data;
-    const totalsCheck = validateDocumentTotals(data);
+    const returnId = isReturn(data.docType) ? (body.originalDocId || body.sourceDocId) : null;
+    if (returnId && (typeof returnId !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(returnId))) {
+      return c.json({ error: { code: 'INVALID_RETURN_SOURCE', message: 'Invalid original document.' } }, 400);
+    }
+    // Linked notes are checked against the exact source components under lock,
+    // including residual tax paise which need not round like a fresh invoice.
+    const totalsCheck = returnId ? { ok: true, error: '' } : validateDocumentTotals(data);
     if (!totalsCheck.ok) {
       return c.json({ error: { code: 'VALIDATION_ERROR', message: totalsCheck.error || 'Document totals mismatch' } }, 400);
     }
@@ -218,8 +229,8 @@ documents.post(
       id: crypto.randomUUID(),
       businessId: targetBusinessId,
       branchId: resolveEffectiveBranchId(c, body.branchId),
-      sourceDocId: body.sourceDocId || null,
-      sourceDocKind: body.sourceDocKind || null,
+      sourceDocId: returnId || body.sourceDocId || null,
+      sourceDocKind: returnId ? 'return' : body.sourceDocKind === 'return' ? null : body.sourceDocKind || null,
       docType: data.docType,
       docNo,
       docDate: data.docDate,
@@ -237,8 +248,9 @@ documents.post(
       paidAmount: 0,
       status: 'draft' as const,
       version: 1,
-      lines: data.lines.map((l) => ({
+      lines: data.lines.map((l, index) => ({
         id: crypto.randomUUID(),
+        ...(returnId ? { sourceLineId: body.lines[index].sourceLineId } : {}),
         ...l,
         unit: l.unit || 'PCS',
       })),
@@ -247,7 +259,8 @@ documents.post(
     const overrideCreditLimit = Boolean(body.overrideCreditLimit) && (user.role === 'owner' || isSuperAdmin);
 
     let savedDoc = newDoc;
-    await memoryStore.runIsolatedTx(async (client, onCommit) => {
+    const saveDocument = () => memoryStore.runIsolatedTx(async (client, onCommit) => {
+      await validateReturnTx(client, newDoc);
       let assignedSeq: { key: string; val: number } | null = null;
       if (client && !isManualDocNo) {
         const seqNo = await allocateNextDocNoRel(client, targetBusinessId, data.docType, currentFy);
@@ -327,6 +340,8 @@ documents.post(
       });
     });
 
+    if (returnId) await withEntityLock('return:' + targetBusinessId + ':' + returnId, saveDocument);
+    else await saveDocument();
     return c.json({ document: savedDoc }, 201);
   }
 );
@@ -371,6 +386,9 @@ documents.post(
         return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid document in batch', details: parsed.error.format() } }, 400);
       }
       const data = parsed.data;
+      if (isReturn(data.docType) && (item.originalDocId || item.sourceDocId || data.lines.some(l => l.itemId))) {
+        return c.json({ error: { code: 'RETURN_SOURCE_REQUIRED', message: 'Submit goods returns individually against their original document.' } }, 400);
+      }
       const batchTotalsCheck = validateDocumentTotals(data);
       if (!batchTotalsCheck.ok) {
         return c.json({ error: { code: 'VALIDATION_ERROR', message: batchTotalsCheck.error || 'Document totals mismatch in batch' } }, 400);
@@ -781,6 +799,11 @@ documents.put(
             );
           }
         }
+
+        if (isReturn(authDoc.docType) && (authDoc.sourceDocKind === 'return' || body.lines?.some((l: any) => l.itemId))) {
+          throw Object.assign(new Error('Void and recreate goods returns from their original document.'), { status: 409, code: 'RETURN_EDIT_LOCKED' });
+        }
+        if (authDoc.status === 'posted') await preventOrphanReturns(client, authDoc);
 
         // ST-05: Enforce financial period lock on BOTH authoritative original date AND proposed date
         const lockedOrigUntil = memoryStore.isDateLocked(targetBizId, authDoc.docDate);

@@ -5,4 +5,5 @@ export * from './types';
 export * from './schemas/auth';
 export * from './schemas/users';
 export * from './schemas/accounting';
+export * from './returns';
 export * from './schemas/cheques';

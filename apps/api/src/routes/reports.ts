@@ -1086,10 +1086,10 @@ reports.get('/stock-valuation', requirePermission('reports', 'view'), (c) => {
       if (m.movementType === 'sale') {
         const q = Math.abs(m.qtyDelta);
         soldQtyPeriod += q;
-        cogsPeriod += Math.round(q * (m.unitCost || item.avgCost || item.purchasePrice || 0));
+        cogsPeriod += Math.round(q * (m.unitCost ?? item.avgCost ?? item.purchasePrice ?? 0));
       } else if (m.movementType === 'sale_return') {
         soldQtyPeriod -= m.qtyDelta;
-        cogsPeriod -= Math.round(m.qtyDelta * (m.unitCost || item.avgCost || item.purchasePrice || 0));
+        cogsPeriod -= Math.round(m.qtyDelta * (m.unitCost ?? item.avgCost ?? item.purchasePrice ?? 0));
       }
     }
 

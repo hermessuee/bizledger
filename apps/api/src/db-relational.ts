@@ -1,6 +1,7 @@
 import { Pool, PoolClient } from '@neondatabase/serverless';
 import { getActiveRequestContext } from './request-context';
 import {
+  usesFixedRate,
   Account,
   BankStatementLine,
   Business,
@@ -374,7 +375,7 @@ function buildRelationalSnapshot(resMap: Record<string, { rows: any[] }>) {
     discountPercentage: Number(r.discount_percentage || 0),
     trackStock: Boolean(r.track_stock),
     stockQty: Number(r.stock_qty || 0),
-    avgCost: Number(r.avg_cost || r.purchase_price || 0),
+    avgCost: Number(r.avg_cost ?? r.purchase_price ?? 0),
     reorderLevel: Number(r.reorder_level || 0),
     unitWeightKg: r.unit_weight_kg !== null && r.unit_weight_kg !== undefined ? Number(r.unit_weight_kg) : null,
     version: Number(r.version || 1),
@@ -420,6 +421,7 @@ function buildRelationalSnapshot(resMap: Record<string, { rows: any[] }>) {
       id: dl.id,
       itemId: dl.item_id,
       sourceLineId: dl.source_line_id || null,
+      ...lineAccountingFields(dl),
       description: dl.description || '',
       hsnSac: dl.hsn_sac,
       qty: Number(dl.qty || 0),
@@ -1065,6 +1067,24 @@ export async function updateDocumentPaidAmountRel(
   return Number(res.rows[0]?.version || 1);
 }
 
+export function lineAccountingFields(row: any) {
+  return {
+    isFixedRate: usesFixedRate({
+      isFixedRate: row.is_fixed_rate, qty: row.qty, rate: row.rate, discount: row.discount,
+      cgst: row.cgst, sgst: row.sgst, igst: row.igst, lineTotal: row.line_total,
+    }),
+    ...(row.allocated_accrual == null ? {} : { allocatedAccrual: Number(row.allocated_accrual) }),
+  };
+}
+
+export async function supportsLineAccounting(client: PoolClient) {
+  const result = await client.query(
+    "SELECT count(*) = 2 AS ready FROM pg_attribute WHERE attrelid = 'document_lines'::regclass " +
+    "AND NOT attisdropped AND attname IN ('is_fixed_rate','allocated_accrual')"
+  );
+  return result.rows[0]?.ready === true;
+}
+
 export async function upsertDocumentRel(client: PoolClient, doc: any, expectedVersion?: number) {
   if (expectedVersion !== undefined) {
     const res = await client.query(
@@ -1146,12 +1166,13 @@ export async function upsertDocumentRel(client: PoolClient, doc: any, expectedVe
     doc.version = Number(res.rows[0]?.version || 1);
   }
 
+  const extended = await supportsLineAccounting(client);
   // Replace lines cleanly
   await client.query(`DELETE FROM document_lines WHERE document_id = $1`, [doc.id]);
   for (const l of doc.lines || []) {
     await client.query(
-      `INSERT INTO document_lines (id, document_id, item_id, source_line_id, description, hsn_sac, qty, unit, rate, discount, discount_percent, gst_rate, cgst, sgst, igst, line_total)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+      `INSERT INTO document_lines (id, document_id, item_id, source_line_id, description, hsn_sac, qty, unit, rate, discount, discount_percent, gst_rate, cgst, sgst, igst, line_total${extended ? ', is_fixed_rate, allocated_accrual' : ''})
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16${extended ? ', $17, $18' : ''})`,
       [
         l.id,
         doc.id,
@@ -1169,6 +1190,7 @@ export async function upsertDocumentRel(client: PoolClient, doc: any, expectedVe
         Math.round(Number(l.sgst || 0)),
         Math.round(Number(l.igst || 0)),
         Math.round(Number(l.lineTotal || 0)),
+        ...(extended ? [usesFixedRate(l), l.allocatedAccrual ?? null] : []),
       ]
     );
   }

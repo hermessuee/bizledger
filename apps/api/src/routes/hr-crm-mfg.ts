@@ -557,7 +557,7 @@ hrCrmMfg.post('/manufacturing/production-orders/:id/complete', requirePermission
           err.status = 400;
           throw err;
         }
-        const unitCost = compItem.avgCost || compItem.purchasePrice || 0;
+        const unitCost = compItem.avgCost ?? compItem.purchasePrice ?? 0;
         rawMaterialCostTotal += Math.round(consumeQty * unitCost);
         await adjustStockAndBatch({
           businessId,
@@ -575,7 +575,7 @@ hrCrmMfg.post('/manufacturing/production-orders/:id/complete', requirePermission
 
       const finishedItem = memoryStore.items.find((i) => i.id === bom.finishedItemId && i.businessId === businessId);
       const prevFinishedQty = Number(finishedItem?.stockQty || 0);
-      const prevFinishedAvg = Number(finishedItem?.avgCost || finishedItem?.purchasePrice || 0);
+      const prevFinishedAvg = Number(finishedItem?.avgCost ?? finishedItem?.purchasePrice ?? 0);
       const finishedUnitCost = producedQty > 0 ? Math.round(rawMaterialCostTotal / producedQty) : 0;
 
       await adjustStockAndBatch({

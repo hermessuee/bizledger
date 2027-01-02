@@ -1024,7 +1024,7 @@ salesOps.post(
               }
               iws.qty = Number((iws.qty - dispatchQty).toFixed(4));
               if (client) await upsertItemWarehouseStockRel(client, iws);
-              const unitCost = item.avgCost || item.purchasePrice || 0;
+              const unitCost = item.avgCost ?? item.purchasePrice ?? 0;
               cogsTotal += Math.round(unitCost * dispatchQty);
               const mv = {
                 id: crypto.randomUUID(),

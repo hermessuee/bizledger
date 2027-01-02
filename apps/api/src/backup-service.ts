@@ -4,6 +4,7 @@ import { memoryStore } from './store';
 import { recordAuditLog } from './audit';
 import { runWithRequestContext } from './request-context';
 import {
+  supportsLineAccounting,
   loadRelationalSnapshot,
   upsertBusinessRel,
   upsertDocCounterRel,
@@ -1100,19 +1101,20 @@ export async function restoreCompleteBackup(params: {
             );
           }
           const batchRec = (nextEnterprise.itemBatches || []).find((b: any) => String(b.id) === String(l.batchId));
-          if (batchRec) {
-            if (batchRec.businessId !== pd.businessId || batchRec.itemId !== l.itemId) {
-              throw Object.assign(
-                new Error(`GRN line batch (${l.batchId}) business or item mismatch.`),
-                { status: 400, code: 'INVALID_RECEIPT_MOVEMENT' }
-              );
-            }
-            if (pd.warehouseId && batchRec.warehouseId && String(batchRec.warehouseId) !== String(pd.warehouseId)) {
-              throw Object.assign(
-                new Error(`GRN line batch (${l.batchId}) warehouse mismatch.`),
-                { status: 400, code: 'INVALID_RECEIPT_MOVEMENT' }
-              );
-            }
+          if (!batchRec) {
+            throw Object.assign(new Error('GRN receipt references a missing batch master.'), {
+              status: 400, code: 'INVALID_RECEIPT_MOVEMENT',
+            });
+          }
+          if (batchRec.businessId !== pd.businessId || batchRec.itemId !== l.itemId) {
+            throw Object.assign(new Error('GRN batch business or item mismatch.'), {
+              status: 400, code: 'INVALID_RECEIPT_MOVEMENT',
+            });
+          }
+          if (pd.warehouseId && String(batchRec.warehouseId) !== String(pd.warehouseId)) {
+            throw Object.assign(new Error('GRN batch warehouse mismatch.'), {
+              status: 400, code: 'INVALID_RECEIPT_MOVEMENT',
+            });
           }
         }
         if (mv.documentId && String(mv.documentId) !== String(pd.id)) {
@@ -1656,16 +1658,18 @@ export async function restoreCompleteBackup(params: {
         doc.branchId || null, doc.sourceDocId || null, doc.sourceDocKind || null, doc.version || 1,
       ]
     );
+    const extendedLines = await supportsLineAccounting(client);
     const allDLines = nextDocuments.flatMap((d: any) => (d.lines || []).map((l: any) => ({ ...l, _docId: d.id })));
     await batchInsert(
       'document_lines',
-      ['id', 'document_id', 'item_id', 'source_line_id', 'description', 'hsn_sac', 'qty', 'unit', 'rate', 'discount', 'discount_percent', 'gst_rate', 'cgst', 'sgst', 'igst', 'line_total'],
+      ['id', 'document_id', 'item_id', 'source_line_id', 'description', 'hsn_sac', 'qty', 'unit', 'rate', 'discount', 'discount_percent', 'gst_rate', 'cgst', 'sgst', 'igst', 'line_total', ...(extendedLines ? ['is_fixed_rate', 'allocated_accrual'] : [])],
       allDLines,
       (l: any) => [
         l.id, l._docId, l.itemId || null, l.sourceLineId || null, l.description || '', l.hsnSac || null,
         Number(l.qty || 0), l.unit || 'PCS', Math.round(Number(l.rate || 0)), Math.round(Number(l.discount || 0)),
         Number(l.discountPercent || 0), Number(l.gstRate || 0), Math.round(Number(l.cgst || 0)),
         Math.round(Number(l.sgst || 0)), Math.round(Number(l.igst || 0)), Math.round(Number(l.lineTotal || 0)),
+        ...(extendedLines ? [l.isFixedRate ?? null, l.allocatedAccrual ?? null] : []),
       ]
     );
 
